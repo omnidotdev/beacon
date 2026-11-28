@@ -15,14 +15,10 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha2::Sha256;
 
 use crate::api::ApiState;
 use crate::db::UserRepo;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Env var holding the signing secret Vortex uses for this subscription
 pub const SECRET_VAR: &str = "IDP_WEBHOOK_SECRET";
@@ -35,24 +31,12 @@ struct IdpEvent {
 }
 
 /// The signing secret, read once from the environment
-fn secret() -> Option<&'static str> {
+#[must_use]
+pub fn secret() -> Option<&'static str> {
     static SECRET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SECRET
-        .get_or_init(|| std::env::var(SECRET_VAR).ok().filter(|s| !s.is_empty()))
+        .get_or_init(|| super::signature::secret_from_env(SECRET_VAR))
         .as_deref()
-}
-
-/// Whether `signature` (hex) is the HMAC of `body` under `secret`, compared in
-/// constant time
-fn signature_valid(body: &[u8], signature: &str, secret: &str) -> bool {
-    let Ok(signature) = hex::decode(signature) else {
-        return false;
-    };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
-    mac.update(body);
-    mac.verify_slice(&signature).is_ok()
 }
 
 /// Ids Gatekeeper issues; anything else is refused before touching data
@@ -71,16 +55,7 @@ fn verify(
     secret: Option<&str>,
 ) -> Result<Option<String>, (StatusCode, &'static str)> {
     // Deleting accounts is never done unsigned, on any gateway
-    let Some(secret) = secret else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "webhook not configured"));
-    };
-    let signature = headers
-        .get("x-idp-signature")
-        .and_then(|v| v.to_str().ok())
-        .ok_or((StatusCode::UNAUTHORIZED, "missing signature"))?;
-    if !signature_valid(body, signature, secret) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid signature"));
-    }
+    super::signature::verify(headers, "x-idp-signature", body, secret)?;
     let event: IdpEvent =
         serde_json::from_slice(body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid body"))?;
     if event.event_type.as_deref() != Some("user.deleted") {
@@ -134,6 +109,10 @@ pub async fn handle_idp_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    type HmacSha256 = Hmac<Sha256>;
 
     fn signed(body: &str, secret: &str) -> HeaderMap {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();

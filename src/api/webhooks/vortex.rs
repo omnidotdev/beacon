@@ -2,7 +2,12 @@
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{AgentRunConfig, run_agent_turn};
@@ -70,11 +75,52 @@ impl std::str::FromStr for DeliveryChannel {
     }
 }
 
+/// Env var holding the secret Vortex signs these callbacks with
+pub const SECRET_VAR: &str = "VORTEX_WEBHOOK_SECRET";
+
+/// Header Vortex puts its signature in
+const SIGNATURE_HEADER: &str = "x-vortex-signature";
+
+/// The signing secret, read once from the environment
+#[must_use]
+pub fn secret() -> Option<&'static str> {
+    static SECRET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SECRET
+        .get_or_init(|| super::signature::secret_from_env(SECRET_VAR))
+        .as_deref()
+}
+
+fn refuse(status: StatusCode, error: &str) -> (StatusCode, Json<VortexResponse>) {
+    (
+        status,
+        Json(VortexResponse {
+            ok: false,
+            error: Some(error.to_string()),
+        }),
+    )
+}
+
 /// Handle Vortex webhook callback
+///
+/// A callback runs work as the user it names (an agent turn, a reminder), so
+/// it is taken only with Vortex's signature (`x-vortex-signature`, hex
+/// HMAC-SHA256 of the raw body under `VORTEX_WEBHOOK_SECRET`). Unsigned or
+/// badly signed calls are refused, and so is every call when no secret is set
 pub async fn handle_vortex_callback(
     State(state): State<Arc<ApiState>>,
-    Json(callback): Json<VortexCallback>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> (StatusCode, Json<VortexResponse>) {
+    if let Err((status, error)) =
+        super::signature::verify(&headers, SIGNATURE_HEADER, &body, secret())
+    {
+        tracing::warn!(%status, error, "Vortex callback refused");
+        return refuse(status, error);
+    }
+    let Ok(callback) = serde_json::from_slice::<VortexCallback>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid body");
+    };
+
     tracing::info!(
         schedule_id = %callback.schedule_id,
         action = %callback.action,
