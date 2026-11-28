@@ -222,7 +222,7 @@ pub fn build_system_prompt_with_budget(
         || !included_standard.is_empty()
         || !included_supplementary.is_empty();
     if has_any_skills {
-        sections.push(SKILL_SELECTION_INSTRUCTIONS.to_string());
+        sections.push(skill_selection_instructions().to_string());
     }
 
     sections.join("\n\n")
@@ -299,11 +299,27 @@ pub fn build_system_prompt(
     // Add skill selection instructions if any skills were included
     let has_any_skills = !overrides.is_empty() || !standard.is_empty() || !supplementary.is_empty();
     if has_any_skills {
-        sections.push(SKILL_SELECTION_INSTRUCTIONS.to_string());
+        sections.push(skill_selection_instructions().to_string());
     }
 
     sections.join("\n\n")
 }
+
+/// Skill selection instructions for this gateway: the full SKILL.md is read
+/// with the shell, which a cloud gateway does not offer
+fn skill_selection_instructions() -> &'static str {
+    if crate::tools::HostAccess::current().allows_host_tools() {
+        SKILL_SELECTION_INSTRUCTIONS
+    } else {
+        SKILL_SELECTION_INSTRUCTIONS_NO_FILES
+    }
+}
+
+/// Skill selection instructions when skill files cannot be read
+const SKILL_SELECTION_INSTRUCTIONS_NO_FILES: &str = "\
+Before responding, scan the <available_skills> entries above.
+- If one skill clearly applies, follow what its description says.
+- If none clearly apply, respond without using any skill.";
 
 /// Instructions for LLM to select and read skills on demand
 const SKILL_SELECTION_INSTRUCTIONS: &str = "\

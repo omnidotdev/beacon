@@ -50,6 +50,8 @@ impl Daemon {
     ///
     /// Returns error if initialization fails
     pub async fn new(config: Config, port: u16) -> Result<Self> {
+        install_host_access(&config)?;
+
         let db = config.open_database().await?;
 
         Ok(Self { config, port, db })
@@ -222,6 +224,13 @@ impl Daemon {
             let dirs = crate::plugins::default_plugin_dirs();
             let loaded = pm.load_all(&dirs);
             if !loaded.is_empty() {
+                // Plugins run as processes on the host, so a cloud gateway
+                // must not start with any
+                if self.config.cloud_mode {
+                    return Err(crate::Error::Config(format!(
+                        "cloud mode refuses to start with plugins installed: {loaded:?}"
+                    )));
+                }
                 tracing::info!(count = loaded.len(), plugins = ?loaded, "loaded plugins");
             }
             Arc::new(tokio::sync::Mutex::new(pm))
@@ -3191,6 +3200,44 @@ fn normalize_tool_name(name: &str) -> String {
         "WebSearch" => "web_search".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Fix which host tools the model may use, refusing to start a cloud gateway
+/// whose config would hand it the host
+fn install_host_access(config: &Config) -> Result<()> {
+    let harness_agents: Vec<String> = config
+        .agents
+        .iter()
+        .filter(|a| matches!(a.execution, crate::agent::Execution::Harness(_)))
+        .map(|a| a.id.to_string())
+        .collect();
+    crate::tools::host_access::check_cloud_config(
+        config.cloud_mode,
+        config.mcp_servers.len(),
+        &harness_agents,
+    )
+    .map_err(crate::Error::Config)?;
+
+    let access = crate::tools::HostAccess::resolve(
+        config.cloud_mode,
+        config.sandbox.as_ref(),
+        crate::tools::sandbox::engine_available,
+    )
+    .map_err(crate::Error::Config)?;
+    access.install().map_err(crate::Error::Config)?;
+
+    match access {
+        crate::tools::HostAccess::Host => {}
+        crate::tools::HostAccess::Sandboxed => {
+            tracing::info!(
+                "cloud mode: shell commands run only in a strict sandbox, other host tools are off"
+            );
+        }
+        crate::tools::HostAccess::Denied => {
+            tracing::info!("cloud mode: host tools (shell, files, plugins, browser) are off");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
