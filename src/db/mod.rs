@@ -184,9 +184,17 @@ pub async fn init_memory() -> Result<DbPool> {
 async fn open_test_schema(url: &str) -> Result<DbPool> {
     let name = format!("test_{}", uuid::Uuid::new_v4().simple());
     let admin = open(url, Backend::Postgres, 1, None).await?;
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
-        .execute(admin.pool())
+    // Tests open schemas in parallel, and `CREATE EXTENSION IF NOT EXISTS`
+    // races with itself across connections (a duplicate key on
+    // `pg_extension`), so the first to arrive takes a lock and the rest wait
+    let mut tx = admin.pool().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(7140356)")
+        .execute(&mut *tx)
         .await?;
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
         .execute(admin.pool())
         .await?;
