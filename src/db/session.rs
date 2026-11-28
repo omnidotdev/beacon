@@ -152,14 +152,19 @@ impl SessionRepo {
         persona_id: &str,
         agent_id: &str,
     ) -> Result<Session> {
-        // Try to find existing session for this channel + agent
+        // Try to find existing session for this channel + agent. A web chat
+        // is one person's: its id comes from the client, so a session is
+        // found only for the user it belongs to, never someone else's with
+        // the same id
         let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} FROM sessions
-             WHERE channel = $1 AND channel_id = $2 AND agent_id = $3"
+             WHERE channel = $1 AND channel_id = $2 AND agent_id = $3
+               AND (channel <> 'web' OR user_id = $4)"
         )))
         .bind(channel.to_string())
         .bind(channel_id.to_string())
         .bind(agent_id.to_string())
+        .bind(user_id.to_string())
         .fetch_optional(self.pool.pool())
         .await?;
 
@@ -440,6 +445,59 @@ impl SessionRepo {
         Ok(())
     }
 
+    /// Delete web chat conversations and everything kept from them: their
+    /// messages, the memories extracted from them, and the sessions
+    ///
+    /// `channel_id` names one conversation (the app's conversation id); `None`
+    /// deletes every web conversation. `user_id` limits it to that user's;
+    /// `None` (a self-hosted gateway with no signed-in user) matches any
+    ///
+    /// Returns the number of conversations deleted
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn delete_web_conversations(
+        &self,
+        user_id: Option<&str>,
+        channel_id: Option<&str>,
+    ) -> Result<u64> {
+        // Placeholders stay numbered by position; unused filters match all
+        let scope = "SELECT id FROM sessions WHERE channel = 'web' \
+             AND ($1 = '' OR user_id = $1) AND ($2 = '' OR channel_id = $2)";
+        let user = user_id.unwrap_or_default().to_string();
+        let channel = channel_id.unwrap_or_default().to_string();
+        let mut tx = self.pool.pool().begin().await?;
+
+        for statement in [
+            format!("DELETE FROM messages WHERE session_id IN ({scope})"),
+            format!(
+                "DELETE FROM memories_vec WHERE memory_id IN \
+                 (SELECT id FROM memories WHERE source_session_id IN ({scope}))"
+            ),
+            format!("DELETE FROM memories WHERE source_session_id IN ({scope})"),
+            format!("DELETE FROM usage_records WHERE session_id IN ({scope})"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(user.clone())
+                .bind(channel.clone())
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM sessions WHERE id IN ({scope})"
+        )))
+        .bind(user)
+        .bind(channel)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// Delete sessions older than the given number of days
     ///
     /// Returns the number of sessions deleted
@@ -647,5 +705,116 @@ mod tests {
             .unwrap();
 
         assert_eq!(repo.message_count(&session.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn deletes_one_web_conversation_and_only_that_users() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('other-user')")
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+
+        let mine = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        let kept = repo
+            .find_or_create("test-user", "web", "conv-2", "orin")
+            .await
+            .unwrap();
+        let theirs = repo
+            .find_or_create("other-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        let discord = repo
+            .find_or_create("test-user", "discord", "conv-1", "orin")
+            .await
+            .unwrap();
+        for session in [&mine, &kept, &theirs, &discord] {
+            repo.add_message(&session.id, MessageRole::User, "hello")
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, source_session_id) \
+             VALUES ('m1', 'test-user', 'fact', 'likes tea', $1), \
+                    ('m2', 'test-user', 'fact', 'lives in Austin', $2)",
+        )
+        .bind(mine.id.clone())
+        .bind(kept.id.clone())
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        let deleted = repo
+            .delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(repo.message_count(&mine.id).await.unwrap(), 0);
+        assert_eq!(repo.message_count(&kept.id).await.unwrap(), 1);
+        assert_eq!(repo.message_count(&theirs.id).await.unwrap(), 1);
+        assert_eq!(repo.message_count(&discord.id).await.unwrap(), 1);
+
+        let memories: Vec<String> = sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(memories, vec!["m2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn never_hands_one_users_web_chat_to_another() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('other-user')")
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        let mine = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        let theirs = repo
+            .find_or_create("other-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        assert_ne!(mine.id, theirs.id);
+        assert_eq!(theirs.user_id, "other-user");
+    }
+
+    #[tokio::test]
+    async fn clears_all_of_a_users_web_conversations() {
+        let repo = setup().await;
+        for channel_id in ["conv-1", "conv-2"] {
+            let session = repo
+                .find_or_create("test-user", "web", channel_id, "orin")
+                .await
+                .unwrap();
+            repo.add_message(&session.id, MessageRole::User, "hello")
+                .await
+                .unwrap();
+        }
+        let discord = repo
+            .find_or_create("test-user", "discord", "chan", "orin")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repo.delete_web_conversations(Some("test-user"), None)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(repo.message_count(&discord.id).await.unwrap(), 0);
+        assert_eq!(
+            repo.list_all()
+                .await
+                .unwrap()
+                .iter()
+                .map(|session| session.id.clone())
+                .collect::<Vec<_>>(),
+            vec![discord.id.clone()]
+        );
     }
 }

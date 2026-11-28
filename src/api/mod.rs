@@ -7,6 +7,7 @@ pub use feedback::{FeedbackAnswer, FeedbackManager};
 pub mod auth;
 pub mod browser;
 pub mod canvas;
+pub mod conversations;
 pub mod health;
 pub mod hooks;
 pub mod jwt;
@@ -757,6 +758,10 @@ impl ApiServer {
             .nest("/api/voice", voice::router(self.state.clone()))
             .nest("/api/hooks", hooks::router(self.state.clone()))
             .nest("/api/webhooks", webhooks::router(self.state.clone()))
+            .nest(
+                "/api/conversations",
+                conversations::router(self.state.clone()),
+            )
             .nest("/api/browser", browser::router(self.state.browser.clone()))
             .nest(
                 "/api/nodes",

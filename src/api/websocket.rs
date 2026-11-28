@@ -62,6 +62,12 @@ pub enum WsIncoming {
         /// For location: serialized coords JSON or "denied".
         answer: String,
     },
+    /// Authenticate the connection: the first frame a client sends, carrying
+    /// its access token (or none), so the token never travels in the URL
+    Auth {
+        #[serde(default)]
+        token: Option<String>,
+    },
     /// Ping to keep connection alive
     Ping,
 }
@@ -137,8 +143,43 @@ async fn ws_upgrade(
     query: Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    // A token in the URL is the old client's; taken only until every open
+    // client sends its token in the first frame instead
     let token = query.0.token;
+    if token.is_some() {
+        tracing::debug!("WebSocket token passed in the URL (legacy client)");
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, token))
+}
+
+/// How long a client has to send its `auth` frame after connecting
+const AUTH_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the first frame on a new connection brought
+#[derive(Debug, PartialEq, Eq)]
+enum FirstFrame {
+    /// An `auth` frame, with its token if it carried one
+    Auth(Option<String>),
+    /// Any other text frame, to handle once the connection is set up
+    Other(String),
+    /// The client closed, went quiet, or sent something that is not text
+    Gone,
+}
+
+/// Read a frame's text as the `auth` frame, or keep it for later
+fn classify_first_frame(text: String) -> FirstFrame {
+    match serde_json::from_str::<WsIncoming>(&text) {
+        Ok(WsIncoming::Auth { token }) => FirstFrame::Auth(token.filter(|t| !t.is_empty())),
+        _ => FirstFrame::Other(text),
+    }
+}
+
+/// Wait for a new connection's first frame
+async fn first_frame(receiver: &mut futures::stream::SplitStream<WebSocket>) -> FirstFrame {
+    match tokio::time::timeout(AUTH_FRAME_TIMEOUT, receiver.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => classify_first_frame(text.to_string()),
+        _ => FirstFrame::Gone,
+    }
 }
 
 /// Handle WebSocket connection
@@ -153,15 +194,23 @@ async fn handle_socket(
 
     let feedback = Arc::new(FeedbackManager::new());
 
-    // Send connected message
-    let connected = WsOutgoing::Connected {
-        session_id: session_id.clone(),
+    // The client sends its token in its first frame (never in the URL). A
+    // gateway that cannot check tokens takes whatever comes first as an
+    // ordinary message
+    let mut pending_first: Option<String> = None;
+    let token = if token.is_some() || state.jwt_cache.is_none() {
+        token
+    } else {
+        match first_frame(&mut receiver).await {
+            FirstFrame::Auth(token) => token,
+            FirstFrame::Other(text) => {
+                pending_first = Some(text);
+                None
+            }
+            FirstFrame::Gone if state.cloud_mode => return,
+            FirstFrame::Gone => None,
+        }
     };
-    if let Ok(msg) = serde_json::to_string(&connected)
-        && sender.send(Message::Text(msg.into())).await.is_err()
-    {
-        return;
-    }
 
     tracing::info!(session_id = %session_id, "WebSocket connected");
 
@@ -202,6 +251,16 @@ async fn handle_socket(
         if let Ok(msg) = serde_json::to_string(&error) {
             let _ = sender.send(Message::Text(msg.into())).await;
         }
+        return;
+    }
+
+    // Connected means authenticated (when the gateway requires it)
+    let connected = WsOutgoing::Connected {
+        session_id: session_id.clone(),
+    };
+    if let Ok(msg) = serde_json::to_string(&connected)
+        && sender.send(Message::Text(msg.into())).await.is_err()
+    {
         return;
     }
 
@@ -300,6 +359,24 @@ async fn handle_socket(
     let session_id_clone = session_id.clone();
     let gk_user_clone = gatekeeper_user_id.clone();
     let mut recv_task = tokio::spawn(async move {
+        // A first frame that was not `auth` is handled like any other
+        if let Some(text) = pending_first
+            && let Err(e) = handle_message(
+                &text,
+                &state,
+                &session_id_clone,
+                tx.clone(),
+                gk_user_clone.as_deref(),
+                &feedback_for_recv,
+            )
+            .await
+        {
+            let error = WsOutgoing::Error {
+                code: "internal_error".to_string(),
+                message: e.to_string(),
+            };
+            let _ = tx.send(error).await;
+        }
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Text(text) => {
@@ -410,6 +487,8 @@ async fn handle_message(
         .map_err(|e| crate::Error::Config(format!("invalid message: {e}")))?;
 
     match incoming {
+        // Authentication happens once, in the first frame
+        WsIncoming::Auth { .. } => {}
         WsIncoming::Ping => {
             tx.send(WsOutgoing::Pong)
                 .await
@@ -1163,5 +1242,32 @@ mod tests {
         assert_eq!(parsed.question, "Which env?");
         assert_eq!(parsed.options.unwrap().len(), 2);
         assert!(!parsed.multi_select);
+    }
+}
+
+#[cfg(test)]
+mod first_frame_tests {
+    use super::{FirstFrame, classify_first_frame};
+
+    #[test]
+    fn reads_the_token_from_an_auth_frame() {
+        assert_eq!(
+            classify_first_frame(r#"{"type":"auth","token":"abc"}"#.to_string()),
+            FirstFrame::Auth(Some("abc".to_string()))
+        );
+        assert_eq!(
+            classify_first_frame(r#"{"type":"auth","token":""}"#.to_string()),
+            FirstFrame::Auth(None)
+        );
+        assert_eq!(
+            classify_first_frame(r#"{"type":"auth"}"#.to_string()),
+            FirstFrame::Auth(None)
+        );
+    }
+
+    #[test]
+    fn keeps_any_other_first_frame_for_later() {
+        let chat = r#"{"type":"chat","content":"hi"}"#.to_string();
+        assert_eq!(classify_first_frame(chat.clone()), FirstFrame::Other(chat));
     }
 }
