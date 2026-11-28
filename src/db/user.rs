@@ -119,9 +119,11 @@ impl UserRepo {
 
     /// Delete a user and everything stored for them
     ///
-    /// Removes their messages, sessions, memories (and memory vectors), and
-    /// learned context first, in one transaction, so no row is left pointing at
-    /// a user that no longer exists
+    /// Removes their messages, sessions and their usage records, memories (and
+    /// memory vectors), learned context, the skills they installed, and their
+    /// cached billing workspace first, in one transaction, so no row is left
+    /// pointing at a user that no longer exists. Deleting a user that is not
+    /// there does nothing, so a repeated account deletion is harmless
     ///
     /// # Errors
     ///
@@ -131,10 +133,13 @@ impl UserRepo {
 
         for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
+            "DELETE FROM usage_records WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM sessions WHERE user_id = $1",
             "DELETE FROM memories_vec WHERE memory_id IN (SELECT id FROM memories WHERE user_id = $1)",
             "DELETE FROM memories WHERE user_id = $1",
             "DELETE FROM user_context WHERE user_id = $1",
+            "DELETE FROM installed_skills WHERE user_id = $1",
+            "DELETE FROM billing_workspaces WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {
             sqlx::query(statement)
