@@ -380,6 +380,7 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         notify: None,
         synapse_override,
         memory_ai,
+        attachments: None,
     };
 
     // A gateway refusal (out of credits, unavailable) is delivered to the

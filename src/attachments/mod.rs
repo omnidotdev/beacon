@@ -2,6 +2,7 @@
 //!
 //! Processes images, audio, and other attachments to augment message context
 
+pub mod chat;
 mod pdf;
 mod video;
 mod vision;
