@@ -271,12 +271,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
                 return;
             }
             Err(crate::billing::WorkspaceError::Unavailable) => {
-                // Managed AI fails closed on its own until the workspace is known
-                tracing::warn!(
+                // Fail closed: the conversations meter cannot be checked
+                tracing::error!(
                     user_id = %user_id,
-                    "personal workspace unavailable for conversations check, allowing through"
+                    "personal workspace unavailable for conversations check, refusing"
                 );
-                None
+                send_billing_unavailable(&mut sender).await;
+                return;
             }
         };
         if let Some(entity) = entity {
@@ -299,10 +300,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
                     return;
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    // Fail closed: an unchecked conversation could spend unbilled
+                    tracing::error!(
                         error = %e,
-                        "Aether unreachable for conversations check, allowing through"
+                        "Aether unreachable for conversations check, refusing"
                     );
+                    send_billing_unavailable(&mut sender).await;
+                    return;
                 }
             }
         }
@@ -1056,6 +1060,18 @@ async fn resolve_local_key(state: &Arc<ApiState>) -> Option<(Arc<SynapseClient>,
         }
     }
     None
+}
+
+/// Tell the client managed AI is temporarily unavailable (a billing check
+/// could not be answered), in plain words with no internals
+async fn send_billing_unavailable(sender: &mut futures::stream::SplitSink<WebSocket, Message>) {
+    let error = WsOutgoing::Error {
+        code: crate::billing::gateway_error::CODE_AI_UNAVAILABLE.to_string(),
+        message: crate::billing::gateway_error::UNAVAILABLE_MESSAGE.to_string(),
+    };
+    if let Ok(msg) = serde_json::to_string(&error) {
+        let _ = sender.send(Message::Text(msg.into())).await;
+    }
 }
 
 /// Send a typed error frame to the client
