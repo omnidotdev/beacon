@@ -47,7 +47,8 @@ const SERVICE_KEY_VARS: &[&str] = &[
     "AETHER_SERVICE_API_KEY",
 ];
 
-/// Fail mode env names, fleet standard first
+/// Retired fail mode env names. Billing always fails closed, so these are
+/// read only to warn when one still asks for the removed "open" mode
 const FAIL_MODE_VARS: &[&str] = &["BILLING_FAIL_MODE", "AETHER_FAIL_MODE"];
 
 /// Cache TTL env names, fleet standard first
@@ -61,15 +62,6 @@ const AUTH_BASE_URL_VARS: &[&str] = &["AUTH_BASE_URL", "GATEKEEPER_URL"];
 /// one the vault lookups already use
 const GATEKEEPER_SERVICE_KEY_VAR: &str = "GATEKEEPER_SERVICE_KEY";
 
-/// Fail mode used when Aether is unreachable
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailMode {
-    /// Allow the request through and log a warning
-    Open,
-    /// Reject the request with 503
-    Closed,
-}
-
 /// Billing settings resolved from the environment
 #[derive(Clone, Debug)]
 pub struct BillingConfig {
@@ -77,8 +69,6 @@ pub struct BillingConfig {
     pub base_url: url::Url,
     /// Aether service API key
     pub service_api_key: SecretString,
-    /// Behavior when Aether is unreachable
-    pub fail_mode: FailMode,
     /// TTL for cached entitlement, usage, and tier results
     pub cache_ttl_secs: u64,
     /// Gatekeeper base URL, for resolving a user's personal workspace
@@ -114,10 +104,16 @@ impl BillingConfig {
             anyhow::anyhow!("BILLING_SERVICE_API_KEY is required when BILLING_BASE_URL is set")
         })?;
 
-        let fail_mode = match first(FAIL_MODE_VARS).as_deref().map(str::trim) {
-            Some("closed") => FailMode::Closed,
-            _ => FailMode::Open,
-        };
+        // Billing always fails closed: a request whose entitlements cannot be
+        // checked is refused, never let through to spend unchecked
+        if let Some(mode) = first(FAIL_MODE_VARS)
+            && mode.trim() != "closed"
+        {
+            tracing::warn!(
+                fail_mode = %mode.trim(),
+                "BILLING_FAIL_MODE is no longer supported, billing always fails closed"
+            );
+        }
 
         let cache_ttl_secs = first(CACHE_TTL_VARS)
             .and_then(|s| s.trim().parse().ok())
@@ -126,7 +122,6 @@ impl BillingConfig {
         Ok(Some(Self {
             base_url,
             service_api_key: SecretString::new(service_api_key.into()),
-            fail_mode,
             cache_ttl_secs,
             auth_base_url: first(AUTH_BASE_URL_VARS),
             gatekeeper_service_key: first(&[GATEKEEPER_SERVICE_KEY_VAR])
@@ -140,8 +135,6 @@ impl BillingConfig {
 pub struct BillingState {
     /// Aether API client, scoped to [`BEACON_APP_ID`]
     pub client: Arc<AetherClient>,
-    /// Fail mode for Aether errors
-    pub fail_mode: FailMode,
     /// TTL cache for entitlement and usage results
     pub cache: BillingCache,
     /// Which workspace each user's usage bills
@@ -235,7 +228,6 @@ impl BillingState {
 
         Ok(Self {
             client: Arc::new(client),
-            fail_mode: config.fail_mode,
             cache: BillingCache::new(config.cache_ttl_secs),
             workspaces,
             balance_reader: Arc::new(balance_reader),
@@ -522,7 +514,6 @@ mod tests {
         .unwrap();
         assert_eq!(config.base_url.as_str(), "https://api.billing.omni.dev/");
         assert_eq!(config.service_api_key.expose_secret(), "svc-key");
-        assert_eq!(config.fail_mode, FailMode::Closed);
         assert_eq!(config.cache_ttl_secs, 30);
     }
 
@@ -537,7 +528,6 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(config.service_api_key.expose_secret(), "legacy-key");
-        assert_eq!(config.fail_mode, FailMode::Open);
     }
 
     #[test]
