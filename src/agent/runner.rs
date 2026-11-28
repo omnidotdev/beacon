@@ -36,6 +36,47 @@ pub struct AgentRunConfig {
     /// Memory AI for the memory tools (gateway embeddings); `None` keeps
     /// memory search keyword-only
     pub memory_ai: Option<crate::db::MemoryAi>,
+    /// Images and file text sent with this message, for the model only; the
+    /// history keeps their names, never their content
+    pub attachments: Option<crate::attachments::chat::TurnAttachments>,
+}
+
+/// The message's first user turn: the prompt, plus any attached files' text
+/// and images as multipart content the gateway hands to the model
+fn user_message(config: &AgentRunConfig) -> synapse_client::Message {
+    let Some(attachments) = config.attachments.as_ref().filter(|a| !a.is_empty()) else {
+        return synapse_client::Message::user(&config.prompt);
+    };
+    let text = if attachments.documents_block.is_empty() {
+        config.prompt.clone()
+    } else {
+        format!("{}\n\n{}", config.prompt, attachments.documents_block)
+    };
+    if attachments.image_urls.is_empty() {
+        return synapse_client::Message::user(&text);
+    }
+    let mut content = vec![serde_json::json!({ "type": "text", "text": text })];
+    content.extend(
+        attachments
+            .image_urls
+            .iter()
+            .map(|url| serde_json::json!({ "type": "image_url", "image_url": { "url": url } })),
+    );
+    synapse_client::Message {
+        role: "user".to_owned(),
+        content: serde_json::Value::Array(content),
+        tool_calls: None,
+        tool_call_id: None,
+    }
+}
+
+/// What the history keeps of the user's message: the prompt and, when
+/// something was attached, a note naming it
+fn stored_prompt(config: &AgentRunConfig) -> String {
+    let Some(attachments) = config.attachments.as_ref().filter(|a| !a.note.is_empty()) else {
+        return config.prompt.clone();
+    };
+    format!("{}\n\n{}", config.prompt, attachments.note)
 }
 
 /// In-progress tool call being assembled from streaming events
@@ -127,11 +168,11 @@ pub async fn run_agent_turn(state: &ApiState, config: AgentRunConfig) -> crate::
 
     // Build initial messages
     let mut messages = if config.system_prompt.is_empty() {
-        vec![synapse_client::Message::user(&config.prompt)]
+        vec![user_message(&config)]
     } else {
         vec![
             synapse_client::Message::system(&config.system_prompt),
-            synapse_client::Message::user(&config.prompt),
+            user_message(&config),
         ]
     };
 
@@ -387,7 +428,11 @@ pub async fn run_agent_turn(state: &ApiState, config: AgentRunConfig) -> crate::
     // Store user message and assistant response
     state
         .session_repo
-        .add_message(&config.session_id, MessageRole::User, &config.prompt)
+        .add_message(
+            &config.session_id,
+            MessageRole::User,
+            &stored_prompt(&config),
+        )
         .await?;
     state
         .session_repo
@@ -414,6 +459,7 @@ mod tests {
             notify: None,
             synapse_override: None,
             memory_ai: None,
+            attachments: None,
         };
         assert!(config.prompt.is_empty());
     }

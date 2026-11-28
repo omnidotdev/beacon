@@ -44,6 +44,15 @@ pub enum WsIncoming {
         /// Override the model for this message
         #[serde(default)]
         model_override: Option<String>,
+        /// Images sent with this message, checked and signed by the app
+        #[serde(default)]
+        images: Vec<crate::attachments::chat::ChatImage>,
+        /// Files sent with this message, as their extracted text
+        #[serde(default)]
+        documents: Vec<crate::attachments::chat::ChatDocument>,
+        /// The app's signature over the images it checked
+        #[serde(default)]
+        attachment_receipt: Option<String>,
     },
     /// Client answer to an `ask_user` / permission / `location_request` event
     AgentResponse {
@@ -410,11 +419,42 @@ async fn handle_message(
             content,
             persona_id,
             model_override,
+            images,
+            documents,
+            attachment_receipt,
         } => {
+            // Attachments are checked before anything else runs, so a refused
+            // message reaches no model and is never charged
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let attachments = match crate::attachments::chat::check(
+                &images,
+                &documents,
+                attachment_receipt.as_deref(),
+                gatekeeper_user_id,
+                crate::attachments::chat::secret(),
+                state.cloud_mode,
+                now,
+            ) {
+                Ok(attachments) => attachments,
+                Err(refusal) => {
+                    tracing::warn!(code = refusal.code, "chat attachments refused");
+                    send_error(&tx, refusal.code, refusal.message.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            // A message may carry only attachments
+            let content = if content.trim().is_empty() && !attachments.is_empty() {
+                "See the attached files.".to_string()
+            } else {
+                content
+            };
             handle_chat_message(
                 &content,
                 persona_id,
                 model_override,
+                attachments,
                 state,
                 session_id,
                 tx,
@@ -444,6 +484,7 @@ async fn handle_chat_message(
     content: &str,
     persona_id_override: Option<String>,
     msg_model_override: Option<String>,
+    attachments: crate::attachments::chat::TurnAttachments,
     state: &Arc<ApiState>,
     session_id: &str,
     tx: mpsc::Sender<WsOutgoing>,
@@ -807,6 +848,7 @@ async fn handle_chat_message(
         notify: Some(notify_tx),
         synapse_override: Some(synapse),
         memory_ai: memory_ai.clone(),
+        attachments: (!attachments.is_empty()).then_some(attachments),
     };
 
     // Spawn keepalive heartbeat to prevent proxy timeout during LLM processing.
