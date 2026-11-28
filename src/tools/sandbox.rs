@@ -63,18 +63,34 @@ fn resolve_engine(config: &SandboxConfig) -> Option<String> {
     }
 }
 
+/// Whether the sandbox's container engine can be found on this host
+#[must_use]
+pub fn engine_available(config: &SandboxConfig) -> bool {
+    resolve_engine(config).is_some()
+}
+
 /// Execute a shell command inside a container sandbox
+///
+/// `strict` is set off a self-hosted gateway: it never falls back to the
+/// host and never mounts a host directory into the container
 ///
 /// # Errors
 ///
-/// Returns error if container execution fails
+/// Returns error if container execution fails, or if `strict` is set and no
+/// container engine is available
 pub async fn execute_sandboxed(
     command: &str,
     working_dir: &PathBuf,
     config: &SandboxConfig,
     timeout: Option<u64>,
+    strict: bool,
 ) -> Result<SandboxOutput> {
     let Some(engine) = resolve_engine(config) else {
+        if strict {
+            return Err(Error::Tool(
+                "no container runtime found, refusing to run the command on the host".to_string(),
+            ));
+        }
         tracing::warn!("no container runtime found, falling back to host execution");
         return execute_host_fallback(command, working_dir, timeout.unwrap_or(config.timeout_secs))
             .await;
@@ -90,14 +106,16 @@ pub async fn execute_sandboxed(
     cmd.args(["--cpus", &config.cpu_limit]);
 
     // Network isolation
-    if !config.network {
+    if !config.network || strict {
         cmd.args(["--network", "none"]);
     }
 
-    // Mount working directory
-    let workdir_str = working_dir.display().to_string();
-    cmd.args(["-v", &format!("{workdir_str}:/workspace")]);
-    cmd.args(["-w", "/workspace"]);
+    // Mount working directory (never in strict mode, where the host is off limits)
+    if !strict {
+        let workdir_str = working_dir.display().to_string();
+        cmd.args(["-v", &format!("{workdir_str}:/workspace")]);
+        cmd.args(["-w", "/workspace"]);
+    }
 
     // Image and command
     cmd.arg(&config.image);
@@ -181,6 +199,17 @@ mod tests {
     fn detect_engine_finds_something_or_none() {
         // Just verify it doesn't panic
         let _ = detect_engine();
+    }
+
+    #[tokio::test]
+    async fn strict_mode_never_falls_back_to_the_host() {
+        let config = SandboxConfig {
+            engine: "beacon-no-such-container-engine".to_string(),
+            ..SandboxConfig::default()
+        };
+        let result =
+            execute_sandboxed("echo hello", &PathBuf::from("/tmp"), &config, Some(5), true).await;
+        assert!(result.is_err(), "strict sandbox must not run on the host");
     }
 
     #[tokio::test]

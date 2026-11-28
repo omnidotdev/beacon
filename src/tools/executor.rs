@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::mcp::McpServerManager;
 use crate::plugins::PluginManager;
+use crate::tools::host_access::{HostAccess, is_host_tool};
 use crate::{Error, Result};
 
 /// Shared plugin manager type
@@ -35,6 +36,10 @@ pub fn classify(name: &str) -> ToolKind {
 }
 
 /// Executes tool calls via Synapse MCP, plugin subprocess, or direct MCP servers
+///
+/// Host tools (shell, plugins, direct MCP servers, browser) follow the
+/// boot-time [`HostAccess`] policy captured at construction: a cloud gateway
+/// neither offers nor runs them, whichever call site built the executor
 pub struct ToolExecutor {
     synapse: Arc<SynapseClient>,
     plugin_manager: SharedPluginManager,
@@ -43,11 +48,13 @@ pub struct ToolExecutor {
     exec_tool: Option<Arc<crate::tools::BuiltinExecTool>>,
     browser_tools: Option<Arc<crate::tools::BuiltinBrowserTools>>,
     mcp_manager: Option<Arc<McpServerManager>>,
+    host_access: HostAccess,
 }
 
 impl ToolExecutor {
     /// Create a new tool executor
-    pub const fn new(synapse: Arc<SynapseClient>, plugin_manager: SharedPluginManager) -> Self {
+    #[must_use]
+    pub fn new(synapse: Arc<SynapseClient>, plugin_manager: SharedPluginManager) -> Self {
         Self {
             synapse,
             plugin_manager,
@@ -56,7 +63,33 @@ impl ToolExecutor {
             exec_tool: None,
             browser_tools: None,
             mcp_manager: None,
+            host_access: HostAccess::current(),
         }
+    }
+
+    /// Override the captured host access policy (tests only)
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_host_access(mut self, access: HostAccess) -> Self {
+        self.host_access = access;
+        self
+    }
+
+    /// Refuse a tool call the host access policy does not permit
+    fn check_host_access(&self, name: &str) -> Result<()> {
+        if self.host_access.allows_host_tools() || !is_host_tool(name) {
+            return Ok(());
+        }
+
+        // A sandboxed shell is the one host tool a cloud gateway may run
+        if name == "Bash" && self.exec_tool.is_some() {
+            return Ok(());
+        }
+
+        tracing::warn!(tool = %name, "refused host tool call on a gateway without host access");
+        Err(Error::Tool(format!(
+            "tool not available on this gateway: {name}"
+        )))
     }
 
     /// Attach built-in memory tools to this executor
@@ -76,21 +109,28 @@ impl ToolExecutor {
     /// Attach built-in exec tool to this executor
     #[must_use]
     pub fn with_exec_tool(mut self, tool: Arc<crate::tools::BuiltinExecTool>) -> Self {
-        self.exec_tool = Some(tool);
+        // Off a self-hosted gateway only a tool bound to a strict sandbox is kept
+        if self.host_access.allows_shell() && tool.is_usable() {
+            self.exec_tool = Some(tool);
+        }
         self
     }
 
     /// Attach built-in browser tools to this executor
     #[must_use]
     pub fn with_browser_tools(mut self, tools: Arc<crate::tools::BuiltinBrowserTools>) -> Self {
-        self.browser_tools = Some(tools);
+        if self.host_access.allows_host_tools() {
+            self.browser_tools = Some(tools);
+        }
         self
     }
 
     /// Attach MCP server manager to this executor
     #[must_use]
     pub fn with_mcp_manager(mut self, manager: Arc<McpServerManager>) -> Self {
-        self.mcp_manager = Some(manager);
+        if self.host_access.allows_host_tools() {
+            self.mcp_manager = Some(manager);
+        }
         self
     }
 
@@ -118,8 +158,13 @@ impl ToolExecutor {
             }
         };
 
-        // Merge plugin tools
-        {
+        // Never let a remote tool list re-introduce a host tool
+        if !self.host_access.allows_host_tools() {
+            definitions.retain(|d| !is_host_tool(&d.function.name));
+        }
+
+        // Merge plugin tools (subprocesses on the host)
+        if self.host_access.allows_host_tools() {
             let pm_guard = self.plugin_manager.lock().await;
             for (scoped_name, tool_def) in pm_guard.tools() {
                 definitions.push(synapse_client::ToolDefinition {
@@ -189,6 +234,8 @@ impl ToolExecutor {
     ///
     /// Returns error if tool execution fails
     pub async fn execute(&self, name: &str, arguments: &str) -> Result<String> {
+        self.check_host_access(name)?;
+
         // Route built-in memory tools
         if name.starts_with("memory_")
             && let Some(ref mt) = self.memory_tools
@@ -403,5 +450,83 @@ mod tests {
         assert_eq!(classify("browser_type"), ToolKind::Mutate);
         // Unknown tools default to Mutate (safe default)
         assert_eq!(classify("unknown_tool"), ToolKind::Mutate);
+    }
+
+    fn executor(access: HostAccess) -> ToolExecutor {
+        // Nothing listens here, so remote tool listing fails fast and is skipped
+        let synapse = Arc::new(SynapseClient::new("http://127.0.0.1:9").unwrap());
+        let plugins = Arc::new(Mutex::new(PluginManager::new()));
+        let exec = crate::tools::BuiltinExecTool::new(std::path::PathBuf::from("/tmp"), vec![])
+            .with_host_access(access);
+        ToolExecutor::new(synapse, plugins)
+            .with_host_access(access)
+            .with_exec_tool(Arc::new(exec))
+    }
+
+    async fn tool_names(executor: &ToolExecutor) -> Vec<String> {
+        executor
+            .list_tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cloud_gateway_neither_offers_nor_runs_the_shell() {
+        let executor = executor(HostAccess::Denied);
+        assert!(!tool_names(&executor).await.contains(&"Bash".to_string()));
+
+        for (name, args) in [
+            ("Bash", r#"{"command": "env"}"#),
+            ("Read", r#"{"file_path": "/proc/self/environ"}"#),
+            ("WebFetch", r#"{"url": "http://10.0.0.1/"}"#),
+            ("browser_navigate", r#"{"url": "http://10.0.0.1/"}"#),
+            ("mcp_fs_read", "{}"),
+            ("some-plugin::run", "{}"),
+        ] {
+            let err = executor.execute(name, args).await.unwrap_err().to_string();
+            assert!(err.contains("not available"), "{name}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_executor_fails_closed_without_a_policy() {
+        // No policy is installed in unit tests, so construction must deny
+        let synapse = Arc::new(SynapseClient::new("http://127.0.0.1:9").unwrap());
+        let plugins = Arc::new(Mutex::new(PluginManager::new()));
+        let executor = ToolExecutor::new(synapse, plugins)
+            .with_exec_tool(Arc::new(crate::tools::BuiltinExecTool::default()));
+        assert!(!tool_names(&executor).await.contains(&"Bash".to_string()));
+        assert!(
+            executor
+                .execute("Bash", r#"{"command": "env"}"#)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_sandbox_mode_drops_an_unsandboxed_shell() {
+        let executor = executor(HostAccess::Sandboxed);
+        assert!(!tool_names(&executor).await.contains(&"Bash".to_string()));
+        assert!(
+            executor
+                .execute("Bash", r#"{"command": "env"}"#)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn self_hosted_gateway_keeps_the_shell() {
+        let executor = executor(HostAccess::Host);
+        assert!(tool_names(&executor).await.contains(&"Bash".to_string()));
+        let out = executor
+            .execute("Bash", r#"{"command": "echo hello"}"#)
+            .await
+            .unwrap();
+        assert!(out.contains("hello"));
     }
 }

@@ -5,6 +5,7 @@ mod browser_tools;
 mod cron;
 pub mod exec;
 pub mod executor;
+pub mod host_access;
 pub use agent_core::tools::loop_detection::{LoopDetector, LoopSeverity};
 pub use agent_core::tools::{ToolKind, ToolProvider};
 pub mod memory;
@@ -19,6 +20,7 @@ pub use browser::{
 pub use browser_tools::BuiltinBrowserTools;
 pub use cron::{BuiltinCronTools, CronBackend, CronTools, ScheduleInfo, ScheduleParams};
 pub use exec::BuiltinExecTool;
+pub use host_access::HostAccess;
 pub use memory::BuiltinMemoryTools;
 pub use sandbox::SandboxConfig;
 pub use sessions::{MessageInfo, SessionInfo, SessionTools};
