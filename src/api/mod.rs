@@ -614,7 +614,9 @@ impl ApiServerBuilder {
         }));
 
         let rate_limiter = if self.cloud_mode {
-            Some(rate_limit::create_limiter(120))
+            Some(rate_limit::create_limiter(
+                rate_limit::RateLimitConfig::from_lookup(|name| std::env::var(name).ok()),
+            ))
         } else {
             None
         };
