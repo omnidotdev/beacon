@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::{
     Router,
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     response::IntoResponse,
@@ -24,12 +24,6 @@ use crate::agent::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
 use crate::api::feedback::{FeedbackAnswer, FeedbackManager};
 use crate::context::ContextBuilder;
 use crate::events::{build_conversation_ended_event, publish};
-
-/// Optional query parameters for WebSocket connection
-#[derive(Debug, Deserialize)]
-struct WsQuery {
-    token: Option<String>,
-}
 
 /// Incoming WebSocket message from client
 #[derive(Debug, Deserialize)]
@@ -140,16 +134,11 @@ pub fn router(state: Arc<ApiState>) -> Router {
 async fn ws_upgrade(
     State(state): State<Arc<ApiState>>,
     Path(session_id): Path<String>,
-    query: Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    // A token in the URL is the old client's; taken only until every open
-    // client sends its token in the first frame instead
-    let token = query.0.token;
-    if token.is_some() {
-        tracing::debug!("WebSocket token passed in the URL (legacy client)");
-    }
-    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, token))
+    // The token comes in the first frame, never the URL (URLs land in proxy
+    // and server logs), so a query string is ignored
+    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id))
 }
 
 /// How long a client has to send its `auth` frame after connecting
@@ -184,12 +173,7 @@ async fn first_frame(receiver: &mut futures::stream::SplitStream<WebSocket>) -> 
 
 /// Handle WebSocket connection
 #[allow(clippy::too_many_lines)]
-async fn handle_socket(
-    socket: WebSocket,
-    state: Arc<ApiState>,
-    session_id: String,
-    token: Option<String>,
-) {
+async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: String) {
     let (mut sender, mut receiver) = socket.split();
 
     let feedback = Arc::new(FeedbackManager::new());
@@ -198,8 +182,8 @@ async fn handle_socket(
     // gateway that cannot check tokens takes whatever comes first as an
     // ordinary message
     let mut pending_first: Option<String> = None;
-    let token = if token.is_some() || state.jwt_cache.is_none() {
-        token
+    let token = if state.jwt_cache.is_none() {
+        None
     } else {
         match first_frame(&mut receiver).await {
             FirstFrame::Auth(token) => token,
