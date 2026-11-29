@@ -18,13 +18,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use super::gateway_error::UNAVAILABLE_MESSAGE;
-use super::{BillingState, CachedEntitlement, CachedUsage, WorkspaceError};
+use super::{BillingState, CachedEntitlement, WorkspaceError};
 use crate::api::jwt::JwksCache;
 use crate::api::managed::REAUTH_MESSAGE;
 
 const FEATURE_KEY_API_ACCESS: &str = "api_access";
 const FEATURE_KEY_VOICE_ENABLED: &str = "voice_enabled";
-const METER_KEY_CONVERSATIONS: &str = "conversations";
 
 /// Extract a Bearer token from the Authorization header
 fn extract_bearer(req: &Request) -> Option<String> {
@@ -203,44 +202,6 @@ async fn check_voice_entitlement(
     Ok(response.has_access)
 }
 
-/// Check the `conversations` usage meter, using cache when available.
-///
-/// Used by callers (e.g. WebSocket handler) to gate new conversation creation.
-///
-/// # Errors
-///
-/// Returns an error if the billing service cannot be reached or rejects the usage check.
-pub async fn check_conversations_usage(
-    state: &BillingState,
-    entity_type: &str,
-    entity_id: &str,
-) -> Result<bool, synapse_billing::BillingError> {
-    // Check cache first
-    if let Some(cached) = state
-        .cache
-        .get_usage(entity_type, entity_id, METER_KEY_CONVERSATIONS)
-    {
-        return Ok(cached.allowed);
-    }
-
-    // Cache miss — call Aether
-    let response = state
-        .client
-        .check_usage(entity_type, entity_id, METER_KEY_CONVERSATIONS, 1.0)
-        .await?;
-
-    state.cache.put_usage(
-        entity_type,
-        entity_id,
-        METER_KEY_CONVERSATIONS,
-        CachedUsage {
-            allowed: response.allowed,
-        },
-    );
-
-    Ok(response.allowed)
-}
-
 /// Why a request was refused
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
@@ -321,12 +282,5 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refusal, Refusal::Unavailable);
-    }
-
-    #[tokio::test]
-    async fn the_conversations_check_errors_when_aether_is_down() {
-        let billing = billing_down();
-        let checked = check_conversations_usage(&billing, "organization", PERSONAL).await;
-        assert!(checked.is_err());
     }
 }

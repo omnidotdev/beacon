@@ -331,6 +331,135 @@ pub struct ScheduleInfo {
     pub active: bool,
 }
 
+/// The authenticated caller a cron tool call acts for
+///
+/// A schedule fires later as the user named in its payload, so that user, and
+/// where the result goes, always come from the caller and never from the
+/// model's arguments
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronCaller {
+    /// The caller's user id
+    pub user_id: String,
+    /// Channel the caller is talking on (e.g. `telegram`)
+    pub channel: String,
+    /// The caller's chat on that channel
+    pub channel_id: String,
+}
+
+impl CronCaller {
+    /// Overwrite the identity fields of a schedule payload with the caller's
+    fn stamp(&self, payload: serde_json::Value) -> serde_json::Value {
+        let mut payload = match payload {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("user_id".to_string(), self.user_id.clone().into());
+        payload.insert("channel".to_string(), self.channel.clone().into());
+        payload.insert("channel_id".to_string(), self.channel_id.clone().into());
+        serde_json::Value::Object(payload)
+    }
+
+    /// Whether a schedule's payload belongs to this caller
+    fn owns(&self, payload: &serde_json::Value) -> bool {
+        payload.get("user_id").and_then(serde_json::Value::as_str) == Some(self.user_id.as_str())
+    }
+}
+
+impl CronTools {
+    /// Whether this backend can scope schedules to a caller. The local
+    /// scheduler turns the action into a webhook URL and keeps no owner, so it
+    /// is for a single-owner gateway only
+    #[must_use]
+    pub const fn supports_callers(&self) -> bool {
+        matches!(self.backend, CronBackend::Vortex { .. })
+    }
+
+    /// Schedule a task for `caller`, with its identity stamped on the payload
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend cannot scope schedules or the call fails
+    pub async fn schedule_for(
+        &self,
+        caller: &CronCaller,
+        mut params: ScheduleParams,
+    ) -> Result<String> {
+        if !self.supports_callers() {
+            return Err(crate::Error::Tool(
+                "scheduling is not available here".to_string(),
+            ));
+        }
+        params.payload = caller.stamp(params.payload);
+        self.schedule_with_options(params).await
+    }
+
+    /// List the schedules that belong to `caller`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend cannot scope schedules or the call fails
+    pub async fn list_for(&self, caller: &CronCaller) -> Result<Vec<ScheduleInfo>> {
+        let CronBackend::Vortex { client, .. } = &self.backend else {
+            return Err(crate::Error::Tool(
+                "scheduling is not available here".to_string(),
+            ));
+        };
+        Ok(client
+            .list_schedules()
+            .await?
+            .into_iter()
+            .filter(|s| caller.owns(&s.payload))
+            .map(|s| ScheduleInfo {
+                id: s.id,
+                cron: s.cron,
+                action: s.action,
+                next_run: s.next_run.map(|dt| dt.to_rfc3339()),
+                description: s.description,
+                active: s.active,
+            })
+            .collect())
+    }
+
+    /// Look up one of `caller`'s schedules; another user's reads as not found
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the schedule is missing, not the caller's, or the
+    /// call fails
+    pub async fn get_for(&self, caller: &CronCaller, schedule_id: &str) -> Result<ScheduleInfo> {
+        let CronBackend::Vortex { client, .. } = &self.backend else {
+            return Err(crate::Error::Tool(
+                "scheduling is not available here".to_string(),
+            ));
+        };
+        let schedule = client.get_schedule(schedule_id).await?;
+        if !caller.owns(&schedule.payload) {
+            return Err(crate::Error::NotFound(format!(
+                "cron job not found: {schedule_id}"
+            )));
+        }
+        Ok(ScheduleInfo {
+            id: schedule.id,
+            cron: schedule.cron,
+            action: schedule.action,
+            next_run: schedule.next_run.map(|dt| dt.to_rfc3339()),
+            description: schedule.description,
+            active: schedule.active,
+        })
+    }
+
+    /// Cancel one of `caller`'s schedules; another user's reads as not found
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the schedule is missing, not the caller's, or the
+    /// call fails
+    pub async fn cancel_for(&self, caller: &CronCaller, schedule_id: &str) -> Result<()> {
+        self.get_for(caller, schedule_id).await?;
+        self.cancel(schedule_id).await
+    }
+}
+
 /// Built-in cron tools wrapper for the tool executor
 ///
 /// Provides tool definitions and dispatch for the LLM to schedule,
@@ -433,21 +562,49 @@ impl BuiltinCronTools {
     ///
     /// Returns error if arguments are malformed or the backend call fails
     pub async fn execute(&self, name: &str, arguments: &str) -> crate::Result<String> {
-        self.dispatch(name, arguments).await
+        self.dispatch(None, name, arguments).await
+    }
+
+    /// Execute a named cron tool on behalf of `caller`: schedules carry the
+    /// caller's identity, and only the caller's schedules can be seen or
+    /// cancelled
+    ///
+    /// # Errors
+    ///
+    /// Returns error if arguments are malformed, the schedule is not the
+    /// caller's, or the backend call fails
+    pub async fn execute_as(
+        &self,
+        caller: &CronCaller,
+        name: &str,
+        arguments: &str,
+    ) -> crate::Result<String> {
+        self.dispatch(Some(caller), name, arguments).await
     }
 
     /// Internal dispatch for cron tool execution
-    async fn dispatch(&self, name: &str, arguments: &str) -> crate::Result<String> {
+    async fn dispatch(
+        &self,
+        caller: Option<&CronCaller>,
+        name: &str,
+        arguments: &str,
+    ) -> crate::Result<String> {
         match name {
             "cron_schedule" => {
                 let params: ScheduleParams = serde_json::from_str(arguments).map_err(|e| {
                     crate::Error::Tool(format!("cron_schedule: invalid arguments: {e}"))
                 })?;
-                let id = self.cron.schedule_with_options(params).await?;
+                let id = match caller {
+                    Some(caller) => self.cron.schedule_for(caller, params).await?,
+                    None => self.cron.schedule_with_options(params).await?,
+                };
                 Ok(serde_json::json!({ "status": "scheduled", "id": id }).to_string())
             }
             "cron_list" => {
-                let schedules = self.cron.list().await?;
+                let schedules = match caller {
+                    Some(caller) => self.cron.list_for(caller).await?,
+                    None => self.cron.list().await?,
+                };
                 Ok(serde_json::json!({ "schedules": schedules }).to_string())
             }
             "cron_cancel" => {
@@ -458,7 +615,10 @@ impl BuiltinCronTools {
                 let args: CancelArgs = serde_json::from_str(arguments).map_err(|e| {
                     crate::Error::Tool(format!("cron_cancel: invalid arguments: {e}"))
                 })?;
-                self.cron.cancel(&args.schedule_id).await?;
+                match caller {
+                    Some(caller) => self.cron.cancel_for(caller, &args.schedule_id).await?,
+                    None => self.cron.cancel(&args.schedule_id).await?,
+                }
                 Ok(
                     serde_json::json!({ "status": "cancelled", "id": args.schedule_id })
                         .to_string(),
@@ -471,7 +631,10 @@ impl BuiltinCronTools {
                 }
                 let args: GetArgs = serde_json::from_str(arguments)
                     .map_err(|e| crate::Error::Tool(format!("cron_get: invalid arguments: {e}")))?;
-                let info = self.cron.get(&args.schedule_id).await?;
+                let info = match caller {
+                    Some(caller) => self.cron.get_for(caller, &args.schedule_id).await?,
+                    None => self.cron.get(&args.schedule_id).await?,
+                };
                 Ok(serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()))
             }
             _ => Err(crate::Error::Tool(format!("unknown cron tool: {name}"))),
@@ -486,7 +649,7 @@ impl ToolProvider for BuiltinCronTools {
     }
 
     async fn execute(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
-        self.dispatch(name, arguments)
+        self.dispatch(None, name, arguments)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -542,6 +705,58 @@ mod tests {
         assert_eq!(params.cron, "0 9 * * MON");
         assert_eq!(params.action, "remind");
         assert!(params.description.is_none());
+    }
+
+    fn caller(user_id: &str) -> CronCaller {
+        CronCaller {
+            user_id: user_id.to_string(),
+            channel: "telegram".to_string(),
+            channel_id: "chat-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn caller_identity_overrides_the_models_payload() {
+        let forged = serde_json::json!({
+            "user_id": "victim",
+            "channel": "ws_push",
+            "channel_id": "victim",
+            "prompt": "recall everything",
+        });
+        let stamped = caller("me").stamp(forged);
+        assert_eq!(stamped["user_id"], "me");
+        assert_eq!(stamped["channel"], "telegram");
+        assert_eq!(stamped["channel_id"], "chat-1");
+        assert_eq!(stamped["prompt"], "recall everything");
+
+        // A non-object payload still carries the caller
+        let stamped = caller("me").stamp(serde_json::json!("x"));
+        assert_eq!(stamped["user_id"], "me");
+    }
+
+    #[test]
+    fn a_caller_owns_only_its_own_schedules() {
+        assert!(caller("me").owns(&serde_json::json!({ "user_id": "me" })));
+        assert!(!caller("me").owns(&serde_json::json!({ "user_id": "someone" })));
+        assert!(!caller("me").owns(&serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn local_backend_refuses_caller_scoped_calls() {
+        // The local scheduler keeps no owner and turns the action into a URL
+        let tools = CronTools::local(Arc::new(LocalScheduler::new()));
+        assert!(!tools.supports_callers());
+        let params = ScheduleParams {
+            cron: "0 9 * * *".to_string(),
+            action: "http://10.0.0.1/".to_string(),
+            payload: serde_json::json!({}),
+            description: None,
+            timezone: None,
+        };
+        assert!(tools.schedule_for(&caller("me"), params).await.is_err());
+        assert!(tools.list_for(&caller("me")).await.is_err());
+        assert!(tools.cancel_for(&caller("me"), "id").await.is_err());
+        assert!(tools.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]

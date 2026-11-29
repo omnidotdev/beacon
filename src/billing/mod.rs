@@ -296,6 +296,30 @@ impl BillingState {
         }
     }
 
+    /// A billing entity's web conversation cap (`None` for no cap), from its
+    /// `max_conversations` entitlement, cached for the TTL
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Aether cannot be reached or rejects the lookup
+    pub async fn conversation_limit(
+        &self,
+        entity: &BillingEntity,
+    ) -> Result<Option<u64>, synapse_billing::BillingError> {
+        if let Some(limit) = self.cache.get_conversation_limit(entity) {
+            return Ok(limit);
+        }
+
+        let entitlements = self
+            .client
+            .get_entitlements(entity.kind(), &entity.entity_id)
+            .await?;
+        let limit = tier::conversation_limit(&entitlements);
+
+        self.cache.put_conversation_limit(entity, limit);
+        Ok(limit)
+    }
+
     /// Resolve a billing entity's plan tier, cached for the TTL
     pub async fn entity_tier(&self, entity: &BillingEntity) -> PlanTier {
         if let Some(tier) = self.cache.get_tier(entity) {
@@ -342,14 +366,6 @@ struct EntitlementKey {
     feature_key: String,
 }
 
-/// Cache key for usage checks
-#[derive(Debug, Hash, Eq, PartialEq, Clone)]
-struct UsageKey {
-    entity_type: String,
-    entity_id: String,
-    meter_key: String,
-}
-
 /// Cached entitlement result
 ///
 /// Both granted (`has_access: true`) and denied (`has_access: false`) outcomes
@@ -362,21 +378,12 @@ pub struct CachedEntitlement {
     pub has_access: bool,
 }
 
-/// Cached usage check result
-///
-/// `allowed: false` results are also cached for the full TTL so that
-/// exhausted-quota requests don't spam Aether. Users who add more quota will
-/// see it reflected after at most one TTL period.
-#[derive(Clone, Debug)]
-pub struct CachedUsage {
-    pub allowed: bool,
-}
-
-/// TTL-based cache for entitlement and usage check results
+/// TTL-based cache for entitlement and plan limit lookups
 #[derive(Clone, Debug)]
 pub struct BillingCache {
     entitlements: Cache<EntitlementKey, CachedEntitlement>,
-    usage: Cache<UsageKey, CachedUsage>,
+    /// Each workspace's web conversation cap (`None` for no cap)
+    conversation_limits: Cache<BillingEntity, Option<u64>>,
     tiers: Cache<BillingEntity, PlanTier>,
 }
 
@@ -390,7 +397,7 @@ impl BillingCache {
                 .max_capacity(1024)
                 .time_to_live(ttl)
                 .build(),
-            usage: Cache::builder()
+            conversation_limits: Cache::builder()
                 .max_capacity(1024)
                 .time_to_live(ttl)
                 .build(),
@@ -434,37 +441,15 @@ impl BillingCache {
         );
     }
 
-    /// Look up a cached usage check result
+    /// Look up a billing entity's cached web conversation cap
     #[must_use]
-    pub fn get_usage(
-        &self,
-        entity_type: &str,
-        entity_id: &str,
-        meter_key: &str,
-    ) -> Option<CachedUsage> {
-        self.usage.get(&UsageKey {
-            entity_type: entity_type.to_string(),
-            entity_id: entity_id.to_string(),
-            meter_key: meter_key.to_string(),
-        })
+    pub fn get_conversation_limit(&self, entity: &BillingEntity) -> Option<Option<u64>> {
+        self.conversation_limits.get(entity)
     }
 
-    /// Store a usage check result in the cache
-    pub fn put_usage(
-        &self,
-        entity_type: &str,
-        entity_id: &str,
-        meter_key: &str,
-        value: CachedUsage,
-    ) {
-        self.usage.insert(
-            UsageKey {
-                entity_type: entity_type.to_string(),
-                entity_id: entity_id.to_string(),
-                meter_key: meter_key.to_string(),
-            },
-            value,
-        );
+    /// Store a billing entity's web conversation cap in the cache
+    pub fn put_conversation_limit(&self, entity: &BillingEntity, limit: Option<u64>) {
+        self.conversation_limits.insert(entity.clone(), limit);
     }
 
     /// Look up a cached plan tier for a billing entity

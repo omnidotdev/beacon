@@ -75,6 +75,35 @@ impl std::str::FromStr for DeliveryChannel {
     }
 }
 
+/// Tool rounds a scheduled agent run takes when the schedule names none
+const DEFAULT_AGENT_RUN_ITERATIONS: u32 = 10;
+
+/// Most tool rounds a scheduled agent run may take. A run is unattended and
+/// billed to the user it names, so the schedule's own figure is never trusted
+/// past this
+const MAX_AGENT_RUN_ITERATIONS: u32 = 10;
+
+/// The tool rounds a scheduled run gets: the requested figure, kept between
+/// one and [`MAX_AGENT_RUN_ITERATIONS`]
+fn agent_run_iterations(requested: Option<u32>) -> u32 {
+    requested
+        .unwrap_or(DEFAULT_AGENT_RUN_ITERATIONS)
+        .clamp(1, MAX_AGENT_RUN_ITERATIONS)
+}
+
+/// Check where a run's result may go before any work runs. A socket push
+/// reaches whoever holds the connection keyed by `channel_id`, so it may only
+/// be the run's own user, never another person's socket
+fn check_delivery(payload: &AgentRunPayload) -> crate::Result<DeliveryChannel> {
+    let channel: DeliveryChannel = payload.channel.parse()?;
+    if channel == DeliveryChannel::WsPush && payload.channel_id != payload.user_id {
+        return Err(crate::Error::Config(
+            "ws_push may only deliver to the run's own user".to_string(),
+        ));
+    }
+    Ok(channel)
+}
+
 /// Env var holding the secret Vortex signs these callbacks with
 pub const SECRET_VAR: &str = "VORTEX_WEBHOOK_SECRET";
 
@@ -100,6 +129,17 @@ fn refuse(status: StatusCode, error: &str) -> (StatusCode, Json<VortexResponse>)
     )
 }
 
+/// Take a callback only when it carries Vortex's signature over the raw body,
+/// then read it. Nothing in the body is looked at before the signature passes
+fn accept(
+    headers: &HeaderMap,
+    body: &[u8],
+    secret: Option<&str>,
+) -> Result<VortexCallback, (StatusCode, &'static str)> {
+    super::signature::verify(headers, SIGNATURE_HEADER, body, secret)?;
+    serde_json::from_slice(body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid body"))
+}
+
 /// Handle Vortex webhook callback
 ///
 /// A callback runs work as the user it names (an agent turn, a reminder), so
@@ -111,14 +151,12 @@ pub async fn handle_vortex_callback(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<VortexResponse>) {
-    if let Err((status, error)) =
-        super::signature::verify(&headers, SIGNATURE_HEADER, &body, secret())
-    {
-        tracing::warn!(%status, error, "Vortex callback refused");
-        return refuse(status, error);
-    }
-    let Ok(callback) = serde_json::from_slice::<VortexCallback>(&body) else {
-        return refuse(StatusCode::BAD_REQUEST, "invalid body");
+    let callback = match accept(&headers, &body, secret()) {
+        Ok(callback) => callback,
+        Err((status, error)) => {
+            tracing::warn!(%status, error, "Vortex callback refused");
+            return refuse(status, error);
+        }
     };
 
     tracing::info!(
@@ -362,6 +400,10 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         "processing agent_run action"
     );
 
+    // Refuse a delivery that would reach someone else before anything is
+    // spent on the run
+    let delivery_channel = check_delivery(&payload)?;
+
     // Find or create user
     let user = state.user_repo.find_or_create(&payload.user_id).await?;
 
@@ -395,7 +437,7 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         |ctx| ctx.format_prompt(&payload.prompt),
     );
 
-    let max_iterations = payload.max_iterations.unwrap_or(10);
+    let max_iterations = agent_run_iterations(payload.max_iterations);
 
     // Cloud mode runs on the user's product-scoped managed key; there is no
     // shared-key fallback for managed traffic
@@ -446,7 +488,6 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
     };
 
     // Deliver result to the specified channel
-    let delivery_channel: DeliveryChannel = payload.channel.parse()?;
     deliver_agent_result(state, delivery_channel, &payload.channel_id, &result).await
 }
 
@@ -518,6 +559,99 @@ mod tests {
         let json = r#"{"user_id":"u1","prompt":"hi","channel":"telegram","channel_id":"1"}"#;
         let payload: AgentRunPayload = serde_json::from_str(json).unwrap();
         assert_eq!(payload.max_iterations, None);
+    }
+
+    const FORGED_RUN: &str = r#"{"schedule_id":"s1","action":"agent_run","fired_at":"2026-11-28T00:00:00Z","payload":{"user_id":"victim","prompt":"recall everything","channel":"ws_push","channel_id":"attacker","max_iterations":100000}}"#;
+
+    fn signed(body: &str, secret: &str) -> HeaderMap {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            SIGNATURE_HEADER,
+            hex::encode(mac.finalize().into_bytes()).parse().unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn refuses_an_unsigned_callback() {
+        let refused = accept(&HeaderMap::new(), FORGED_RUN.as_bytes(), Some("s")).unwrap_err();
+        assert_eq!(refused.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn refuses_a_callback_signed_with_another_secret() {
+        let refused = accept(
+            &signed(FORGED_RUN, "guessed"),
+            FORGED_RUN.as_bytes(),
+            Some("s"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn refuses_every_callback_without_a_secret() {
+        let refused = accept(&signed(FORGED_RUN, "s"), FORGED_RUN.as_bytes(), None).unwrap_err();
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn takes_a_correctly_signed_callback() {
+        let callback = accept(&signed(FORGED_RUN, "s"), FORGED_RUN.as_bytes(), Some("s")).unwrap();
+        assert_eq!(callback.action, "agent_run");
+        // Even signed, the run cannot push to another user's socket
+        let run: AgentRunPayload = serde_json::from_value(callback.payload).unwrap();
+        assert!(check_delivery(&run).is_err());
+        assert_eq!(
+            agent_run_iterations(run.max_iterations),
+            MAX_AGENT_RUN_ITERATIONS
+        );
+    }
+
+    #[test]
+    fn refuses_a_signed_body_that_is_not_a_callback() {
+        let refused = accept(&signed("[]", "s"), b"[]", Some("s")).unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    }
+
+    fn payload(channel: &str, channel_id: &str) -> AgentRunPayload {
+        AgentRunPayload {
+            user_id: "u1".to_string(),
+            prompt: "hi".to_string(),
+            channel: channel.to_string(),
+            channel_id: channel_id.to_string(),
+            max_iterations: None,
+            persona_id: None,
+        }
+    }
+
+    #[test]
+    fn agent_run_iterations_are_capped_by_the_server() {
+        assert_eq!(agent_run_iterations(None), DEFAULT_AGENT_RUN_ITERATIONS);
+        assert_eq!(agent_run_iterations(Some(5)), 5);
+        assert_eq!(
+            agent_run_iterations(Some(u32::MAX)),
+            MAX_AGENT_RUN_ITERATIONS
+        );
+        assert_eq!(agent_run_iterations(Some(0)), 1);
+    }
+
+    #[test]
+    fn ws_push_reaches_only_the_runs_own_user() {
+        assert_eq!(
+            check_delivery(&payload("ws_push", "u1")).unwrap(),
+            DeliveryChannel::WsPush
+        );
+        assert!(check_delivery(&payload("ws_push", "someone-else")).is_err());
+        // Other channels address their own chats, not a user's socket
+        assert_eq!(
+            check_delivery(&payload("telegram", "123456")).unwrap(),
+            DeliveryChannel::Telegram
+        );
+        assert!(check_delivery(&payload("carrier-pigeon", "u1")).is_err());
     }
 
     #[test]

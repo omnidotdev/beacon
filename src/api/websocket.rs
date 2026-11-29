@@ -281,15 +281,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
             }
         };
         if let Some(entity) = entity {
-            match crate::billing::middleware::check_conversations_usage(
-                billing_state,
-                entity.kind(),
-                &entity.entity_id,
-            )
-            .await
+            match may_open_conversation(&state, billing_state, &entity, user_id, &session_id).await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                ConversationCheck::Allowed => {}
+                ConversationCheck::OverLimit => {
                     let error = WsOutgoing::Error {
                         code: "conversations_limit".to_string(),
                         message: "Conversation limit reached for your plan".to_string(),
@@ -299,12 +294,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
                     }
                     return;
                 }
-                Err(e) => {
+                ConversationCheck::Unavailable => {
                     // Fail closed: an unchecked conversation could spend unbilled
-                    tracing::error!(
-                        error = %e,
-                        "Aether unreachable for conversations check, refusing"
-                    );
                     send_billing_unavailable(&mut sender).await;
                     return;
                 }
@@ -460,6 +451,63 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     ));
 
     tracing::info!(session_id = %session_id, "WebSocket disconnected");
+}
+
+/// Outcome of the plan's conversation cap check for a new socket
+#[derive(Debug, PartialEq, Eq)]
+enum ConversationCheck {
+    /// The conversation may open
+    Allowed,
+    /// A new conversation would go past the plan's cap
+    OverLimit,
+    /// The cap could not be checked (fail closed)
+    Unavailable,
+}
+
+/// Whether a user may open web conversation `session_id` under their plan's
+/// conversation cap. Reopening one they already have is always allowed; a new
+/// one must fit under the cap, counted from the conversations they keep (a
+/// deleted conversation frees its place). A lookup that cannot be answered
+/// refuses, like every other billing check
+async fn may_open_conversation(
+    state: &ApiState,
+    billing: &crate::billing::BillingState,
+    entity: &crate::providers::provisioner::BillingEntity,
+    user_id: &str,
+    session_id: &str,
+) -> ConversationCheck {
+    match state
+        .session_repo
+        .web_conversation_exists(user_id, session_id)
+        .await
+    {
+        Ok(true) => return ConversationCheck::Allowed,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "conversation lookup failed, refusing");
+            return ConversationCheck::Unavailable;
+        }
+    }
+
+    let limit = match billing.conversation_limit(entity).await {
+        Ok(Some(limit)) => limit,
+        Ok(None) => return ConversationCheck::Allowed,
+        Err(e) => {
+            tracing::error!(error = %e, "Aether unreachable for conversations check, refusing");
+            return ConversationCheck::Unavailable;
+        }
+    };
+
+    match state.session_repo.count_web_conversations(user_id).await {
+        Ok(existing) if crate::billing::tier::may_start_conversation(Some(limit), existing) => {
+            ConversationCheck::Allowed
+        }
+        Ok(_) => ConversationCheck::OverLimit,
+        Err(e) => {
+            tracing::error!(error = %e, "conversation count failed, refusing");
+            ConversationCheck::Unavailable
+        }
+    }
 }
 
 /// Handle a single incoming message

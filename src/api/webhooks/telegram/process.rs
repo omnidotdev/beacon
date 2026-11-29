@@ -494,7 +494,12 @@ pub async fn process_telegram_message(
             Arc::clone(synapse),
             state.plugin_manager.clone(),
         )
-        .with_exec_tool(exec_tool);
+        .with_exec_tool(exec_tool)
+        .with_cron_caller(crate::tools::CronCaller {
+            user_id: user.id.clone(),
+            channel: "telegram".to_string(),
+            channel_id: msg.channel_id.clone(),
+        });
         if let Some(ref ct) = state.cron_tools {
             executor = executor.with_cron_tools(Arc::clone(ct));
         }
