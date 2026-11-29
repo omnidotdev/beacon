@@ -18,7 +18,9 @@ pub use browser::{
     BrowserController, BrowserControllerConfig, BrowserError, ElementInfo, PageContent, Screenshot,
 };
 pub use browser_tools::BuiltinBrowserTools;
-pub use cron::{BuiltinCronTools, CronBackend, CronTools, ScheduleInfo, ScheduleParams};
+pub use cron::{
+    BuiltinCronTools, CronBackend, CronCaller, CronTools, ScheduleInfo, ScheduleParams,
+};
 pub use exec::BuiltinExecTool;
 pub use host_access::HostAccess;
 pub use memory::BuiltinMemoryTools;

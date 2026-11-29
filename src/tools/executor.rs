@@ -48,6 +48,7 @@ pub struct ToolExecutor {
     exec_tool: Option<Arc<crate::tools::BuiltinExecTool>>,
     browser_tools: Option<Arc<crate::tools::BuiltinBrowserTools>>,
     mcp_manager: Option<Arc<McpServerManager>>,
+    cron_caller: Option<crate::tools::CronCaller>,
     host_access: HostAccess,
 }
 
@@ -63,6 +64,7 @@ impl ToolExecutor {
             exec_tool: None,
             browser_tools: None,
             mcp_manager: None,
+            cron_caller: None,
             host_access: HostAccess::current(),
         }
     }
@@ -103,6 +105,14 @@ impl ToolExecutor {
     #[must_use]
     pub fn with_cron_tools(mut self, tools: Arc<crate::tools::BuiltinCronTools>) -> Self {
         self.cron_tools = Some(tools);
+        self
+    }
+
+    /// Act for this authenticated caller in cron tool calls: schedules carry
+    /// the caller's identity and only the caller's schedules are visible
+    #[must_use]
+    pub fn with_cron_caller(mut self, caller: crate::tools::CronCaller) -> Self {
+        self.cron_caller = Some(caller);
         self
     }
 
@@ -243,11 +253,19 @@ impl ToolExecutor {
             return mt.execute(name, arguments).await;
         }
 
-        // Route built-in cron tools
+        // Route built-in cron tools. Off a self-hosted gateway they act only
+        // for an authenticated caller, never for a user the model names
         if name.starts_with("cron_")
             && let Some(ref ct) = self.cron_tools
         {
-            return ct.execute(name, arguments).await;
+            return match (&self.cron_caller, self.host_access.allows_host_tools()) {
+                // A self-hosted gateway is its owner's: keep its schedules whole
+                (_, true) => ct.execute(name, arguments).await,
+                (Some(caller), false) => ct.execute_as(caller, name, arguments).await,
+                (None, false) => Err(Error::Tool(format!(
+                    "tool not available on this gateway: {name}"
+                ))),
+            };
         }
 
         // Route built-in exec tool
@@ -517,6 +535,29 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_cron_tools_need_an_authenticated_caller() {
+        let cron = crate::tools::CronTools::local(Arc::new(crate::cron::LocalScheduler::new()));
+        let cron = Arc::new(crate::tools::BuiltinCronTools::new(cron));
+        let args = r#"{"cron": "0 9 * * *", "action": "http://10.0.0.1/", "payload": {"user_id": "victim"}}"#;
+
+        let anonymous = executor(HostAccess::Denied).with_cron_tools(Arc::clone(&cron));
+        let err = anonymous.execute("cron_schedule", args).await.unwrap_err();
+        assert!(err.to_string().contains("not available"), "{err}");
+
+        // With a caller, the local scheduler still refuses: it keeps no owner
+        let caller = crate::tools::CronCaller {
+            user_id: "me".to_string(),
+            channel: "telegram".to_string(),
+            channel_id: "chat".to_string(),
+        };
+        let scoped = executor(HostAccess::Denied)
+            .with_cron_tools(Arc::clone(&cron))
+            .with_cron_caller(caller);
+        assert!(scoped.execute("cron_schedule", args).await.is_err());
+        assert!(scoped.execute("cron_list", "{}").await.is_err());
     }
 
     #[tokio::test]

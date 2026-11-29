@@ -498,6 +498,44 @@ impl SessionRepo {
         Ok(deleted)
     }
 
+    /// Whether a user already has the web conversation `channel_id` (the
+    /// app's conversation id). A conversation exists once its first message
+    /// has been taken
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn web_conversation_exists(&self, user_id: &str, channel_id: &str) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sessions \
+             WHERE channel = 'web' AND user_id = $1 AND channel_id = $2",
+        )
+        .bind(user_id.to_string())
+        .bind(channel_id.to_string())
+        .fetch_one(self.pool.pool())
+        .await?;
+
+        Ok(count > 0)
+    }
+
+    /// Count a user's web conversations (one per app conversation id, however
+    /// many agents answered in it)
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn count_web_conversations(&self, user_id: &str) -> Result<usize> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT channel_id) FROM sessions \
+             WHERE channel = 'web' AND user_id = $1",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(self.pool.pool())
+        .await?;
+
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
     /// Delete sessions older than the given number of days
     ///
     /// Returns the number of sessions deleted
@@ -781,6 +819,49 @@ mod tests {
             .unwrap();
         assert_ne!(mine.id, theirs.id);
         assert_eq!(theirs.user_id, "other-user");
+    }
+
+    #[tokio::test]
+    async fn counts_only_a_users_own_web_conversations() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('other-user')")
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        for channel_id in ["conv-1", "conv-2"] {
+            repo.find_or_create("test-user", "web", channel_id, "orin")
+                .await
+                .unwrap();
+        }
+        // Another agent in the same conversation is still one conversation
+        repo.find_or_create_with_agent("test-user", "web", "conv-1", "orin", "helper")
+            .await
+            .unwrap();
+        repo.find_or_create("test-user", "discord", "chan", "orin")
+            .await
+            .unwrap();
+        repo.find_or_create("other-user", "web", "conv-9", "orin")
+            .await
+            .unwrap();
+
+        assert_eq!(repo.count_web_conversations("test-user").await.unwrap(), 2);
+        assert!(
+            repo.web_conversation_exists("test-user", "conv-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .web_conversation_exists("test-user", "conv-9")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .web_conversation_exists("test-user", "chan")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

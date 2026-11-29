@@ -17,6 +17,9 @@ pub const GATEWAY_DEFAULT_MODEL: &str = "auto";
 /// Entitlement feature key carrying the plan tier
 const TIER_FEATURE_KEY: &str = "tier";
 
+/// Entitlement feature key carrying how many web conversations a plan keeps
+const CONVERSATIONS_FEATURE_KEY: &str = "max_conversations";
+
 /// Coarse plan tier, as far as model defaults are concerned
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanTier {
@@ -74,6 +77,36 @@ pub fn tier_name(entitlements: &EntitlementsResponse) -> Option<String> {
     } else {
         Some(tier)
     }
+}
+
+/// How many web conversations the plan keeps, or `None` for no cap.
+///
+/// The value may arrive as a JSON number, a numeric string, or JSONB-quoted
+/// text. A negative value (`-1`) is the catalog's unlimited, and a missing or
+/// unreadable value sets no cap: the cap is a plan limit, not a spend guard
+/// (credits bound spend)
+#[must_use]
+pub fn conversation_limit(entitlements: &EntitlementsResponse) -> Option<u64> {
+    let value = entitlements
+        .entitlements
+        .iter()
+        .find(|e| e.feature_key == CONVERSATIONS_FEATURE_KEY)
+        .and_then(|e| e.value.as_ref())?;
+
+    let limit = match value {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().trim_matches('"').trim().parse().ok(),
+        _ => None,
+    }?;
+
+    u64::try_from(limit).ok()
+}
+
+/// Whether a user who keeps `existing` web conversations may start another
+/// under `limit`
+#[must_use]
+pub fn may_start_conversation(limit: Option<u64>, existing: usize) -> bool {
+    limit.is_none_or(|limit| u64::try_from(existing).unwrap_or(u64::MAX) < limit)
 }
 
 #[cfg(test)]
@@ -157,5 +190,43 @@ mod tests {
         );
         let r = response(&serde_json::json!([{ "featureKey": "tier", "value": null }]));
         assert_eq!(tier_from_entitlements(&r), PlanTier::Free);
+    }
+    #[test]
+    fn conversation_limit_reads_every_wire_shape() {
+        for value in [
+            serde_json::json!(5),
+            serde_json::json!("5"),
+            serde_json::json!("\"5\""),
+        ] {
+            let r = response(&serde_json::json!([
+                { "featureKey": "max_conversations", "value": value }
+            ]));
+            assert_eq!(conversation_limit(&r), Some(5), "{value}");
+        }
+    }
+
+    #[test]
+    fn unlimited_or_missing_sets_no_conversation_cap() {
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!("-1"),
+            serde_json::json!(null),
+        ] {
+            let r = response(&serde_json::json!([
+                { "featureKey": "max_conversations", "value": value }
+            ]));
+            assert_eq!(conversation_limit(&r), None, "{value}");
+        }
+        assert_eq!(conversation_limit(&response(&serde_json::json!([]))), None);
+    }
+
+    #[test]
+    fn the_cap_binds_at_the_limit() {
+        assert!(may_start_conversation(Some(5), 0));
+        assert!(may_start_conversation(Some(5), 4));
+        assert!(!may_start_conversation(Some(5), 5));
+        assert!(!may_start_conversation(Some(5), 9));
+        assert!(!may_start_conversation(Some(0), 0));
+        assert!(may_start_conversation(None, 10_000));
     }
 }
