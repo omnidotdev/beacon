@@ -350,11 +350,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
             )
             .await
         {
-            let error = WsOutgoing::Error {
-                code: "internal_error".to_string(),
-                message: e.to_string(),
-            };
-            let _ = tx.send(error).await;
+            let _ = tx.send(internal_error(&e)).await;
         }
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
@@ -369,11 +365,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
                     )
                     .await
                     {
-                        let error = WsOutgoing::Error {
-                            code: "internal_error".to_string(),
-                            message: e.to_string(),
-                        };
-                        let _ = tx.send(error).await;
+                        let _ = tx.send(internal_error(&e)).await;
                     }
                 }
                 Message::Ping(data) => {
@@ -1011,13 +1003,10 @@ async fn handle_chat_message(
                 send_error(&tx, failure.code(), failure.user_message()).await?;
                 return Ok(());
             }
-            let error = WsOutgoing::Error {
-                code: "agent_error".to_string(),
-                message: e.to_string(),
-            };
-            tx.send(error)
-                .await
-                .map_err(|_| crate::Error::Config("channel closed".to_string()))?;
+            // Any other failure gets a plain message the user can retry
+            // from, never the error's internals
+            let (code, message) = turn_failure_reply(&e);
+            send_error(&tx, code, message.to_string()).await?;
             return Ok(());
         }
     };
@@ -1076,6 +1065,34 @@ async fn handle_chat_message(
     }
 
     Ok(())
+}
+
+/// User-facing copy for a message that could not be handled
+const INTERNAL_ERROR_MESSAGE: &str = "Something went wrong. Please try again.";
+
+/// The error frame for a message that could not be handled: the detail is
+/// logged here, and the client gets a plain message with no internals
+fn internal_error(error: &crate::Error) -> WsOutgoing {
+    tracing::error!(error = %error, "failed to handle WebSocket message");
+    WsOutgoing::Error {
+        code: "internal_error".to_string(),
+        message: INTERNAL_ERROR_MESSAGE.to_string(),
+    }
+}
+
+/// Error code sent for a turn that failed for a reason other than billing
+const CODE_AGENT_ERROR: &str = "agent_error";
+
+/// The error code and user-facing message for a turn that failed without a
+/// gateway billing refusal: an unusable answer says why in plain words, and
+/// anything else reads as a reply that could not be finished
+const fn turn_failure_reply(error: &crate::Error) -> (&'static str, &'static str) {
+    use crate::agent::answer::{ANSWER_FAILED_MESSAGE, CODE_ANSWER_FAILED};
+
+    match error {
+        crate::Error::UnusableAnswer(unusable) => (CODE_ANSWER_FAILED, unusable.user_message()),
+        _ => (CODE_AGENT_ERROR, ANSWER_FAILED_MESSAGE),
+    }
 }
 
 /// Resolve a provider client from the local `SQLite` key store (self-hosted path)
@@ -1215,6 +1232,38 @@ async fn resolve_user_synapse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_answer_fails_with_its_own_code_and_plain_words() {
+        use crate::agent::answer::UnusableAnswer;
+
+        let (code, message) =
+            turn_failure_reply(&crate::Error::UnusableAnswer(UnusableAnswer::Empty));
+        assert_eq!(code, "answer_failed");
+        assert_eq!(
+            message,
+            "Beacon couldn't finish that reply. Please try again."
+        );
+
+        let (code, message) =
+            turn_failure_reply(&crate::Error::UnusableAnswer(UnusableAnswer::Refused));
+        assert_eq!(code, "answer_failed");
+        assert!(message.contains("can't help"));
+    }
+
+    #[test]
+    fn other_turn_failures_never_show_their_internals() {
+        let error = crate::Error::Agent("500 internal_error: upstream provider timeout".into());
+        let (code, message) = turn_failure_reply(&error);
+        assert_eq!(code, "agent_error");
+        assert!(!message.contains("500"));
+        assert!(!message.contains("provider"));
+
+        let frame = internal_error(&crate::Error::Database("no message stored".into()));
+        let json = serde_json::to_string(&frame).unwrap();
+        assert!(json.contains("internal_error"));
+        assert!(!json.contains("no message stored"));
+    }
 
     #[test]
     fn tool_start_serializes() {

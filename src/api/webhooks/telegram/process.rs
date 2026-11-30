@@ -6,6 +6,7 @@ use futures::StreamExt as _;
 
 use super::media::extract_media_file_refs;
 use super::types::TelegramMessage;
+use crate::agent::answer::CallEnd;
 use crate::api::ApiState;
 use crate::channels::{Attachment, Channel, IncomingMessage};
 use crate::context::{ContextBuilder, ContextConfig};
@@ -490,6 +491,9 @@ pub async fn process_telegram_message(
             synapse_client::Message::user(&augmented_prompt),
         ];
         let mut final_response = String::new();
+        // How the last model call ended, so a blank or broken answer is
+        // delivered as a clear message instead of an empty post
+        let mut last_end = CallEnd::Finished;
         let mut executor = crate::tools::executor::ToolExecutor::new(
             Arc::clone(synapse),
             state.plugin_manager.clone(),
@@ -523,6 +527,7 @@ pub async fn process_telegram_message(
                     let mut turn_text = String::new();
                     let mut pending_tool_calls: Vec<PendingToolCall> = Vec::new();
                     let mut finish_reason: Option<String> = None;
+                    let mut stream_finished = false;
 
                     while let Some(event) = stream.next().await {
                         match event {
@@ -553,6 +558,7 @@ pub async fn process_telegram_message(
                                 finish_reason: fr, ..
                             }) => {
                                 finish_reason = fr;
+                                stream_finished = true;
                                 break;
                             }
                             Ok(synapse_client::ChatEvent::Error(e)) => {
@@ -569,6 +575,7 @@ pub async fn process_telegram_message(
                     if !turn_text.is_empty() {
                         final_response.push_str(&turn_text);
                     }
+                    last_end = CallEnd::from_finish(finish_reason.as_deref(), stream_finished);
 
                     // Handle tool calls
                     if finish_reason.as_deref() == Some("tool_calls")
@@ -657,10 +664,13 @@ pub async fn process_telegram_message(
                 Err(e) => {
                     tracing::error!(error = %e, "synapse stream error");
                     final_response = crate::billing::gateway_error::channel_reply(&e.to_string());
+                    last_end = CallEnd::Finished;
                     break;
                 }
             }
         }
+
+        final_response = crate::agent::answer::channel_reply(&final_response, last_end);
 
         // Finalize streaming message
         if let Some(ref mid) = streaming_msg_id {

@@ -341,11 +341,7 @@ async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::
 
         match synapse.chat_completion(&request).await {
             Ok(resp) => {
-                let response = resp
-                    .choices
-                    .first()
-                    .and_then(|c| c.message.content.clone())
-                    .unwrap_or_default();
+                let response = crate::agent::answer::completion_reply(&resp);
                 // Store assistant response
                 if let Err(e) = state
                     .session_repo
@@ -475,6 +471,8 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
     // channel as a user-facing notice instead of failing silently
     let result = match run_agent_turn(state, agent_config).await {
         Ok(text) => text,
+        // A run that ended without a usable answer still tells the user so
+        Err(crate::Error::UnusableAnswer(unusable)) => unusable.user_message().to_string(),
         Err(e) => match crate::billing::gateway_error::classify(&e.to_string()) {
             Some(failure) => {
                 if state.cloud_mode {
