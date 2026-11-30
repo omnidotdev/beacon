@@ -628,9 +628,11 @@ impl ApiServerBuilder {
                     None
                 })
                 .map(|billing| {
-                    billing.with_workspace_store(crate::db::BillingWorkspaceRepo::new(
-                        self.db.clone(),
-                    ))
+                    billing
+                        .with_workspace_store(crate::db::BillingWorkspaceRepo::new(
+                            self.db.clone(),
+                        ))
+                        .with_refund_budget(crate::db::RefundBudgetRepo::new(self.db.clone()))
                 })
         } else {
             None

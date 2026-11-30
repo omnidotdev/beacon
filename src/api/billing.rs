@@ -75,9 +75,11 @@ async fn get_plan(headers: HeaderMap, State(state): State<Arc<ApiState>>) -> Res
     };
 
     let (entitlements, credit_balance) = tokio::join!(
-        billing
-            .client
-            .get_entitlements(entity.kind(), &entity.entity_id),
+        billing.client.get_entitlements(
+            crate::billing::BEACON_APP_ID,
+            entity.kind(),
+            &entity.entity_id
+        ),
         billing.credit_balance(&entity),
     );
 
