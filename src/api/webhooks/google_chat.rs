@@ -166,11 +166,7 @@ pub async fn handle_event(
     };
 
     let response = match synapse.chat_completion(&request).await {
-        Ok(resp) => resp
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .unwrap_or_default(),
+        Ok(resp) => crate::agent::answer::completion_reply(&resp),
         Err(e) => {
             tracing::error!(error = %e, "synapse error");
             crate::billing::gateway_error::channel_reply(&e.to_string())

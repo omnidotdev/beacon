@@ -52,6 +52,10 @@ pub enum Error {
     #[error("agent error: {0}")]
     Agent(String),
 
+    /// A turn ended without an answer Beacon can deliver as a reply
+    #[error("unusable answer: {0}")]
+    UnusableAnswer(crate::agent::answer::UnusableAnswer),
+
     /// Harness execution error
     #[error("harness error: {0}")]
     Harness(String),

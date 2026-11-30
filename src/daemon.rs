@@ -8,6 +8,7 @@ use std::time::Duration;
 use synapse_client::SynapseClient;
 use tokio::sync::mpsc;
 
+use crate::agent::answer::CallEnd;
 use crate::api::{ApiServerBuilder, ModelInfo};
 use crate::attachments::AttachmentProcessor;
 #[cfg(target_os = "macos")]
@@ -2636,6 +2637,9 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                 synapse_client::Message::user(&augmented_prompt),
             ];
             let mut final_response = String::new();
+            // How the last model call ended, so a blank or broken answer is
+            // delivered as a clear message instead of an empty post
+            let mut last_end = CallEnd::Finished;
             let executor = crate::tools::executor::ToolExecutor::new(
                 Arc::clone(&synapse),
                 plugin_manager.clone(),
@@ -2665,6 +2669,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                             let mut turn_text = String::new();
                             let mut pending_tool_calls: Vec<DaemonPendingToolCall> = Vec::new();
                             let mut finish_reason: Option<String> = None;
+                            let mut stream_finished = false;
 
                             while let Some(event) = stream.next().await {
                                 match event {
@@ -2707,6 +2712,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                                         ..
                                     }) => {
                                         finish_reason = fr;
+                                        stream_finished = true;
                                         break;
                                     }
                                     Ok(synapse_client::ChatEvent::Error(e)) => {
@@ -2723,6 +2729,8 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                             if !turn_text.is_empty() {
                                 final_response.push_str(&turn_text);
                             }
+                            last_end =
+                                CallEnd::from_finish(finish_reason.as_deref(), stream_finished);
 
                             // Handle tool calls from streaming
                             if finish_reason.as_deref() == Some("tool_calls")
@@ -2825,6 +2833,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                             tracing::error!(error = %e, "synapse stream error");
                             final_response =
                                 crate::billing::gateway_error::channel_reply(&e.to_string());
+                            last_end = CallEnd::Finished;
                             break;
                         }
                     }
@@ -2835,6 +2844,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                             let Some(choice) = resp.choices.first() else {
                                 break;
                             };
+                            last_end = CallEnd::from_finish(choice.finish_reason.as_deref(), true);
 
                             if let Some(ref text) = choice.message.content {
                                 final_response.push_str(text);
@@ -2934,11 +2944,14 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                             tracing::error!(error = %e, "synapse error");
                             final_response =
                                 crate::billing::gateway_error::channel_reply(&e.to_string());
+                            last_end = CallEnd::Finished;
                             break;
                         }
                     }
                 }
             }
+
+            final_response = crate::agent::answer::channel_reply(&final_response, last_end);
 
             // Moderate the assembled response through Say Less before delivery.
             // This sits ahead of the streaming finalize and the non-streaming
@@ -3075,6 +3088,7 @@ async fn handle_voice_command(
         synapse_client::Message::user(&prompt),
     ];
     let mut final_text = String::new();
+    let mut last_end = CallEnd::Finished;
     let executor =
         crate::tools::executor::ToolExecutor::new(Arc::clone(synapse), plugin_manager.clone())
             .with_exec_tool(exec_tool)
@@ -3106,6 +3120,7 @@ async fn handle_voice_command(
         if let Some(ref text) = choice.message.content {
             final_text = text.clone();
         }
+        last_end = CallEnd::from_finish(choice.finish_reason.as_deref(), true);
 
         if choice.finish_reason.as_deref() == Some("tool_calls")
             && let Some(ref tool_calls) = choice.message.tool_calls
@@ -3141,6 +3156,8 @@ async fn handle_voice_command(
     }
 
     tracing::debug!(response_len = final_text.len(), "synapse responded");
+    // A blank answer is spoken as a clear message, never synthesized as silence
+    let final_text = crate::agent::answer::channel_reply(&final_text, last_end);
     speak(
         playback,
         synapse,
