@@ -38,32 +38,46 @@ const fn rate(input: f64, output: f64, cache_read: Option<f64>) -> ModelPricing 
 
 /// Known model rates, matched by substring in order
 ///
+/// Rates come from each provider's official pricing page:
+/// Anthropic <https://platform.claude.com/docs/en/about-claude/pricing>,
+/// `OpenAI` <https://developers.openai.com/api/docs/pricing>, Google
+/// <https://ai.google.dev/gemini-api/docs/pricing>. Retired models are
+/// dropped rather than kept as dead rows (see each provider's deprecations
+/// page)
+///
 /// Order matters: each Claude family name repeats across generations at
 /// different prices, so newer generations sit ahead of the bare family
-/// fallback, and `gpt-4o-mini` / `o3-mini` sit ahead of `gpt-4o` / `o3`
+/// fallback, and `gpt-4o-mini` sits ahead of `gpt-4o`
 const RATES: &[(&[&str], ModelPricing)] = &[
     // Claude
-    (&["opus-5-5"], rate(4.0, 20.0, Some(0.40))),
-    (
-        &["opus-5", "opus-4-8", "opus-4-6", "opus-4-5"],
-        rate(5.0, 25.0, Some(0.50)),
-    ),
-    (&["opus"], rate(15.0, 75.0, Some(1.50))),
+    (&["opus-5-5"], rate(4.0, 20.0, Some(0.20))),
+    // Opus 5, 4.8, 4.7, 4.6, and 4.5 share one rate
+    (&["opus"], rate(5.0, 25.0, Some(0.50))),
+    (&["sonnet-5-5"], rate(2.0, 10.0, Some(0.10))),
     (&["sonnet-5"], rate(2.0, 10.0, Some(0.20))),
+    // Sonnet 4.6
     (&["sonnet"], rate(3.0, 15.0, Some(0.30))),
     // Base rate; prompts over 100K tokens bill at a higher tier upstream
     (&["haiku-5"], rate(0.10, 0.50, Some(0.01))),
-    (&["haiku-4-5"], rate(1.0, 5.0, Some(0.10))),
-    (&["haiku"], rate(0.80, 4.0, Some(0.08))),
+    // Haiku 4.5, the documented replacement for the retired Haiku 3 and 3.5
+    (&["haiku"], rate(1.0, 5.0, Some(0.10))),
     // OpenAI
+    // Short-context rate (prompts up to 272K tokens); replaces the retired
+    // `gpt-4`, `gpt-4-turbo`, and `o3-mini` per
+    // https://developers.openai.com/api/docs/deprecations
+    (&["gpt-5.6-sol"], rate(4.0, 20.0, Some(0.40))),
+    // Short-context rate; replaces the retired `o4-mini` and `gpt-3.5-turbo`
+    (&["gpt-5.6-terra"], rate(2.0, 12.0, Some(0.20))),
     (&["gpt-4o-mini"], rate(0.15, 0.60, Some(0.075))),
     (&["gpt-4o"], rate(2.50, 10.0, Some(1.25))),
-    (&["o3-mini"], rate(1.10, 4.40, Some(0.55))),
-    (&["o3"], rate(10.0, 40.0, None)),
-    (&["o4-mini"], rate(1.10, 4.40, Some(0.275))),
+    (&["o3"], rate(2.0, 8.0, Some(0.50))),
     // Google
-    (&["gemini-2.5-pro"], rate(1.25, 10.0, None)),
-    (&["gemini-2.5-flash"], rate(0.15, 0.60, None)),
+    // List rate from 2027-01-01 (an introductory $0.75 / $3.75 runs through
+    // 2026-12-31); replaces the retired `gemini-2.5-pro` per
+    // https://aistudio.google.com/docs/deprecations
+    (&["gemini-3.8-flash"], rate(1.50, 7.50, Some(0.15))),
+    // Replaces the retired `gemini-2.5-flash`
+    (&["gemini-3.5-flash-lite"], rate(0.30, 2.50, Some(0.03))),
 ];
 
 /// Conservative fallback for unknown models
@@ -102,23 +116,46 @@ mod tests {
             ("anthropic/claude-opus-5-5", (4.0, 20.0)),
             ("claude-opus-5", (5.0, 25.0)),
             ("claude-opus-4-8", (5.0, 25.0)),
+            ("claude-opus-4-7", (5.0, 25.0)),
             ("claude-opus-4-6", (5.0, 25.0)),
-            ("claude-3-opus-20240229", (15.0, 75.0)),
             ("anthropic/claude-sonnet-5-5", (2.0, 10.0)),
             ("claude-sonnet-5", (2.0, 10.0)),
-            ("claude-sonnet-4-5-20250929", (3.0, 15.0)),
+            ("claude-sonnet-4-6", (3.0, 15.0)),
             ("claude-haiku-5-5", (0.10, 0.50)),
             ("claude-haiku-4-5-20251001", (1.0, 5.0)),
-            ("claude-3-5-haiku-20241022", (0.80, 4.0)),
+            ("gpt-5.6-sol", (4.0, 20.0)),
+            ("openai/gpt-5.6-terra", (2.0, 12.0)),
             ("gpt-4o-mini", (0.15, 0.60)),
-            ("o3-mini", (1.10, 4.40)),
-            ("o3", (10.0, 40.0)),
+            ("gpt-4o", (2.50, 10.0)),
+            ("o3", (2.0, 8.0)),
+            ("gemini-3.8-flash", (1.50, 7.50)),
+            ("google/gemini-3.5-flash-lite", (0.30, 2.50)),
         ];
         for (model, (input, output)) in cases {
             let (got_in, got_out) = rates(model);
             assert!(
                 (got_in - input).abs() < f64::EPSILON && (got_out - output).abs() < f64::EPSILON,
                 "{model}: got ({got_in}, {got_out}), want ({input}, {output})"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_models_no_longer_carry_their_old_rates() {
+        // Each retired id falls through to a current family rate or the default
+        let retired = [
+            ("claude-3-opus-20240229", (15.0, 75.0)),
+            ("claude-3-5-haiku-20241022", (0.80, 4.0)),
+            ("o3-mini", (1.10, 4.40)),
+            ("o4-mini", (1.10, 4.40)),
+            ("gemini-2.5-pro", (1.25, 10.0)),
+            ("gemini-2.5-flash", (0.15, 0.60)),
+        ];
+        for (model, (old_in, old_out)) in retired {
+            let (got_in, got_out) = rates(model);
+            assert!(
+                (got_in - old_in).abs() > f64::EPSILON || (got_out - old_out).abs() > f64::EPSILON,
+                "{model} is still priced at its retired rate ({got_in}, {got_out})"
             );
         }
     }
