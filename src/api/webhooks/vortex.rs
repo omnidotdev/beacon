@@ -453,6 +453,13 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
     )
     .await;
 
+    // The workspace the managed run bills, for refunding charges it could not
+    // use (a cache read: the managed key just resolved it)
+    let billed = match &state.billing_state {
+        Some(billing) if state.cloud_mode => billing.workspaces.entity_for(&payload.user_id).await,
+        _ => None,
+    };
+
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
         system_prompt,
@@ -465,6 +472,7 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         synapse_override,
         memory_ai,
         attachments: None,
+        billed,
     };
 
     // A gateway refusal (out of credits, unavailable) is delivered to the

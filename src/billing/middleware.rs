@@ -154,7 +154,12 @@ async fn check_entitlement(
     // Cache miss — call Aether
     let response = state
         .client
-        .check_entitlement(entity_type, entity_id, FEATURE_KEY_API_ACCESS)
+        .check_entitlement(
+            super::BEACON_APP_ID,
+            entity_type,
+            entity_id,
+            FEATURE_KEY_API_ACCESS,
+        )
         .await?;
 
     state.cache.put_entitlement(
@@ -187,7 +192,12 @@ async fn check_voice_entitlement(
     // Cache miss — call Aether
     let response = state
         .client
-        .check_entitlement(entity_type, entity_id, FEATURE_KEY_VOICE_ENABLED)
+        .check_entitlement(
+            super::BEACON_APP_ID,
+            entity_type,
+            entity_id,
+            FEATURE_KEY_VOICE_ENABLED,
+        )
         .await?;
 
     state.cache.put_entitlement(

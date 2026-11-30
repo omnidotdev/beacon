@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use axum::{Router, extract::State, http::header, response::IntoResponse, routing::post};
 use beacon_gateway::agent::answer::{CUT_OFF_NOTE, UnusableAnswer};
 use beacon_gateway::agent::{AgentRunConfig, run_agent_turn};
+use beacon_gateway::billing::{BillingConfig, BillingState};
+use beacon_gateway::db::RefundBudgetRepo;
+use beacon_gateway::providers::provisioner::BillingEntity;
 use beacon_gateway::{Canvas, DbPool, ToolPolicy, ToolPolicyConfig};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
@@ -14,11 +17,13 @@ mod common;
 use common::{create_test_session, create_test_user, setup_test_db};
 
 /// Scripted gateway: each chat call takes the next SSE body and records the
-/// request it was sent
+/// request it was sent. A charging gateway names each call's charge
+/// (`charge-1`, `charge-2`, ...) the way the Synapse gateway does
 #[derive(Default)]
 struct Script {
     replies: Vec<String>,
     requests: Vec<serde_json::Value>,
+    charging: bool,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -33,13 +38,25 @@ async fn chat(State(script): State<Shared>, body: String) -> impl IntoResponse {
     } else {
         script.replies.remove(0)
     };
-    ([(header::CONTENT_TYPE, "text/event-stream")], reply)
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    if script.charging {
+        let charge_id = format!("charge-{}", script.requests.len());
+        headers.insert("x-synapse-charge-id", charge_id.parse().unwrap());
+    }
+    drop(script);
+    (headers, reply)
 }
 
 async fn fake_gateway(replies: Vec<String>) -> (String, Shared) {
+    fake_charging_gateway(replies, false).await
+}
+
+async fn fake_charging_gateway(replies: Vec<String>, charging: bool) -> (String, Shared) {
     let script: Shared = Arc::new(Mutex::new(Script {
         replies,
         requests: Vec::new(),
+        charging,
     }));
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
@@ -90,7 +107,11 @@ fn tool_call() -> String {
     )
 }
 
-fn build_state(db: DbPool, base_url: &str) -> Arc<beacon_gateway::api::ApiState> {
+fn build_state(
+    db: DbPool,
+    base_url: &str,
+    billing_state: Option<BillingState>,
+) -> Arc<beacon_gateway::api::ApiState> {
     use beacon_gateway::db::{MemoryRepo, SessionRepo, SkillRepo, UserRepo};
 
     let synapse = Arc::new(synapse_client::SynapseClient::new(base_url).unwrap());
@@ -148,7 +169,7 @@ fn build_state(db: DbPool, base_url: &str) -> Arc<beacon_gateway::api::ApiState>
         cloud_mode: false,
         rate_limiter: None,
         ws_senders: None,
-        billing_state: None,
+        billing_state,
         skill_filter: beacon_gateway::skills::SkillFilter::default(),
         voice_enabled: false,
         skills_config: beacon_gateway::config::SkillsConfig::default(),
@@ -189,7 +210,7 @@ async fn run(
     let user = create_test_user(&db, "user-1").await;
     let session = create_test_session(&db, &user.id, "web", "web-1", "test-persona").await;
     let (base_url, script) = fake_gateway(replies).await;
-    let state = build_state(db, &base_url);
+    let state = build_state(db, &base_url, None);
 
     let config = AgentRunConfig {
         prompt: "What is the capital of France?".to_string(),
@@ -203,6 +224,7 @@ async fn run(
         synapse_override: None,
         memory_ai: None,
         attachments: None,
+        billed: None,
     };
     let result = run_agent_turn(&state, config).await;
     let stored = state
@@ -309,4 +331,276 @@ async fn a_tool_loop_that_never_answers_fails_the_turn() {
     assert_eq!(unusable(&result), Some(UnusableAnswer::Unfinished));
     assert_eq!(requests.len(), 5, "no more rounds than the turn allows");
     assert_eq!(stored, 0);
+}
+
+/// One reversal Beacon asked Aether for
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reversal {
+    workspace_id: String,
+    charge_id: String,
+    reason: String,
+}
+
+/// Fake Aether charge reversal: records each request and answers 404 (not
+/// settled yet) to the first `not_found` of them
+#[derive(Default)]
+struct Ledger {
+    reversals: Vec<Reversal>,
+    not_found: usize,
+    service_keys: Vec<String>,
+}
+
+type SharedLedger = Arc<Mutex<Ledger>>;
+
+async fn reverse(
+    State(ledger): State<SharedLedger>,
+    axum::extract::Path((app_id, entity_type, entity_id)): axum::extract::Path<(
+        String,
+        String,
+        String,
+    )>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    assert_eq!(app_id, "beacon");
+    assert_eq!(entity_type, "organization");
+    let mut ledger = ledger.lock().unwrap();
+    ledger.reversals.push(Reversal {
+        workspace_id: entity_id,
+        charge_id: body["chargeId"].as_str().unwrap_or_default().to_string(),
+        reason: body["reason"].as_str().unwrap_or_default().to_string(),
+    });
+    ledger.service_keys.push(
+        headers
+            .get("x-service-api-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+    );
+    let settled = ledger.not_found == 0;
+    ledger.not_found = ledger.not_found.saturating_sub(1);
+    drop(ledger);
+    if !settled {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            "{\"error\":\"Charge not found\"}",
+        )
+            .into_response();
+    }
+    axum::Json(serde_json::json!({ "amount": 0.01, "balance": 1.0, "duplicate": false }))
+        .into_response()
+}
+
+async fn fake_aether(not_found: usize) -> (url::Url, SharedLedger) {
+    let ledger: SharedLedger = Arc::new(Mutex::new(Ledger {
+        not_found,
+        ..Ledger::default()
+    }));
+    let app = Router::new()
+        .route(
+            "/credits/{app_id}/{entity_type}/{entity_id}/reverse",
+            post(reverse),
+        )
+        .with_state(Arc::clone(&ledger));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/").parse().unwrap(), ledger)
+}
+
+/// How a billed turn's world is set up
+#[derive(Default)]
+struct Billed {
+    /// Reversals Aether cannot find before it finds them
+    not_found: usize,
+    /// Failed turns already refunded to the workspace today
+    refunded_turns_today: i64,
+}
+
+/// Run one managed turn billed to workspace `ws-1` against a charging
+/// gateway, wait for its refunds, and return the result and the reversals
+async fn run_billed(
+    replies: Vec<String>,
+    billed: Billed,
+) -> (beacon_gateway::Result<String>, Vec<Reversal>, usize) {
+    let db = setup_test_db().await;
+    let user = create_test_user(&db, "user-1").await;
+    let session = create_test_session(&db, &user.id, "web", "web-1", "test-persona").await;
+    let (base_url, script) = fake_charging_gateway(replies, true).await;
+    let (aether_url, ledger) = fake_aether(billed.not_found).await;
+
+    let budget = RefundBudgetRepo::new(db.clone());
+    for _ in 0..billed.refunded_turns_today {
+        assert!(
+            budget
+                .claim("ws-1", 1, true, chrono::Utc::now())
+                .await
+                .unwrap()
+        );
+    }
+
+    let billing = BillingState::from_config(BillingConfig {
+        base_url: aether_url,
+        service_api_key: secrecy::SecretString::from("beacon-service-key".to_string()),
+        cache_ttl_secs: 60,
+        auth_base_url: None,
+        gatekeeper_service_key: None,
+    })
+    .unwrap()
+    .with_refund_budget(budget)
+    .with_refund_retry_delays(vec![std::time::Duration::from_millis(20); 3]);
+    let state = build_state(db, &base_url, Some(billing));
+
+    let config = AgentRunConfig {
+        prompt: "What is the capital of France?".to_string(),
+        system_prompt: "You are TestBot.".to_string(),
+        model: "test-model".to_string(),
+        max_tokens: 256,
+        max_iterations: 5,
+        session_id: session.id.clone(),
+        user_id: user.id.clone(),
+        notify: None,
+        synapse_override: None,
+        memory_ai: None,
+        attachments: None,
+        billed: Some(BillingEntity::organization("ws-1")),
+    };
+    let result = run_agent_turn(&state, config).await;
+    state
+        .billing_state
+        .as_ref()
+        .unwrap()
+        .refunds_settled()
+        .await;
+
+    let calls = script.lock().unwrap().requests.len();
+    let ledger = ledger.lock().unwrap();
+    assert!(
+        ledger
+            .service_keys
+            .iter()
+            .all(|key| key == "beacon-service-key"),
+        "every reversal is sent with Beacon's service key"
+    );
+    (result, ledger.reversals.clone(), calls)
+}
+
+fn reversal(charge_id: &str, reason: &str) -> Reversal {
+    Reversal {
+        workspace_id: "ws-1".to_string(),
+        charge_id: charge_id.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_kept_retry_refunds_only_the_discarded_first_answer() {
+    let (result, reversals, calls) = run_billed(
+        vec![answer(" ", "stop"), answer("Paris.", "stop")],
+        Billed::default(),
+    )
+    .await;
+    assert_eq!(result.unwrap(), "Paris.");
+    assert_eq!(calls, 2);
+    assert_eq!(reversals, vec![reversal("charge-1", "answer_retried")]);
+}
+
+#[tokio::test]
+async fn a_turn_that_fails_twice_refunds_both_calls() {
+    let (result, reversals, _) = run_billed(
+        vec![answer("", "stop"), answer("x", "stop")],
+        Billed::default(),
+    )
+    .await;
+    assert_eq!(unusable(&result), Some(UnusableAnswer::Empty));
+    assert_eq!(
+        reversals,
+        vec![
+            reversal("charge-1", "answer_failed"),
+            reversal("charge-2", "answer_failed"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_turn_refunds_its_tool_rounds_too() {
+    let (result, reversals, _) =
+        run_billed(vec![tool_call(), broken(""), broken("")], Billed::default()).await;
+    assert_eq!(unusable(&result), Some(UnusableAnswer::Interrupted));
+    assert_eq!(
+        reversals,
+        vec![
+            reversal("charge-1", "answer_failed"),
+            reversal("charge-2", "answer_failed"),
+            reversal("charge-3", "answer_failed"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_spent_refund_budget_keeps_the_charges() {
+    let (result, reversals, calls) = run_billed(
+        vec![answer("", "stop"), answer("", "stop")],
+        Billed {
+            refunded_turns_today: beacon_gateway::db::refund_budget::MAX_REFUNDED_TURNS_PER_DAY,
+            ..Billed::default()
+        },
+    )
+    .await;
+    assert_eq!(unusable(&result), Some(UnusableAnswer::Empty));
+    assert_eq!(calls, 2);
+    assert!(
+        reversals.is_empty(),
+        "past the daily budget the charges stand"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_keeps_its_charge() {
+    let (result, reversals, _) =
+        run_billed(vec![answer("", "content_filter")], Billed::default()).await;
+    assert_eq!(unusable(&result), Some(UnusableAnswer::Refused));
+    assert!(reversals.is_empty());
+}
+
+#[tokio::test]
+async fn a_delivered_answer_keeps_its_charges() {
+    let (result, reversals, _) = run_billed(
+        vec![tool_call(), answer("Paris is the capital and", "length")],
+        Billed::default(),
+    )
+    .await;
+    assert!(result.unwrap().ends_with(CUT_OFF_NOTE));
+    assert!(
+        reversals.is_empty(),
+        "a cut-off reply delivered with a note is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_charge_not_settled_yet_is_tried_again() {
+    let (result, reversals, _) = run_billed(
+        vec![answer("", "stop"), answer("Paris.", "stop")],
+        Billed {
+            not_found: 2,
+            ..Billed::default()
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap(), "Paris.");
+    // Two misses, then the reversal lands, always on the same charge id
+    assert_eq!(reversals, vec![reversal("charge-1", "answer_retried"); 3]);
+}
+
+#[tokio::test]
+async fn a_charge_never_found_stops_after_a_few_tries() {
+    let (_, reversals, _) = run_billed(
+        vec![answer("", "stop"), answer("Paris.", "stop")],
+        Billed {
+            not_found: 100,
+            ..Billed::default()
+        },
+    )
+    .await;
+    assert_eq!(reversals.len(), 4, "the first try and three more");
 }

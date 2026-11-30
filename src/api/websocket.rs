@@ -944,6 +944,16 @@ async fn handle_chat_message(
         }
     });
 
+    // The workspace a managed turn bills, for refunding the charges it could
+    // not use. Provisioning the managed key just resolved it, so this is a
+    // cache read; BYOK and self-hosted turns carry no charges
+    let billed = match (&state.billing_state, gatekeeper_user_id) {
+        (Some(billing), Some(gk_user_id)) if state.cloud_mode => {
+            billing.workspaces.entity_for(gk_user_id).await
+        }
+        _ => None,
+    };
+
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
         system_prompt,
@@ -956,6 +966,7 @@ async fn handle_chat_message(
         synapse_override: Some(synapse),
         memory_ai: memory_ai.clone(),
         attachments: (!attachments.is_empty()).then_some(attachments),
+        billed,
     };
 
     // Spawn keepalive heartbeat to prevent proxy timeout during LLM processing.

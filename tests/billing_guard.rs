@@ -3,7 +3,8 @@
 //! The Synapse gateway is the only place cost becomes credits (with the
 //! product margin) and the only place credits are checked and deducted. Beacon
 //! keeps no ledger, no markup literal, and no usage recorder of its own, and
-//! its local price table only feeds the operator's usage log
+//! its local price table only feeds the operator's usage log and sizes
+//! refunds against the daily refund budget
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,7 +86,7 @@ fn local_price_table_only_feeds_the_usage_log() {
     assert_eq!(
         users,
         vec!["src/agent/runner.rs".to_string()],
-        "the local price estimate must only reach the local usage log"
+        "the local price estimate must only reach the local usage log and the refund budget"
     );
 }
 

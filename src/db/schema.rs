@@ -13,7 +13,7 @@ use super::{Backend, DbPool};
 use crate::Result;
 
 /// Current schema version
-pub const SCHEMA_VERSION: i32 = 22;
+pub const SCHEMA_VERSION: i32 = 23;
 
 /// Bring the database schema up to [`SCHEMA_VERSION`]
 ///
@@ -99,6 +99,9 @@ async fn init_sqlite(conn: &mut AnyConnection) -> Result<()> {
     }
     if version < 22 {
         migrate_v22(conn).await?;
+    }
+    if version < 23 {
+        migrate_v23(conn).await?;
     }
 
     Ok(())
@@ -761,6 +764,30 @@ async fn migrate_v22(conn: &mut AnyConnection) -> Result<()> {
     Ok(())
 }
 
+async fn migrate_v23(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        -- Gateway charges each workspace was refunded per UTC day, so refunds
+        -- for unusable chat answers stop at a daily limit
+        CREATE TABLE IF NOT EXISTS workspace_refunds (
+            workspace_id TEXT NOT NULL,
+            day TEXT NOT NULL,
+            refunded_cents INTEGER NOT NULL DEFAULT 0,
+            refunded_turns INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (workspace_id, day)
+        );
+
+        PRAGMA user_version = 23;
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    tracing::info!("migrated to schema v23 (workspace refunds)");
+    Ok(())
+}
+
 /// Postgres versions are tracked in a table rather than a pragma
 async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     sqlx::raw_sql(
@@ -782,7 +809,37 @@ async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     if version < 22 {
         postgres_baseline(conn).await?;
     }
+    if version < 23 {
+        postgres_migrate_v23(conn).await?;
+    }
 
+    Ok(())
+}
+
+/// Postgres v23, the same table as `SQLite` [`migrate_v23`]
+async fn postgres_migrate_v23(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        CREATE TABLE IF NOT EXISTS workspace_refunds (
+            workspace_id TEXT NOT NULL,
+            day TEXT NOT NULL,
+            refunded_cents BIGINT NOT NULL DEFAULT 0,
+            refunded_turns BIGINT NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD HH24:MI:SS'),
+            PRIMARY KEY (workspace_id, day)
+        );
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
+        .bind(23_i64)
+        .bind(super::now())
+        .execute(&mut *conn)
+        .await?;
+
+    tracing::info!("migrated postgres schema to v23 (workspace refunds)");
     Ok(())
 }
 

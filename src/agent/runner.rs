@@ -8,7 +8,10 @@ use synapse_client::ChatEvent;
 
 use crate::agent::answer::{self, CallEnd, UnusableAnswer};
 use crate::api::ApiState;
+use crate::billing::refunds::whole_cents;
+use crate::billing::{ChargedCall, RefundReason};
 use crate::db::MessageRole;
+use crate::providers::provisioner::BillingEntity;
 use crate::tools::ToolKind;
 use crate::tools::executor::classify;
 
@@ -41,6 +44,10 @@ pub struct AgentRunConfig {
     /// Images and file text sent with this message, for the model only; the
     /// history keeps their names, never their content
     pub attachments: Option<crate::attachments::chat::TurnAttachments>,
+    /// The workspace the turn's managed model calls bill, so charges the turn
+    /// could not use are refunded to it. `None` keeps every charge (a BYOK or
+    /// self-hosted turn has none)
+    pub billed: Option<BillingEntity>,
 }
 
 /// The message's first user turn: the prompt, plus any attached files' text
@@ -99,6 +106,66 @@ struct CallOutput {
     finished: bool,
     input_tokens: u32,
     output_tokens: u32,
+}
+
+/// Every model call a turn made and what each was charged, so the turn can
+/// refund the calls it did not use
+#[derive(Debug, Default)]
+pub(crate) struct TurnCharges {
+    calls: Vec<ChargedCall>,
+    /// Indexes into `calls` of answers discarded for a retry
+    discarded: Vec<usize>,
+}
+
+impl TurnCharges {
+    /// Note one completed or broken-off call, returning its index
+    fn record(&mut self, call: ChargedCall) -> usize {
+        self.calls.push(call);
+        self.calls.len() - 1
+    }
+
+    /// Mark a call's answer as discarded for a retry
+    fn discard(&mut self, index: usize) {
+        self.discarded.push(index);
+    }
+
+    /// The calls a turn that ended with `result` did not use, and why
+    ///
+    /// A turn that kept an answer, was refused, or stopped because the
+    /// workspace is out of credits or not on a paid plan used every call but
+    /// the answers it asked for again. A turn that ended without a usable
+    /// answer, or broke off on any other fault (the gateway or a provider
+    /// failing), used none of them
+    pub(crate) fn unused(
+        self,
+        result: &crate::Result<String>,
+    ) -> Option<(Vec<ChargedCall>, RefundReason)> {
+        use crate::billing::gateway_error::{GatewayFailure, classify};
+
+        let failed = match result {
+            Ok(_) | Err(crate::Error::UnusableAnswer(UnusableAnswer::Refused)) => false,
+            Err(crate::Error::UnusableAnswer(_)) => true,
+            Err(e) => !matches!(
+                classify(&e.to_string()),
+                Some(GatewayFailure::OutOfCredits | GatewayFailure::PaymentRequired)
+            ),
+        };
+        let (calls, reason) = if failed {
+            (self.calls, RefundReason::AnswerFailed)
+        } else {
+            let discarded = self
+                .discarded
+                .iter()
+                .filter_map(|&index| self.calls.get(index).cloned())
+                .collect();
+            (discarded, RefundReason::AnswerRetried)
+        };
+        let calls: Vec<ChargedCall> = calls
+            .into_iter()
+            .filter(|call| !call.charge_ids.is_empty())
+            .collect();
+        (!calls.is_empty()).then_some((calls, reason))
+    }
 }
 
 impl CallOutput {
@@ -204,17 +271,61 @@ fn summarize_invocation(name: &str, args: &str) -> String {
     args.chars().take(60).collect()
 }
 
-#[allow(clippy::too_many_lines)]
 /// Run a full agentic turn and return the final assistant text.
 ///
 /// Loops until the LLM stops calling tools or `max_iterations` is reached.
 /// Tool calls are executed via the `ToolExecutor` on `state`. Interactive
 /// tools (e.g. `ask_user`) are skipped headlessly with a placeholder response.
 ///
+/// Every model call's gateway charges are noted, and the ones the turn did
+/// not use are refunded to `config.billed` in the background: the answer
+/// discarded for a retry, or every call of a turn that ends without a usable
+/// answer or breaks off on a fault. A refusal, a cut-off reply, a billing
+/// refusal, and a turn the caller stops (drops) keep their charges
+///
 /// # Errors
 ///
 /// Returns an error if the LLM call fails or no Synapse client is configured.
 pub async fn run_agent_turn(state: &ApiState, config: AgentRunConfig) -> crate::Result<String> {
+    let billed = config.billed.clone();
+    let session_id = config.session_id.clone();
+    let mut charges = TurnCharges::default();
+    let result = run_turn(state, config, &mut charges).await;
+
+    if let Some((calls, reason)) = charges.unused(&result) {
+        if let (Some(billing), Some(entity)) = (state.billing_state.as_ref(), billed) {
+            billing.refund_unused(entity, calls, reason);
+        } else {
+            tracing::warn!(
+                session_id = %session_id,
+                reason = reason.as_str(),
+                charge_ids = ?calls.iter().flat_map(|c| c.charge_ids.iter()).collect::<Vec<_>>(),
+                "no billed workspace to refund, charges stand"
+            );
+        }
+    }
+
+    result
+}
+
+/// Open one streamed model call, with the charge ids the gateway named for it
+async fn open_call(
+    synapse: &synapse_client::SynapseClient,
+    request: &synapse_client::ChatRequest,
+) -> crate::Result<(CallStream, Vec<String>)> {
+    let stream = synapse
+        .chat_completion_stream_with_charges(request)
+        .await
+        .map_err(|e| crate::Error::Agent(e.to_string()))?;
+    Ok((stream.events, stream.charge_ids))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_turn(
+    state: &ApiState,
+    config: AgentRunConfig,
+    charges: &mut TurnCharges,
+) -> crate::Result<String> {
     let Some(synapse) = config
         .synapse_override
         .clone()
@@ -290,13 +401,32 @@ pub async fn run_agent_turn(state: &ApiState, config: AgentRunConfig) -> crate::
             tool_choice: None,
         };
 
-        let stream = synapse
-            .chat_completion_stream(&request)
-            .await
-            .map_err(|e| crate::Error::Agent(e.to_string()))?;
+        let (stream, charge_ids) = open_call(&synapse, &request).await?;
+        if !charge_ids.is_empty() {
+            tracing::info!(
+                session_id = %config.session_id,
+                charge_ids = ?charge_ids,
+                "model call charged"
+            );
+        }
         let call = read_call(stream).await?;
         total_input_tokens = total_input_tokens.saturating_add(call.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(call.output_tokens);
+        // The local estimate only sizes the refund budget; a charged call
+        // whose stream broke before reporting usage still counts a cent
+        let call_index = charges.record(ChargedCall {
+            real_cents: if charge_ids.is_empty() {
+                0
+            } else {
+                whole_cents(crate::billing::pricing::estimate_cost(
+                    &config.model,
+                    call.input_tokens,
+                    call.output_tokens,
+                ))
+                .max(1)
+            },
+            charge_ids,
+        });
 
         let end = call.end();
         if end == CallEnd::Interrupted || !call.wants_tools() {
@@ -314,6 +444,7 @@ pub async fn run_agent_turn(state: &ApiState, config: AgentRunConfig) -> crate::
                     "model answer unusable, asking once more"
                 );
                 retried = true;
+                charges.discard(call_index);
                 continue;
             }
             outcome = Some(candidate);
@@ -546,8 +677,104 @@ mod tests {
             synapse_override: None,
             memory_ai: None,
             attachments: None,
+            billed: None,
         };
         assert!(config.prompt.is_empty());
+    }
+
+    fn charged(id: &str) -> ChargedCall {
+        ChargedCall {
+            charge_ids: vec![id.to_string()],
+            real_cents: 2,
+        }
+    }
+
+    /// A tool round, a discarded blank answer, then the final call
+    fn retried_turn() -> TurnCharges {
+        let mut charges = TurnCharges::default();
+        charges.record(charged("tool-round"));
+        let blank = charges.record(charged("blank"));
+        charges.discard(blank);
+        charges.record(charged("final"));
+        charges
+    }
+
+    fn ids((calls, reason): (Vec<ChargedCall>, RefundReason)) -> (Vec<String>, RefundReason) {
+        (
+            calls.into_iter().flat_map(|c| c.charge_ids).collect(),
+            reason,
+        )
+    }
+
+    #[test]
+    fn a_kept_answer_refunds_only_the_discarded_retry() {
+        let unused = retried_turn().unused(&Ok("Paris.".to_string()));
+        assert_eq!(
+            unused.map(ids),
+            Some((vec!["blank".to_string()], RefundReason::AnswerRetried))
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_refunds_every_call() {
+        for unusable in [
+            UnusableAnswer::Empty,
+            UnusableAnswer::Interrupted,
+            UnusableAnswer::Unfinished,
+        ] {
+            let unused = retried_turn().unused(&Err(crate::Error::UnusableAnswer(unusable)));
+            assert_eq!(
+                unused.map(ids),
+                Some((
+                    vec!["tool-round".into(), "blank".into(), "final".into()],
+                    RefundReason::AnswerFailed
+                ))
+            );
+        }
+        // A fault that broke the turn off counts the same, the gateway
+        // failing included
+        for fault in [
+            "connection reset",
+            "503 billing_unavailable_error: try later",
+        ] {
+            let unused = retried_turn().unused(&Err(crate::Error::Agent(fault.into())));
+            assert_eq!(
+                unused.map(|(_, reason)| reason),
+                Some(RefundReason::AnswerFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_or_spent_credits_keep_their_charges() {
+        let refused =
+            retried_turn().unused(&Err(crate::Error::UnusableAnswer(UnusableAnswer::Refused)));
+        assert_eq!(
+            refused.map(ids),
+            Some((vec!["blank".to_string()], RefundReason::AnswerRetried))
+        );
+
+        for refusal in [
+            "402 insufficient_credits_error: out of credits",
+            "402 payment_required_error: paying customers only",
+        ] {
+            let mut charges = TurnCharges::default();
+            charges.record(charged("tool-round"));
+            assert_eq!(
+                charges.unused(&Err(crate::Error::Agent(refusal.into()))),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn calls_without_charges_refund_nothing() {
+        let mut charges = TurnCharges::default();
+        charges.record(ChargedCall::default());
+        assert_eq!(
+            charges.unused(&Err(crate::Error::UnusableAnswer(UnusableAnswer::Empty))),
+            None
+        );
     }
 
     #[test]

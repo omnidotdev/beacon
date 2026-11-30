@@ -8,14 +8,16 @@
 //! itself.
 //!
 //! This module covers what Beacon still asks Aether directly: feature
-//! entitlements (`api_access`, `voice_enabled`), the conversations meter, and
-//! the plan tier that picks the default model, all for the user's personal
+//! entitlements (`api_access`, `voice_enabled`), the conversations meter, the
+//! plan tier that picks the default model, and refunds of gateway charges a
+//! chat turn could not use ([`refunds`]), all for the user's personal
 //! workspace. Enabled when `BILLING_BASE_URL` is set.
 
 pub mod card_offer;
 pub mod gateway_error;
 pub mod middleware;
 pub mod pricing;
+pub mod refunds;
 pub mod tier;
 pub mod workspace;
 
@@ -26,6 +28,7 @@ use mini_moka::sync::Cache;
 use secrecy::{ExposeSecret, SecretString};
 use synapse_billing::AetherClient;
 
+pub use refunds::{ChargedCall, RefundReason};
 pub use tier::{GATEWAY_DEFAULT_MODEL, PlanTier};
 pub use workspace::{WorkspaceError, WorkspaceResolver};
 
@@ -133,7 +136,7 @@ impl BillingConfig {
 /// Shared billing state passed to the middleware
 #[derive(Clone)]
 pub struct BillingState {
-    /// Aether API client, scoped to [`BEACON_APP_ID`]
+    /// Aether API client; every call names [`BEACON_APP_ID`]
     pub client: Arc<AetherClient>,
     /// TTL cache for entitlement and usage results
     pub cache: BillingCache,
@@ -141,6 +144,8 @@ pub struct BillingState {
     pub workspaces: WorkspaceResolver,
     /// Read-only Aether access for the plan display (credit balance)
     balance_reader: Arc<BalanceReader>,
+    /// Refunds for gateway charges a turn could not use
+    refunds: refunds::ChargeRefunds,
 }
 
 impl BillingState {
@@ -195,19 +200,22 @@ impl BillingState {
     ///
     /// Returns an error if the `AetherClient` cannot be constructed.
     pub fn from_config(config: BillingConfig) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
         let balance_reader = BalanceReader {
             base_url: config.base_url.clone(),
             service_api_key: SecretString::from(config.service_api_key.expose_secret().to_owned()),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()?,
+            http: http.clone(),
         };
+        let refunds = refunds::ChargeRefunds::new(
+            config.base_url.clone(),
+            SecretString::from(config.service_api_key.expose_secret().to_owned()),
+            http,
+        );
 
-        let client = AetherClient::new(
-            config.base_url,
-            BEACON_APP_ID.to_string(),
-            config.service_api_key,
-        )?;
+        // The client names Beacon's app id on every call (`BEACON_APP_ID`)
+        let client = AetherClient::new(config.base_url, config.service_api_key)?;
 
         if config.auth_base_url.is_none() {
             tracing::warn!(
@@ -231,7 +239,41 @@ impl BillingState {
             cache: BillingCache::new(config.cache_ttl_secs),
             workspaces,
             balance_reader: Arc::new(balance_reader),
+            refunds,
         })
+    }
+
+    /// Count refunds against each workspace's daily refund budget in
+    /// Beacon's database. Without it every refund is withheld
+    #[must_use]
+    pub fn with_refund_budget(mut self, budget: crate::db::RefundBudgetRepo) -> Self {
+        self.refunds = self.refunds.with_budget(budget);
+        self
+    }
+
+    /// Wait this long between tries of a refund whose charge Aether cannot
+    /// find yet (about ten seconds in all by default)
+    #[must_use]
+    pub fn with_refund_retry_delays(mut self, delays: Vec<Duration>) -> Self {
+        self.refunds = self.refunds.with_retry_delays(delays);
+        self
+    }
+
+    /// Refund the gateway charges of `calls` to `entity`, within its daily
+    /// refund budget, in the background. Never fails the caller: a refund that
+    /// is withheld or fails is logged with its charge ids
+    pub fn refund_unused(
+        &self,
+        entity: BillingEntity,
+        calls: Vec<ChargedCall>,
+        reason: RefundReason,
+    ) {
+        self.refunds.spawn(entity, calls, reason);
+    }
+
+    /// Wait for every refund started so far to finish
+    pub async fn refunds_settled(&self) {
+        self.refunds.settled().await;
     }
 
     /// Cache each user's resolved personal workspace in Beacon's database, so
@@ -312,7 +354,7 @@ impl BillingState {
 
         let entitlements = self
             .client
-            .get_entitlements(entity.kind(), &entity.entity_id)
+            .get_entitlements(BEACON_APP_ID, entity.kind(), &entity.entity_id)
             .await?;
         let limit = tier::conversation_limit(&entitlements);
 
@@ -328,7 +370,7 @@ impl BillingState {
 
         let tier = match self
             .client
-            .get_entitlements(entity.kind(), &entity.entity_id)
+            .get_entitlements(BEACON_APP_ID, entity.kind(), &entity.entity_id)
             .await
         {
             Ok(entitlements) => tier::tier_from_entitlements(&entitlements),
