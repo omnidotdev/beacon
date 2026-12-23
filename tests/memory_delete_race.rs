@@ -183,6 +183,55 @@ async fn clearing_all_chats_during_an_insert_deletes_the_memory() {
 }
 
 #[tokio::test]
+async fn a_chat_started_while_clearing_waits_is_left_whole() {
+    let Some((db, session_id)) = postgres_chat().await else {
+        return;
+    };
+
+    // A chat started while clear all waits for a lock: its session and first
+    // message commit together, after clear all chose what to delete
+    let mut insert = insert_in_progress(&db, &session_id).await;
+    let sessions = SessionRepo::new(db.clone());
+    let clear = tokio::spawn(async move {
+        sessions
+            .delete_web_conversations(Some("test-user"), None)
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(!clear.is_finished(), "clearing did not wait for the insert");
+
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, channel, channel_id, persona_id, agent_id, created_at, updated_at) \
+         VALUES ('new-chat', 'test-user', 'web', 'conv-2', 'orin', 'default', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z')",
+    )
+    .execute(&mut *insert)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, session_id, role, content, created_at) \
+         VALUES ('new-message', 'new-chat', 'user', 'hello', '2026-12-23T00:00:00Z')",
+    )
+    .execute(&mut *insert)
+    .await
+    .unwrap();
+    insert.commit().await.unwrap();
+
+    // Clear all deletes the chats it locked, and none it never saw
+    assert_eq!(clear.await.unwrap(), 1);
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions")
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, ["new-chat"], "clear all took a chat it never locked");
+    let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(messages, 1, "the new chat lost its message");
+}
+
+#[tokio::test]
 async fn deleting_the_account_during_an_insert_deletes_the_memory() {
     let Some((db, session_id)) = postgres_chat().await else {
         return;

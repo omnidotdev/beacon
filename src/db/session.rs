@@ -429,8 +429,9 @@ impl SessionRepo {
     ///
     /// `channel_id` names one conversation (the app's conversation id); `None`
     /// deletes every app conversation: the web chats, and the `ws_push`
-    /// sessions scheduled runs deliver into the app's chat (which the app
-    /// shows inside its open chat, never as a chat of their own). `user_id`
+    /// sessions scheduled runs deliver into the app (whose results the app
+    /// saves as messages in the user's chat, so it has no id for the session
+    /// itself to delete one by). `user_id`
     /// limits it to that user's; `None` (a self-hosted gateway with no
     /// signed-in user) matches any
     ///
@@ -456,32 +457,34 @@ impl SessionRepo {
         let channel = channel_id.unwrap_or_default();
         let mut tx = self.pool.pool().begin().await?;
 
-        lock_sessions(&mut tx, self.pool.backend(), scope, &[user, channel]).await?;
-        for statement in [
-            format!("DELETE FROM messages WHERE session_id IN ({scope})"),
-            format!("DELETE FROM usage_records WHERE session_id IN ({scope})"),
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .bind(user.to_string())
-                .bind(channel.to_string())
-                .execute(&mut *tx)
+        // Everything below deletes by the sessions locked here, never by
+        // selecting again: a chat started meanwhile is not one of them, so
+        // its messages are never left pointing at a deleted session
+        let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, &[user, channel]).await?;
+        let mut deleted = 0;
+        for batch in sessions.chunks(ID_BATCH) {
+            let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
+            let list = placeholders(ids.len());
+            for statement in [
+                format!("DELETE FROM messages WHERE session_id IN ({list})"),
+                format!("DELETE FROM usage_records WHERE session_id IN ({list})"),
+            ] {
+                bind_all(sqlx::query(sqlx::AssertSqlSafe(statement)), &ids)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            MemoryRepo::delete_where(&mut tx, &format!("source_session_id IN ({list})"), &ids)
                 .await?;
+            deleted += bind_all(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM sessions WHERE id IN ({list})"
+                ))),
+                &ids,
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         }
-        MemoryRepo::delete_where(
-            &mut tx,
-            &format!("source_session_id IN ({scope})"),
-            &[user, channel],
-        )
-        .await?;
-
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM sessions WHERE id IN ({scope})"
-        )))
-        .bind(user.to_string())
-        .bind(channel.to_string())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
 
         // Memories with no session to delete them with: their session is
         // gone (pruned, or a turn that finished after its chat was deleted),
@@ -637,29 +640,53 @@ pub struct Pruned {
     pub memories: usize,
 }
 
+/// How many ids one statement lists, within every backend's placeholder limit
+pub(super) const ID_BATCH: usize = 500;
+
+/// `$1, $2, ..., $n`
+pub(super) fn placeholders(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Bind every id to `query`, in order
+fn bind_all<'q>(
+    mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
+    ids: &[&str],
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments> {
+    for id in ids {
+        query = query.bind((*id).to_string());
+    }
+    query
+}
+
 /// Lock the sessions `scope` selects (a `SELECT id FROM sessions ...` with
 /// no `ORDER BY`, its placeholders bound from `binds`) before deleting them,
-/// on Postgres. A memory being added to one of them then either commits
-/// before the delete reads memories, or waits and finds its session gone.
-/// `SQLite` runs one writer at a time, so it needs no lock
+/// returning their ids. A memory being added to one of them then either
+/// commits before the delete reads memories, or waits and finds its session
+/// gone. On Postgres that is a `FOR UPDATE` lock, in id order so concurrent
+/// deletes always lock in the same order. `SQLite` runs one writer at a
+/// time, so there the step is a no-op write: as the transaction's first
+/// statement it waits for any other writer, then holds the write lock
 pub(super) async fn lock_sessions(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     backend: super::Backend,
     scope: &str,
     binds: &[&str],
-) -> Result<()> {
-    if backend != super::Backend::Postgres {
-        return Ok(());
-    }
-    // In id order, so concurrent deletes always lock in the same order
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{scope} ORDER BY id FOR UPDATE"
-    )));
+) -> Result<Vec<String>> {
+    let sql = match backend {
+        super::Backend::Postgres => format!("{scope} ORDER BY id FOR UPDATE"),
+        super::Backend::Sqlite => format!(
+            "UPDATE sessions SET updated_at = updated_at WHERE id IN ({scope}) RETURNING id"
+        ),
+    };
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
     for bind in binds {
         query = query.bind((*bind).to_string());
     }
-    query.fetch_all(&mut **tx).await?;
-    Ok(())
+    Ok(query.fetch_all(&mut **tx).await?)
 }
 
 fn parse_datetime(s: &str) -> DateTime<Utc> {

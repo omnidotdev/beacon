@@ -379,12 +379,11 @@ impl MemoryRepo {
         }
         let ids = query.fetch_all(&mut **tx).await?;
         // One statement per batch, within every backend's placeholder limit
-        for batch in ids.chunks(500) {
-            let placeholders = (1..=batch.len())
-                .map(|n| format!("${n}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!("DELETE FROM memories_vec WHERE memory_id IN ({placeholders})");
+        for batch in ids.chunks(super::session::ID_BATCH) {
+            let sql = format!(
+                "DELETE FROM memories_vec WHERE memory_id IN ({})",
+                super::session::placeholders(batch.len())
+            );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             for id in batch {
                 query = query.bind(id.clone());
