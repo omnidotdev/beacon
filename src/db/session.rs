@@ -498,6 +498,31 @@ impl SessionRepo {
         Ok(deleted)
     }
 
+    /// The web conversation `channel_id` (the app's conversation id) of
+    /// `user_id` that web chat turns run in, if its first message has been
+    /// taken. Never creates one
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn find_web_conversation(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+    ) -> Result<Option<Session>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
+             WHERE channel = 'web' AND channel_id = $1 AND agent_id = 'default'
+               AND user_id = $2"
+        )))
+        .bind(channel_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(self.pool.pool())
+        .await?;
+
+        row.as_ref().map(Session::from_row).transpose()
+    }
+
     /// Whether a user already has the web conversation `channel_id` (the
     /// app's conversation id). A conversation exists once its first message
     /// has been taken

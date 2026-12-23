@@ -399,30 +399,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     if let Some(indexer) = state_for_cleanup.indexer.clone() {
         let sid = session_id.clone();
         let gk_user_id = gatekeeper_user_id.clone();
-        let uid = gatekeeper_user_id
-            .clone()
-            .unwrap_or_else(|| session_id.clone());
+        let uid = web_user_id(gatekeeper_user_id.as_deref(), &session_id);
         let state = Arc::clone(&state_for_cleanup);
         tokio::spawn(async move {
-            let messages = state
-                .session_repo
-                .get_messages(&sid, 50)
+            let Some(closed) = closed_conversation(&state.session_repo, &uid, &sid)
                 .await
-                .unwrap_or_default();
-            if messages.len() < 2 {
+                .unwrap_or_default()
+            else {
                 return;
-            }
+            };
             let Some(ai) = super::managed::memory_ai_for(&state, gk_user_id.as_deref(), None).await
             else {
                 return;
             };
-            let conversation: String = messages
-                .iter()
-                .map(|m| format!("{}: {}", m.role.as_display_str(), m.content))
-                .collect::<Vec<_>>()
-                .join("\n");
             if let Err(e) = indexer
-                .index_conversation(&ai, &uid, &conversation, Some(&sid), Some("web"))
+                .index_conversation(
+                    &ai,
+                    &uid,
+                    &closed.transcript,
+                    Some(&closed.session_id),
+                    Some("web"),
+                )
                 .await
             {
                 tracing::warn!(error = %e, "end-of-conversation indexing failed");
@@ -443,6 +440,61 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     ));
 
     tracing::info!(session_id = %session_id, "WebSocket disconnected");
+}
+
+/// The user a web socket's turns run as: the Gatekeeper identity when signed
+/// in, otherwise one derived from the app's conversation id
+fn web_user_id(gatekeeper_user_id: Option<&str>, conversation_id: &str) -> String {
+    gatekeeper_user_id.map_or_else(
+        || {
+            conversation_id.strip_prefix("web-").map_or_else(
+                || conversation_id.to_string(),
+                |suffix| format!("web-user-{suffix}"),
+            )
+        },
+        std::string::ToString::to_string,
+    )
+}
+
+/// A closed web conversation to extract memories from
+#[derive(Debug, Default)]
+struct ClosedConversation {
+    /// The key its memories are stored under
+    session_id: String,
+    /// Its recent turns, one line per message
+    transcript: String,
+}
+
+/// The closed web conversation `conversation_id` (the app's id) of `user_id`,
+/// or `None` when it has too few turns to index
+///
+/// Its memories are keyed by the gateway's session, the same key turn by turn
+/// indexing uses and the one deleting the chat or clearing all chats deletes
+/// by, never by the app's id
+async fn closed_conversation(
+    session_repo: &crate::db::SessionRepo,
+    user_id: &str,
+    conversation_id: &str,
+) -> crate::Result<Option<ClosedConversation>> {
+    let Some(session) = session_repo
+        .find_web_conversation(user_id, conversation_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let messages = session_repo.get_messages(&session.id, 50).await?;
+    if messages.len() < 2 {
+        return Ok(None);
+    }
+    let transcript = messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role.as_display_str(), m.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(ClosedConversation {
+        session_id: session.id,
+        transcript,
+    }))
 }
 
 /// Outcome of the plan's conversation cap check for a new socket
@@ -598,16 +650,7 @@ async fn handle_chat_message(
     gatekeeper_user_id: Option<&str>,
     _feedback: &Arc<FeedbackManager>,
 ) -> crate::Result<()> {
-    // Use Gatekeeper identity if available, otherwise derive from session_id
-    let user_id = gatekeeper_user_id.map_or_else(
-        || {
-            session_id.strip_prefix("web-").map_or_else(
-                || session_id.to_string(),
-                |suffix| format!("web-user-{suffix}"),
-            )
-        },
-        std::string::ToString::to_string,
-    );
+    let user_id = web_user_id(gatekeeper_user_id, session_id);
 
     // Ensure user exists (creates if not found)
     let user = state
@@ -1243,6 +1286,115 @@ async fn resolve_user_synapse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn conversation_store() -> crate::DbPool {
+        let pool = crate::db::init_memory().await.unwrap();
+        sqlx::query("INSERT INTO users (id) VALUES ('test-user'), ('other-user')")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_closed_conversations_memories_are_cleared_with_it() {
+        use crate::db::{Memory, MemoryCategory, MemoryRepo, MessageRole, SessionRepo};
+
+        let pool = conversation_store().await;
+        let sessions = SessionRepo::new(pool.clone());
+        let memories = MemoryRepo::new(pool.clone());
+
+        // The app names the conversation; the gateway keeps it under its own session
+        let session = sessions
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        sessions
+            .add_message(&session.id, MessageRole::User, "I drink tea every morning")
+            .await
+            .unwrap();
+        sessions
+            .add_message(&session.id, MessageRole::Assistant, "Noted, tea it is")
+            .await
+            .unwrap();
+
+        let closed = closed_conversation(&sessions, "test-user", "conv-1")
+            .await
+            .unwrap()
+            .expect("the conversation has turns to index");
+        assert_eq!(closed.session_id, session.id);
+        assert!(closed.transcript.contains("I drink tea every morning"));
+        assert!(closed.transcript.contains("Noted, tea it is"));
+
+        // Memories keyed the way indexing keys them go when the chat is cleared
+        memories
+            .add(
+                &Memory::new(
+                    "test-user".to_string(),
+                    MemoryCategory::Preference,
+                    "Drinks tea every morning".to_string(),
+                )
+                .with_source(closed.session_id, "web".to_string()),
+            )
+            .await
+            .unwrap();
+        sessions
+            .delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_closed_conversation_is_only_its_owners() {
+        use crate::db::{MessageRole, SessionRepo};
+
+        let pool = conversation_store().await;
+        let sessions = SessionRepo::new(pool);
+        let theirs = sessions
+            .find_or_create("other-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        for content in ["hello", "hi there"] {
+            sessions
+                .add_message(&theirs.id, MessageRole::User, content)
+                .await
+                .unwrap();
+        }
+
+        // Another user's conversation with the same app id, or one named by
+        // its server session id, is never read into this user's memories
+        for id in ["conv-1", theirs.id.as_str()] {
+            assert!(
+                closed_conversation(&sessions, "test-user", id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // A socket that closes before any turn indexes nothing and opens no conversation
+        assert!(
+            closed_conversation(&sessions, "test-user", "conv-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sessions.count_web_conversations("test-user").await.unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_signed_out_socket_indexes_as_the_user_its_turns_ran_as() {
+        assert_eq!(web_user_id(None, "web-123"), "web-user-123");
+        assert_eq!(web_user_id(None, "conv-1"), "conv-1");
+        assert_eq!(web_user_id(Some("gk-user"), "web-123"), "gk-user");
+    }
 
     #[test]
     fn an_unusable_answer_fails_with_its_own_code_and_plain_words() {
