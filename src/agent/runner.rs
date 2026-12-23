@@ -30,6 +30,9 @@ pub struct AgentRunConfig {
     pub max_iterations: u32,
     /// Session ID for history
     pub session_id: String,
+    /// The session's channel (`web`, `telegram`, ...), recorded with the
+    /// session as the source of memories the turn saves
+    pub channel: String,
     /// User ID for memory/context
     pub user_id: String,
     /// Optional channel to emit tool events to a WebSocket client
@@ -336,11 +339,14 @@ async fn run_turn(
         ));
     };
 
-    let memory_tools = Arc::new(crate::tools::BuiltinMemoryTools::new(
-        state.memory_repo.clone(),
-        config.memory_ai.clone(),
-        config.user_id.clone(),
-    ));
+    let memory_tools = Arc::new(
+        crate::tools::BuiltinMemoryTools::new(
+            state.memory_repo.clone(),
+            config.memory_ai.clone(),
+            config.user_id.clone(),
+        )
+        .with_source(config.session_id.clone(), config.channel.clone()),
+    );
 
     // Fetch available tools, wiring sandbox config if present
     let exec_tool = {
@@ -672,6 +678,7 @@ mod tests {
             max_tokens: 1024,
             max_iterations: 10,
             session_id: "sess_1".to_string(),
+            channel: "web".to_string(),
             user_id: "user_1".to_string(),
             notify: None,
             synapse_override: None,

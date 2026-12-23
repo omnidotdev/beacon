@@ -144,9 +144,11 @@ impl Indexer {
                 memory = memory.with_tag(tag);
             }
 
-            // Add source info if provided
-            if let (Some(sid), Some(ch)) = (session_id, channel) {
-                memory = memory.with_source(sid.to_string(), ch.to_string());
+            // Record the session it came from, so pruning or deleting the
+            // session deletes it too, even when the channel is not known
+            if let Some(sid) = session_id {
+                memory =
+                    memory.with_source(sid.to_string(), channel.unwrap_or_default().to_string());
             }
 
             self.memory_repo.add(&memory).await?;

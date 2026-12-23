@@ -274,6 +274,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_account_deletes_all_its_memories() {
+        let repo = setup().await;
+        repo.find_or_create("user-1").await.unwrap();
+        repo.find_or_create("user-2").await.unwrap();
+        let sessions = super::super::SessionRepo::new(repo.pool.clone());
+        let chat = sessions
+            .find_or_create("user-1", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        // Extracted from a chat, saved by the memory tool before sources
+        // were recorded, from life.json, from a session pruned since, and
+        // another account's
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+             VALUES ('m1', 'user-1', 'fact', 'likes tea', $1, 'web'), \
+                    ('m2', 'user-1', 'fact', 'saved by the agent', NULL, NULL), \
+                    ('m3', 'user-1', 'fact', 'from life.json', '', 'life.json'), \
+                    ('m4', 'user-1', 'fact', 'orphaned', 'gone-session', 'web'), \
+                    ('m5', 'user-2', 'fact', 'not theirs', NULL, NULL)",
+        )
+        .bind(chat.id.clone())
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        repo.delete("user-1").await.unwrap();
+
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, ["m5"]);
+        assert!(repo.find("user-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_set_life_json_path() {
         let repo = setup().await;
 

@@ -467,6 +467,7 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         max_tokens: state.llm_max_tokens,
         max_iterations,
         session_id: session.id.clone(),
+        channel: payload.channel.clone(),
         user_id: user.id.clone(),
         notify: None,
         synapse_override,

@@ -488,39 +488,33 @@ impl SessionRepo {
         let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM sessions WHERE id IN ({scope})"
         )))
-        .bind(user)
-        .bind(channel)
+        .bind(user.clone())
+        .bind(channel.clone())
         .execute(&mut *tx)
         .await?
         .rows_affected();
 
+        // Clearing all chats also takes the app's memories no chat holds: ones
+        // stored without a session, and ones whose session is already gone.
+        // Deleting one chat cannot tell which chat those came from
+        if channel.is_empty() {
+            let unheld = "SELECT id FROM memories WHERE source_channel = 'web' \
+                 AND ($1 = '' OR user_id = $1) \
+                 AND (source_session_id IS NULL OR source_session_id = '' \
+                      OR source_session_id NOT IN (SELECT id FROM sessions))";
+            for statement in [
+                format!("DELETE FROM memories_vec WHERE memory_id IN ({unheld})"),
+                format!("DELETE FROM memories WHERE id IN ({unheld})"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .bind(user.clone())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
         tx.commit().await?;
         Ok(deleted)
-    }
-
-    /// The web conversation `channel_id` (the app's conversation id) of
-    /// `user_id` that web chat turns run in, if its first message has been
-    /// taken. Never creates one
-    ///
-    /// # Errors
-    ///
-    /// Returns error if database operation fails
-    pub async fn find_web_conversation(
-        &self,
-        user_id: &str,
-        channel_id: &str,
-    ) -> Result<Option<Session>> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions
-             WHERE channel = 'web' AND channel_id = $1 AND agent_id = 'default'
-               AND user_id = $2"
-        )))
-        .bind(channel_id.to_string())
-        .bind(user_id.to_string())
-        .fetch_optional(self.pool.pool())
-        .await?;
-
-        row.as_ref().map(Session::from_row).transpose()
     }
 
     /// Whether a user already has the web conversation `channel_id` (the
@@ -561,7 +555,8 @@ impl SessionRepo {
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
-    /// Delete sessions older than the given number of days
+    /// Delete sessions older than the given number of days, with their
+    /// messages and the memories extracted from them
     ///
     /// Returns the number of sessions deleted
     ///
@@ -572,13 +567,18 @@ impl SessionRepo {
         let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
         let mut tx = self.pool.pool().begin().await?;
 
-        // Delete messages first (foreign key)
-        sqlx::query(
+        // Delete messages first (foreign key), then the memories extracted
+        // from the pruned sessions, which nothing could find to delete later
+        for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE updated_at < $1)",
-        )
-        .bind(cutoff.clone())
-        .execute(&mut *tx)
-        .await?;
+            "DELETE FROM memories_vec WHERE memory_id IN (SELECT id FROM memories WHERE source_session_id IN (SELECT id FROM sessions WHERE updated_at < $1))",
+            "DELETE FROM memories WHERE source_session_id IN (SELECT id FROM sessions WHERE updated_at < $1)",
+        ] {
+            sqlx::query(statement)
+                .bind(cutoff.clone())
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let deleted = sqlx::query("DELETE FROM sessions WHERE updated_at < $1")
             .bind(cutoff)
@@ -825,6 +825,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(memories, vec!["m2".to_string()]);
+    }
+
+    /// The ids of every memory left, in order
+    async fn memory_ids(repo: &SessionRepo) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn clearing_all_chats_deletes_app_memories_no_chat_holds() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('other-user')")
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        repo.find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+             VALUES ('m1', 'test-user', 'fact', 'likes tea', NULL, 'web'), \
+                    ('m2', 'test-user', 'fact', 'likes coffee', '', 'web'), \
+                    ('m3', 'test-user', 'fact', 'from life.json', '', 'life.json'), \
+                    ('m4', 'test-user', 'fact', 'from telegram', NULL, 'telegram'), \
+                    ('m5', 'other-user', 'fact', 'not mine', NULL, 'web'), \
+                    ('m6', 'test-user', 'fact', 'chat since pruned', 'gone-session', 'web')",
+        )
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        // Deleting one chat cannot tell which chat an unsourced memory came from
+        repo.delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_ids(&repo).await,
+            ["m1", "m2", "m3", "m4", "m5", "m6"]
+        );
+
+        repo.delete_web_conversations(Some("test-user"), None)
+            .await
+            .unwrap();
+        assert_eq!(memory_ids(&repo).await, ["m3", "m4", "m5"]);
+    }
+
+    #[tokio::test]
+    async fn pruning_sessions_deletes_the_memories_extracted_from_them() {
+        let repo = setup().await;
+        let old = repo
+            .find_or_create("test-user", "web", "conv-old", "orin")
+            .await
+            .unwrap();
+        let fresh = repo
+            .find_or_create("test-user", "web", "conv-new", "orin")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET updated_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+            .bind(old.id.clone())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+             VALUES ('m1', 'test-user', 'fact', 'likes tea', $1, 'web'), \
+                    ('m2', 'test-user', 'fact', 'lives in Austin', $2, 'web'), \
+                    ('m3', 'test-user', 'fact', 'saved by hand', NULL, NULL)",
+        )
+        .bind(old.id.clone())
+        .bind(fresh.id.clone())
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(repo.prune_older_than(30).await.unwrap(), 1);
+        assert_eq!(memory_ids(&repo).await, ["m2", "m3"]);
     }
 
     #[tokio::test]
