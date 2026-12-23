@@ -6,7 +6,7 @@ use uuid::Uuid;
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::DbPool;
+use super::{DbPool, MemoryRepo};
 use crate::{Error, Result};
 
 /// A conversation session
@@ -424,33 +424,20 @@ impl SessionRepo {
         })
     }
 
-    /// Delete a session and all its messages
-    ///
-    /// # Errors
-    ///
-    /// Returns error if database operation fails
-    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let mut tx = self.pool.pool().begin().await?;
-
-        sqlx::query("DELETE FROM messages WHERE session_id = $1")
-            .bind(session_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(session_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Delete web chat conversations and everything kept from them: their
     /// messages, the memories extracted from them, and the sessions
     ///
     /// `channel_id` names one conversation (the app's conversation id); `None`
-    /// deletes every web conversation. `user_id` limits it to that user's;
-    /// `None` (a self-hosted gateway with no signed-in user) matches any
+    /// deletes every app conversation: the web chats, and the `ws_push`
+    /// sessions scheduled runs deliver into the app (whose results the app
+    /// saves as messages in the user's chat, so it has no id for the session
+    /// itself to delete one by). `user_id`
+    /// limits it to that user's; `None` (a self-hosted gateway with no
+    /// signed-in user) matches any
+    ///
+    /// Either way it also deletes the user's app memories whose session is
+    /// gone, and clearing all also deletes the ones stored without a session:
+    /// no chat holds those, so nothing else would delete them
     ///
     /// Returns the number of conversations deleted
     ///
@@ -462,37 +449,62 @@ impl SessionRepo {
         user_id: Option<&str>,
         channel_id: Option<&str>,
     ) -> Result<u64> {
-        // Placeholders stay numbered by position; unused filters match all
-        let scope = "SELECT id FROM sessions WHERE channel = 'web' \
-             AND ($1 = '' OR user_id = $1) AND ($2 = '' OR channel_id = $2)";
-        let user = user_id.unwrap_or_default().to_string();
-        let channel = channel_id.unwrap_or_default().to_string();
+        // Placeholders stay numbered by position; an empty filter matches all
+        let scope = "SELECT id FROM sessions WHERE ($1 = '' OR user_id = $1) \
+             AND (($2 = '' AND channel IN ('web', 'ws_push')) \
+                  OR (channel = 'web' AND channel_id = $2))";
+        let user = user_id.unwrap_or_default();
+        let channel = channel_id.unwrap_or_default();
         let mut tx = self.pool.pool().begin().await?;
 
-        for statement in [
-            format!("DELETE FROM messages WHERE session_id IN ({scope})"),
-            format!(
-                "DELETE FROM memories_vec WHERE memory_id IN \
-                 (SELECT id FROM memories WHERE source_session_id IN ({scope}))"
-            ),
-            format!("DELETE FROM memories WHERE source_session_id IN ({scope})"),
-            format!("DELETE FROM usage_records WHERE session_id IN ({scope})"),
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .bind(user.clone())
-                .bind(channel.clone())
-                .execute(&mut *tx)
+        // Everything below deletes by the sessions locked here, never by
+        // selecting again: a chat started meanwhile is not one of them, so
+        // its messages are never left pointing at a deleted session
+        let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, &[user, channel]).await?;
+        let mut deleted = 0;
+        for batch in sessions.chunks(ID_BATCH) {
+            let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
+            let list = placeholders(ids.len());
+            for statement in [
+                format!("DELETE FROM messages WHERE session_id IN ({list})"),
+                format!("DELETE FROM usage_records WHERE session_id IN ({list})"),
+            ] {
+                bind_all(sqlx::query(sqlx::AssertSqlSafe(statement)), &ids)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            MemoryRepo::delete_where(&mut tx, &format!("source_session_id IN ({list})"), &ids)
                 .await?;
+            deleted += bind_all(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM sessions WHERE id IN ({list})"
+                ))),
+                &ids,
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         }
 
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM sessions WHERE id IN ({scope})"
-        )))
-        .bind(user)
-        .bind(channel)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        // Memories with no session to delete them with: their session is
+        // gone (pruned, or a turn that finished after its chat was deleted),
+        // or, for clear all, they were stored without one. One chat's delete
+        // cannot tell which chat a memory without a session came from
+        let unsourced = if channel.is_empty() {
+            "source_session_id IS NULL OR source_session_id = '' OR "
+        } else {
+            ""
+        };
+        MemoryRepo::delete_where(
+            &mut tx,
+            &format!(
+                "source_channel IN ('web', 'ws_push') AND ($1 = '' OR user_id = $1) \
+                 AND ({unsourced}(source_session_id <> '' \
+                      AND source_session_id NOT IN (SELECT id FROM sessions)))"
+            ),
+            &[user],
+        )
+        .await?;
 
         tx.commit().await?;
         Ok(deleted)
@@ -536,33 +548,44 @@ impl SessionRepo {
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
-    /// Delete sessions older than the given number of days
-    ///
-    /// Returns the number of sessions deleted
+    /// Delete sessions older than the given number of days, with their
+    /// messages and the memories extracted from them
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn prune_older_than(&self, days: i64) -> Result<usize> {
+    pub async fn prune_older_than(&self, days: i64) -> Result<Pruned> {
         let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let scope = "SELECT id FROM sessions WHERE updated_at < $1";
         let mut tx = self.pool.pool().begin().await?;
 
-        // Delete messages first (foreign key)
-        sqlx::query(
-            "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE updated_at < $1)",
-        )
+        lock_sessions(&mut tx, self.pool.backend(), scope, &[&cutoff]).await?;
+        // Messages first (foreign key), then the memories extracted from the
+        // pruned sessions, which nothing could find to delete later
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM messages WHERE session_id IN ({scope})"
+        )))
         .bind(cutoff.clone())
         .execute(&mut *tx)
         .await?;
+        let memories = MemoryRepo::delete_where(
+            &mut tx,
+            &format!("source_session_id IN ({scope})"),
+            &[&cutoff],
+        )
+        .await?;
 
-        let deleted = sqlx::query("DELETE FROM sessions WHERE updated_at < $1")
+        let sessions = sqlx::query("DELETE FROM sessions WHERE updated_at < $1")
             .bind(cutoff)
             .execute(&mut *tx)
             .await?
             .rows_affected();
 
         tx.commit().await?;
-        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+        Ok(Pruned {
+            sessions: usize::try_from(sessions).unwrap_or(usize::MAX),
+            memories,
+        })
     }
 
     /// Count total sessions
@@ -606,6 +629,64 @@ impl SessionRepo {
 
         Ok(usize::try_from(count).unwrap_or(0))
     }
+}
+
+/// What pruning old sessions deleted
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pruned {
+    /// Sessions deleted
+    pub sessions: usize,
+    /// Memories extracted from them, deleted with them
+    pub memories: usize,
+}
+
+/// How many ids one statement lists, within every backend's placeholder limit
+pub(super) const ID_BATCH: usize = 500;
+
+/// `$1, $2, ..., $n`
+pub(super) fn placeholders(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Bind every id to `query`, in order
+fn bind_all<'q>(
+    mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
+    ids: &[&str],
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments> {
+    for id in ids {
+        query = query.bind((*id).to_string());
+    }
+    query
+}
+
+/// Lock the sessions `scope` selects (a `SELECT id FROM sessions ...` with
+/// no `ORDER BY`, its placeholders bound from `binds`) before deleting them,
+/// returning their ids. A memory being added to one of them then either
+/// commits before the delete reads memories, or waits and finds its session
+/// gone. On Postgres that is a `FOR UPDATE` lock, in id order so concurrent
+/// deletes always lock in the same order. `SQLite` runs one writer at a
+/// time, so there the step is a no-op write: as the transaction's first
+/// statement it waits for any other writer, then holds the write lock
+pub(super) async fn lock_sessions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    backend: super::Backend,
+    scope: &str,
+    binds: &[&str],
+) -> Result<Vec<String>> {
+    let sql = match backend {
+        super::Backend::Postgres => format!("{scope} ORDER BY id FOR UPDATE"),
+        super::Backend::Sqlite => format!(
+            "UPDATE sessions SET updated_at = updated_at WHERE id IN ({scope}) RETURNING id"
+        ),
+    };
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+    for bind in binds {
+        query = query.bind((*bind).to_string());
+    }
+    Ok(query.fetch_all(&mut **tx).await?)
 }
 
 fn parse_datetime(s: &str) -> DateTime<Utc> {
@@ -745,6 +826,51 @@ mod tests {
         assert_eq!(repo.message_count(&session.id).await.unwrap(), 1);
     }
 
+    /// Seed memory rows as `(id, user, source session, source channel)`,
+    /// each with a vector
+    async fn seed_memories(repo: &SessionRepo, rows: &[(&str, &str, Option<&str>, Option<&str>)]) {
+        let memories = MemoryRepo::new(repo.pool.clone());
+        for (id, user, session, channel) in rows {
+            sqlx::query(
+                "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+                 VALUES ($1, $2, 'fact', 'remembered', $3, $4)",
+            )
+            .bind((*id).to_string())
+            .bind((*user).to_string())
+            .bind(session.map(str::to_string))
+            .bind(channel.map(str::to_string))
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+            assert!(
+                memories
+                    .set_embedding(id, &[0.1; crate::db::EMBEDDING_DIM])
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    /// Assert exactly these memories are left, each still with its vector
+    /// and no vector without its memory
+    async fn assert_memories_left(repo: &SessionRepo, expected: &[&str]) {
+        let mut expected: Vec<String> = expected.iter().map(|id| (*id).to_string()).collect();
+        expected.sort();
+        // Sorted here: the backends collate punctuation differently
+        let mut memories: Vec<String> = sqlx::query_scalar("SELECT id FROM memories")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        memories.sort();
+        let mut vectors: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memories_vec")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        vectors.sort();
+        assert_eq!(memories, expected, "memories left");
+        assert_eq!(vectors, expected, "vectors left");
+    }
+
     #[tokio::test]
     async fn deletes_one_web_conversation_and_only_that_users() {
         let repo = setup().await;
@@ -769,21 +895,57 @@ mod tests {
             .find_or_create("test-user", "discord", "conv-1", "orin")
             .await
             .unwrap();
-        for session in [&mine, &kept, &theirs, &discord] {
+        // Scheduled runs deliver into the app's open chat, never a chat the
+        // app can name, so deleting one chat leaves them
+        let pushed = repo
+            .find_or_create("test-user", "ws_push", "test-user", "orin")
+            .await
+            .unwrap();
+        for session in [&mine, &kept, &theirs, &discord, &pushed] {
             repo.add_message(&session.id, MessageRole::User, "hello")
                 .await
                 .unwrap();
         }
-        sqlx::query(
-            "INSERT INTO memories (id, user_id, category, content, source_session_id) \
-             VALUES ('m1', 'test-user', 'fact', 'likes tea', $1), \
-                    ('m2', 'test-user', 'fact', 'lives in Austin', $2)",
+        seed_memories(
+            &repo,
+            &[
+                (
+                    "from-this-chat",
+                    "test-user",
+                    Some(mine.id.as_str()),
+                    Some("web"),
+                ),
+                (
+                    "from-another-chat",
+                    "test-user",
+                    Some(kept.id.as_str()),
+                    Some("web"),
+                ),
+                (
+                    "from-their-chat",
+                    "other-user",
+                    Some(theirs.id.as_str()),
+                    Some("web"),
+                ),
+                (
+                    "from-a-push",
+                    "test-user",
+                    Some(pushed.id.as_str()),
+                    Some("ws_push"),
+                ),
+                // A turn that finished after its chat was deleted
+                ("chat-gone", "test-user", Some("gone-session"), Some("web")),
+                ("push-gone", "test-user", Some("gone-push"), Some("ws_push")),
+                (
+                    "their-chat-gone",
+                    "other-user",
+                    Some("gone-session"),
+                    Some("web"),
+                ),
+                ("unsourced", "test-user", None, Some("web")),
+            ],
         )
-        .bind(mine.id.clone())
-        .bind(kept.id.clone())
-        .execute(repo.pool.pool())
-        .await
-        .unwrap();
+        .await;
 
         let deleted = repo
             .delete_web_conversations(Some("test-user"), Some("conv-1"))
@@ -791,15 +953,204 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(repo.message_count(&mine.id).await.unwrap(), 0);
-        assert_eq!(repo.message_count(&kept.id).await.unwrap(), 1);
-        assert_eq!(repo.message_count(&theirs.id).await.unwrap(), 1);
-        assert_eq!(repo.message_count(&discord.id).await.unwrap(), 1);
+        for session in [&kept, &theirs, &discord, &pushed] {
+            assert_eq!(repo.message_count(&session.id).await.unwrap(), 1);
+        }
+        assert_memories_left(
+            &repo,
+            &[
+                "from-another-chat",
+                "from-their-chat",
+                "from-a-push",
+                "their-chat-gone",
+                "unsourced",
+            ],
+        )
+        .await;
+    }
 
-        let memories: Vec<String> = sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
-            .fetch_all(repo.pool.pool())
+    #[tokio::test]
+    async fn clearing_all_chats_deletes_every_app_conversation_and_memory() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('other-user')")
+            .execute(repo.pool.pool())
             .await
             .unwrap();
-        assert_eq!(memories, vec!["m2".to_string()]);
+        let chat = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        let pushed = repo
+            .find_or_create("test-user", "ws_push", "test-user", "orin")
+            .await
+            .unwrap();
+        let telegram = repo
+            .find_or_create("test-user", "telegram", "chat-1", "orin")
+            .await
+            .unwrap();
+        let theirs = repo
+            .find_or_create("other-user", "ws_push", "other-user", "orin")
+            .await
+            .unwrap();
+        for session in [&chat, &pushed, &telegram, &theirs] {
+            repo.add_message(&session.id, MessageRole::User, "hello")
+                .await
+                .unwrap();
+        }
+        seed_memories(
+            &repo,
+            &[
+                (
+                    "from-a-chat",
+                    "test-user",
+                    Some(chat.id.as_str()),
+                    Some("web"),
+                ),
+                (
+                    "from-a-push",
+                    "test-user",
+                    Some(pushed.id.as_str()),
+                    Some("ws_push"),
+                ),
+                (
+                    "from-telegram",
+                    "test-user",
+                    Some(telegram.id.as_str()),
+                    Some("telegram"),
+                ),
+                (
+                    "from-their-push",
+                    "other-user",
+                    Some(theirs.id.as_str()),
+                    Some("ws_push"),
+                ),
+                ("unsourced-web", "test-user", None, Some("web")),
+                ("empty-source-web", "test-user", Some(""), Some("web")),
+                ("chat-gone", "test-user", Some("gone-session"), Some("web")),
+                ("from-life-json", "test-user", Some(""), Some("life.json")),
+                ("unsourced-telegram", "test-user", None, Some("telegram")),
+                ("their-unsourced-web", "other-user", None, Some("web")),
+                // Saved before sources were recorded: no session or channel
+                // says where they came from, so they stay
+                ("no-source-or-channel", "test-user", None, None),
+                ("empty-source-and-channel", "test-user", Some(""), Some("")),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            repo.delete_web_conversations(Some("test-user"), None)
+                .await
+                .unwrap(),
+            2
+        );
+        for session in [&chat, &pushed] {
+            assert_eq!(repo.message_count(&session.id).await.unwrap(), 0);
+        }
+        for session in [&telegram, &theirs] {
+            assert_eq!(repo.message_count(&session.id).await.unwrap(), 1);
+        }
+        let mut sessions: Vec<String> = repo
+            .list_all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        sessions.sort();
+        let mut expected = vec![telegram.id.clone(), theirs.id.clone()];
+        expected.sort();
+        assert_eq!(sessions, expected);
+        assert_memories_left(
+            &repo,
+            &[
+                "from-telegram",
+                "from-their-push",
+                "from-life-json",
+                "unsourced-telegram",
+                "their-unsourced-web",
+                "no-source-or-channel",
+                "empty-source-and-channel",
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_memory_for_a_deleted_chat_is_never_stored() {
+        use crate::db::{Memory, MemoryCategory};
+
+        let repo = setup().await;
+        let memories = MemoryRepo::new(repo.pool.clone());
+        let chat = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        repo.delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .await
+            .unwrap();
+
+        // Background extraction or the memory tool finishing after the delete
+        let late = Memory::new(
+            "test-user".to_string(),
+            MemoryCategory::Fact,
+            "likes tea".to_string(),
+        )
+        .with_source(chat.id.clone(), "web".to_string())
+        .with_embedding(vec![0.1; crate::db::EMBEDDING_DIM]);
+        assert!(!memories.add(&late).await.unwrap());
+        assert_memories_left(&repo, &[]).await;
+
+        // A memory from no session is stored as before
+        let unsourced = Memory::new(
+            "test-user".to_string(),
+            MemoryCategory::Fact,
+            "likes coffee".to_string(),
+        )
+        .with_embedding(vec![0.1; crate::db::EMBEDDING_DIM]);
+        assert!(memories.add(&unsourced).await.unwrap());
+        assert_memories_left(&repo, &[unsourced.id.as_str()]).await;
+    }
+
+    #[tokio::test]
+    async fn pruning_sessions_deletes_the_memories_extracted_from_them() {
+        let repo = setup().await;
+        let old = repo
+            .find_or_create("test-user", "web", "conv-old", "orin")
+            .await
+            .unwrap();
+        let fresh = repo
+            .find_or_create("test-user", "web", "conv-new", "orin")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET updated_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+            .bind(old.id.clone())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        seed_memories(
+            &repo,
+            &[
+                ("from-old", "test-user", Some(old.id.as_str()), Some("web")),
+                (
+                    "from-fresh",
+                    "test-user",
+                    Some(fresh.id.as_str()),
+                    Some("web"),
+                ),
+                ("unsourced", "test-user", None, None),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            repo.prune_older_than(30).await.unwrap(),
+            Pruned {
+                sessions: 1,
+                memories: 1
+            }
+        );
+        assert_memories_left(&repo, &["from-fresh", "unsourced"]).await;
     }
 
     #[tokio::test]

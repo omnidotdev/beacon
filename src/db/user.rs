@@ -131,12 +131,20 @@ impl UserRepo {
     pub async fn delete(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.pool().begin().await?;
 
+        super::session::lock_sessions(
+            &mut tx,
+            self.pool.backend(),
+            "SELECT id FROM sessions WHERE user_id = $1",
+            &[id],
+        )
+        .await?;
+        // Every memory of the account, whatever it came from, with exactly
+        // its vector
+        super::MemoryRepo::delete_where(&mut tx, "user_id = $1", &[id]).await?;
         for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM usage_records WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM sessions WHERE user_id = $1",
-            "DELETE FROM memories_vec WHERE memory_id IN (SELECT id FROM memories WHERE user_id = $1)",
-            "DELETE FROM memories WHERE user_id = $1",
             "DELETE FROM user_context WHERE user_id = $1",
             "DELETE FROM installed_skills WHERE user_id = $1",
             "DELETE FROM billing_workspaces WHERE user_id = $1",
@@ -271,6 +279,57 @@ mod tests {
         // Should return same user
         let user2 = repo.find_or_create("user-123").await.unwrap();
         assert_eq!(user.id, user2.id);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_deletes_all_its_memories() {
+        let repo = setup().await;
+        repo.find_or_create("user-1").await.unwrap();
+        repo.find_or_create("user-2").await.unwrap();
+        let sessions = super::super::SessionRepo::new(repo.pool.clone());
+        let chat = sessions
+            .find_or_create("user-1", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        // Extracted from a chat, saved by the memory tool before sources
+        // were recorded, from life.json, from a session pruned since, and
+        // another account's
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+             VALUES ('m1', 'user-1', 'fact', 'likes tea', $1, 'web'), \
+                    ('m2', 'user-1', 'fact', 'saved by the agent', NULL, NULL), \
+                    ('m3', 'user-1', 'fact', 'from life.json', '', 'life.json'), \
+                    ('m4', 'user-1', 'fact', 'orphaned', 'gone-session', 'web'), \
+                    ('m5', 'user-2', 'fact', 'not theirs', NULL, NULL)",
+        )
+        .bind(chat.id.clone())
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        let memories = super::super::MemoryRepo::new(repo.pool.clone());
+        for id in ["m1", "m2", "m3", "m4", "m5"] {
+            assert!(
+                memories
+                    .set_embedding(id, &[0.1; super::super::EMBEDDING_DIM])
+                    .await
+                    .unwrap()
+            );
+        }
+
+        repo.delete("user-1").await.unwrap();
+
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, ["m5"]);
+        let vectors: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memories_vec")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(vectors, ["m5"]);
+        assert!(repo.find("user-1").await.unwrap().is_none());
     }
 
     #[tokio::test]

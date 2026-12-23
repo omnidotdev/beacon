@@ -109,9 +109,11 @@ enum Command {
 enum SessionsCommand {
     /// List all sessions
     List,
-    /// Clean up old sessions
+    /// Clean up old sessions, with their messages and the memories
+    /// extracted from them
     Cleanup {
-        /// Delete sessions older than N days
+        /// Delete sessions (and the memories extracted from them) older than
+        /// N days
         #[arg(long, default_value = "30")]
         older_than_days: u64,
     },
@@ -524,10 +526,13 @@ async fn cmd_sessions(persona: Option<&str>, command: &SessionsCommand) -> anyho
         }
         SessionsCommand::Cleanup { older_than_days } => {
             #[allow(clippy::cast_possible_wrap)]
-            let deleted = session_repo
+            let pruned = session_repo
                 .prune_older_than(*older_than_days as i64)
                 .await?;
-            println!("deleted {deleted} sessions older than {older_than_days} days");
+            println!(
+                "deleted {} sessions older than {older_than_days} days and {} memories extracted from them",
+                pruned.sessions, pruned.memories
+            );
         }
     }
 

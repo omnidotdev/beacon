@@ -14,6 +14,9 @@ pub struct BuiltinMemoryTools {
     memory_repo: MemoryRepo,
     memory_ai: Option<MemoryAi>,
     user_id: String,
+    /// The session (and its channel) the turn runs in, recorded as the source
+    /// of what it stores so deleting the conversation deletes it too
+    source: Option<(String, String)>,
 }
 
 impl BuiltinMemoryTools {
@@ -28,7 +31,15 @@ impl BuiltinMemoryTools {
             memory_repo,
             memory_ai,
             user_id,
+            source: None,
         }
+    }
+
+    /// Record `session_id` on `channel` as the source of every memory stored
+    #[must_use]
+    pub fn with_source(mut self, session_id: String, channel: String) -> Self {
+        self.source = Some((session_id, channel));
+        self
     }
 
     /// Get a reference to the underlying `MemoryRepo` as `dyn MemoryStore`
@@ -142,6 +153,9 @@ impl BuiltinMemoryTools {
             .unwrap_or(MemoryCategory::General);
 
         let mut memory = Memory::new(self.user_id.clone(), category, args.content.clone());
+        if let Some((session_id, channel)) = &self.source {
+            memory = memory.with_source(session_id.clone(), channel.clone());
+        }
 
         // Embed through the gateway when available (best-effort: log and continue without)
         if let Some(ref ai) = self.memory_ai {
@@ -155,7 +169,11 @@ impl BuiltinMemoryTools {
             }
         }
 
-        self.memory_repo.add(&memory).await?;
+        if !self.memory_repo.add(&memory).await? {
+            return Err(Error::Tool(
+                "memory_store: this conversation was deleted, so nothing was saved".to_string(),
+            ));
+        }
 
         let response = serde_json::json!({
             "id": memory.id,
@@ -280,6 +298,55 @@ mod tests {
             result.contains("stored") || result.contains("Stored"),
             "result: {result}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stored_memory_is_deleted_with_its_chat() {
+        let pool = crate::db::init_memory().await.unwrap();
+        crate::db::UserRepo::new(pool.clone())
+            .find_or_create("test_user")
+            .await
+            .unwrap();
+        let sessions = crate::db::SessionRepo::new(pool.clone());
+        let chat = sessions
+            .find_or_create("test_user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        let tools =
+            BuiltinMemoryTools::new(MemoryRepo::new(pool.clone()), None, "test_user".into())
+                .with_source(chat.id.clone(), "web".to_string());
+
+        tools
+            .execute("memory_store", r#"{"content":"User prefers dark mode"}"#)
+            .await
+            .unwrap();
+        let source: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT source_session_id, source_channel FROM memories")
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+        assert_eq!(source, (Some(chat.id.clone()), Some("web".to_string())));
+
+        sessions
+            .delete_web_conversations(Some("test_user"), Some("conv-1"))
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // A turn still running when its chat was deleted saves nothing
+        let late = tools
+            .execute("memory_store", r#"{"content":"User likes tea"}"#)
+            .await;
+        assert!(late.is_err());
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

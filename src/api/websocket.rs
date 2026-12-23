@@ -395,40 +395,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
         tracing::debug!(key = %ws_push_key, "ws_push: deregistered sender");
     }
 
-    // Trigger end-of-conversation indexing (best-effort)
-    if let Some(indexer) = state_for_cleanup.indexer.clone() {
-        let sid = session_id.clone();
-        let gk_user_id = gatekeeper_user_id.clone();
-        let uid = gatekeeper_user_id
-            .clone()
-            .unwrap_or_else(|| session_id.clone());
-        let state = Arc::clone(&state_for_cleanup);
-        tokio::spawn(async move {
-            let messages = state
-                .session_repo
-                .get_messages(&sid, 50)
-                .await
-                .unwrap_or_default();
-            if messages.len() < 2 {
-                return;
-            }
-            let Some(ai) = super::managed::memory_ai_for(&state, gk_user_id.as_deref(), None).await
-            else {
-                return;
-            };
-            let conversation: String = messages
-                .iter()
-                .map(|m| format!("{}: {}", m.role.as_display_str(), m.content))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Err(e) = indexer
-                .index_conversation(&ai, &uid, &conversation, Some(&sid), Some("web"))
-                .await
-            {
-                tracing::warn!(error = %e, "end-of-conversation indexing failed");
-            }
-        });
-    }
+    // A close extracts no memories: turn by turn indexing already covered
+    // every exchange, keyed by the conversation's session so deleting the
+    // chat deletes them, and a close never reads a conversation back
 
     // Publish conversation ended event (best-effort)
     // Derive org_id from authenticated user ID, falling back to session_id for unauthenticated sessions
@@ -961,6 +930,7 @@ async fn handle_chat_message(
         max_tokens: state.llm_max_tokens,
         max_iterations: 10,
         session_id: session.id.clone(),
+        channel: "web".to_string(),
         user_id: user_id.clone(),
         notify: Some(notify_tx),
         synapse_override: Some(synapse),
