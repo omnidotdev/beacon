@@ -424,27 +424,6 @@ impl SessionRepo {
         })
     }
 
-    /// Delete a session and all its messages
-    ///
-    /// # Errors
-    ///
-    /// Returns error if database operation fails
-    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let mut tx = self.pool.pool().begin().await?;
-
-        sqlx::query("DELETE FROM messages WHERE session_id = $1")
-            .bind(session_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(session_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Delete web chat conversations and everything kept from them: their
     /// messages, the memories extracted from them, and the sessions
     ///
@@ -658,11 +637,11 @@ pub struct Pruned {
     pub memories: usize,
 }
 
-/// Lock the sessions `scope` selects (a `SELECT id FROM sessions ...`, its
-/// placeholders bound from `binds`) before deleting them, on Postgres. A
-/// memory being added to one of them then either commits before the delete
-/// reads memories, or waits and finds its session gone. `SQLite` runs one
-/// writer at a time, so it needs no lock
+/// Lock the sessions `scope` selects (a `SELECT id FROM sessions ...` with
+/// no `ORDER BY`, its placeholders bound from `binds`) before deleting them,
+/// on Postgres. A memory being added to one of them then either commits
+/// before the delete reads memories, or waits and finds its session gone.
+/// `SQLite` runs one writer at a time, so it needs no lock
 pub(super) async fn lock_sessions(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     backend: super::Backend,
@@ -672,7 +651,10 @@ pub(super) async fn lock_sessions(
     if backend != super::Backend::Postgres {
         return Ok(());
     }
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{scope} FOR UPDATE")));
+    // In id order, so concurrent deletes always lock in the same order
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{scope} ORDER BY id FOR UPDATE"
+    )));
     for bind in binds {
         query = query.bind((*bind).to_string());
     }

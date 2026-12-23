@@ -334,32 +334,30 @@ impl MemoryRepo {
     /// Returns error if database operation fails
     pub async fn add(&self, memory: &Memory) -> Result<bool> {
         let backend = self.pool.backend();
-        let mut tx = self.pool.pool().begin().await?;
-        if let Some(session_id) = memory
+        let session_id = memory
             .source_session_id
             .as_deref()
-            .filter(|id| !id.is_empty())
-        {
-            // On Postgres the share lock makes a delete of the session wait
-            // for this insert. Deletes lock their sessions first, so either
-            // the delete then finds this memory, or this finds the session
-            // gone. `SQLite` runs one writer at a time, so a delete that
-            // lands between this read and the insert fails the insert
-            let check = match backend {
-                Backend::Postgres => "SELECT id FROM sessions WHERE id = $1 FOR SHARE",
-                Backend::Sqlite => "SELECT id FROM sessions WHERE id = $1",
-            };
-            let session: Option<String> = sqlx::query_scalar(check)
-                .bind(session_id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
+            .filter(|id| !id.is_empty());
+        let mut tx = self.pool.pool().begin().await?;
+        // On Postgres a key share lock makes a delete of the session wait for
+        // this insert. Deletes lock their sessions first, so either the delete
+        // then finds this memory, or this finds the session gone. On `SQLite`
+        // the insert checks the session itself, in one statement: a read
+        // first would make the insert upgrade to a write, which fails at once
+        // with "database is locked" when another connection is writing
+        if let (Some(session_id), Backend::Postgres) = (session_id, backend) {
+            let session: Option<String> =
+                sqlx::query_scalar("SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE")
+                    .bind(session_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if session.is_none() {
                 return Ok(false);
             }
         }
-        Self::insert(&mut tx, backend, memory).await?;
+        let stored = Self::insert(&mut tx, backend, memory, session_id).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(stored)
     }
 
     /// Delete the memories matching `condition` (a `WHERE` clause over
@@ -380,21 +378,31 @@ impl MemoryRepo {
             query = query.bind((*bind).to_string());
         }
         let ids = query.fetch_all(&mut **tx).await?;
-        for id in &ids {
-            sqlx::query("DELETE FROM memories_vec WHERE memory_id = $1")
-                .bind(id.clone())
-                .execute(&mut **tx)
-                .await?;
+        // One statement per batch, within every backend's placeholder limit
+        for batch in ids.chunks(500) {
+            let placeholders = (1..=batch.len())
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("DELETE FROM memories_vec WHERE memory_id IN ({placeholders})");
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in batch {
+                query = query.bind(id.clone());
+            }
+            query.execute(&mut **tx).await?;
         }
         Ok(ids.len())
     }
 
-    /// Insert a memory row (and its vector) inside a transaction
+    /// Insert a memory row (and its vector) inside a transaction. With
+    /// `only_while_session`, the row is inserted only if that session exists,
+    /// checked in the insert itself. Returns whether it was inserted
     async fn insert(
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         backend: Backend,
         memory: &Memory,
-    ) -> Result<()> {
+        only_while_session: Option<&str>,
+    ) -> Result<bool> {
         let tags_json = serde_json::to_string(&memory.tags).unwrap_or_else(|_| "[]".to_string());
 
         // Convert embedding to bytes if present
@@ -403,37 +411,49 @@ impl MemoryRepo {
             .as_ref()
             .map(|e| super::embedder::Embedder::to_bytes(e));
 
-        sqlx::query(
-            r"INSERT INTO memories (id, user_id, category, content, tags, pinned, access_count, created_at, accessed_at, embedding, source_session_id, source_channel, content_hash, origin_device_id, updated_at, deleted_at, synced_at, cloud_id)
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
-        )
-        .bind(memory.id.clone())
-        .bind(memory.user_id.clone())
-        .bind(memory.category.as_str())
-        .bind(memory.content.clone())
-        .bind(tags_json)
-        .bind(i64::from(memory.pinned))
-        .bind(i64::from(memory.access_count))
-        .bind(memory.created_at.to_rfc3339())
-        .bind(memory.accessed_at.to_rfc3339())
-        .bind(embedding_bytes)
-        .bind(memory.source_session_id.clone())
-        .bind(memory.source_channel.clone())
-        .bind(memory.content_hash.clone())
-        .bind(memory.origin_device_id.clone())
-        .bind(memory.updated_at.clone())
-        .bind(memory.deleted_at.clone())
-        .bind(memory.synced_at.clone())
-        .bind(memory.cloud_id.clone())
-        .execute(&mut **tx)
-        .await?;
+        let columns = "id, user_id, category, content, tags, pinned, access_count, created_at, accessed_at, embedding, source_session_id, source_channel, content_hash, origin_device_id, updated_at, deleted_at, synced_at, cloud_id";
+        let values =
+            "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18";
+        let sql = if only_while_session.is_some() {
+            format!(
+                "INSERT INTO memories ({columns}) SELECT {values} \
+                 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $19)"
+            )
+        } else {
+            format!("INSERT INTO memories ({columns}) VALUES ({values})")
+        };
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(memory.id.clone())
+            .bind(memory.user_id.clone())
+            .bind(memory.category.as_str())
+            .bind(memory.content.clone())
+            .bind(tags_json)
+            .bind(i64::from(memory.pinned))
+            .bind(i64::from(memory.access_count))
+            .bind(memory.created_at.to_rfc3339())
+            .bind(memory.accessed_at.to_rfc3339())
+            .bind(embedding_bytes)
+            .bind(memory.source_session_id.clone())
+            .bind(memory.source_channel.clone())
+            .bind(memory.content_hash.clone())
+            .bind(memory.origin_device_id.clone())
+            .bind(memory.updated_at.clone())
+            .bind(memory.deleted_at.clone())
+            .bind(memory.synced_at.clone())
+            .bind(memory.cloud_id.clone());
+        if let Some(session_id) = only_while_session {
+            query = query.bind(session_id.to_string());
+        }
+        if query.execute(&mut **tx).await?.rows_affected() == 0 {
+            return Ok(false);
+        }
 
         // Also insert into vector table if embedding is present
         if let Some(ref embedding) = memory.embedding {
             upsert_vector(tx, backend, &memory.id, embedding).await?;
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Get a memory by ID (and update access stats)
@@ -972,7 +992,7 @@ impl MemoryRepo {
         }
 
         // No existing match, insert as new
-        Self::insert(&mut tx, self.pool.backend(), memory).await?;
+        Self::insert(&mut tx, self.pool.backend(), memory, None).await?;
 
         // Mark as synced immediately since it came from the cloud
         sqlx::query("UPDATE memories SET synced_at = $1 WHERE id = $2")

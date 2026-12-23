@@ -1,6 +1,6 @@
 //! A memory written while its chat is being deleted never outlives the chat
 //! on Postgres, where an insert and a delete can run at once. The insert
-//! takes a share lock on its session and every delete locks its sessions
+//! takes a key share lock on its session and every delete locks its sessions
 //! first, so whichever comes second waits for the first and then sees what
 //! it did. Runs when `BEACON_TEST_DATABASE_URL` names a Postgres database
 //! (CI provides one); `SQLite` runs one writer at a time, so there it skips
@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use beacon_gateway::DbPool;
-use beacon_gateway::db::{self, Backend, Memory, MemoryCategory, MemoryRepo, SessionRepo};
+use beacon_gateway::db::{
+    self, Backend, Memory, MemoryCategory, MemoryRepo, SessionRepo, UserRepo,
+};
 
 /// How long a blocked task is given to show it is not waiting after all
 const SETTLE: Duration = Duration::from_millis(300);
@@ -89,7 +91,7 @@ async fn insert_in_progress(
     session_id: &str,
 ) -> sqlx::Transaction<'static, sqlx::Any> {
     let mut insert = db.pool().begin().await.unwrap();
-    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR SHARE")
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE")
         .bind(session_id.to_string())
         .fetch_all(&mut *insert)
         .await
@@ -155,4 +157,49 @@ async fn deleting_a_chat_during_an_insert_deletes_the_memory() {
 
     assert_eq!(delete.await.unwrap(), 1);
     assert_eq!(memory_count(&db).await, 0, "a memory outlived its chat");
+}
+
+#[tokio::test]
+async fn clearing_all_chats_during_an_insert_deletes_the_memory() {
+    let Some((db, session_id)) = postgres_chat().await else {
+        return;
+    };
+
+    let insert = insert_in_progress(&db, &session_id).await;
+    let sessions = SessionRepo::new(db.clone());
+    let clear = tokio::spawn(async move {
+        sessions
+            .delete_web_conversations(Some("test-user"), None)
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(SETTLE).await;
+    assert!(!clear.is_finished(), "clearing did not wait for the insert");
+
+    insert.commit().await.unwrap();
+
+    assert_eq!(clear.await.unwrap(), 1);
+    assert_eq!(memory_count(&db).await, 0, "a memory outlived clear all");
+}
+
+#[tokio::test]
+async fn deleting_the_account_during_an_insert_deletes_the_memory() {
+    let Some((db, session_id)) = postgres_chat().await else {
+        return;
+    };
+
+    let insert = insert_in_progress(&db, &session_id).await;
+    let users = UserRepo::new(db.clone());
+    let delete = tokio::spawn(async move { users.delete("test-user").await });
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !delete.is_finished(),
+        "account deletion did not wait for the insert"
+    );
+
+    insert.commit().await.unwrap();
+
+    delete.await.unwrap().expect("account deletion failed");
+    assert_eq!(memory_count(&db).await, 0, "a memory outlived the account");
+    assert!(UserRepo::new(db).find("test-user").await.unwrap().is_none());
 }
