@@ -151,8 +151,10 @@ impl Indexer {
                     memory.with_source(sid.to_string(), channel.unwrap_or_default().to_string());
             }
 
-            self.memory_repo.add(&memory).await?;
-            memories.push(memory);
+            // Not stored when its conversation was deleted meanwhile
+            if self.memory_repo.add(&memory).await? {
+                memories.push(memory);
+            }
         }
 
         // Update rate limit counter

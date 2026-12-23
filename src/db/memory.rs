@@ -323,16 +323,70 @@ impl MemoryRepo {
         Self { pool }
     }
 
-    /// Add a new memory
+    /// Add a new memory, returning whether it was stored
+    ///
+    /// A memory taken from a session is stored only while that session
+    /// exists, so a turn that finishes after its chat was deleted leaves
+    /// nothing behind
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn add(&self, memory: &Memory) -> Result<()> {
+    pub async fn add(&self, memory: &Memory) -> Result<bool> {
+        let backend = self.pool.backend();
         let mut tx = self.pool.pool().begin().await?;
-        Self::insert(&mut tx, self.pool.backend(), memory).await?;
+        if let Some(session_id) = memory
+            .source_session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
+            // On Postgres the share lock makes a delete of the session wait
+            // for this insert. Deletes lock their sessions first, so either
+            // the delete then finds this memory, or this finds the session
+            // gone. `SQLite` runs one writer at a time, so a delete that
+            // lands between this read and the insert fails the insert
+            let check = match backend {
+                Backend::Postgres => "SELECT id FROM sessions WHERE id = $1 FOR SHARE",
+                Backend::Sqlite => "SELECT id FROM sessions WHERE id = $1",
+            };
+            let session: Option<String> = sqlx::query_scalar(check)
+                .bind(session_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if session.is_none() {
+                return Ok(false);
+            }
+        }
+        Self::insert(&mut tx, backend, memory).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Delete the memories matching `condition` (a `WHERE` clause over
+    /// `memories`, its placeholders bound in order from `binds`), then
+    /// exactly their vectors, returning how many were deleted
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub(crate) async fn delete_where(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        condition: &str,
+        binds: &[&str],
+    ) -> Result<usize> {
+        let sql = format!("DELETE FROM memories WHERE {condition} RETURNING id");
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for bind in binds {
+            query = query.bind((*bind).to_string());
+        }
+        let ids = query.fetch_all(&mut **tx).await?;
+        for id in &ids {
+            sqlx::query("DELETE FROM memories_vec WHERE memory_id = $1")
+                .bind(id.clone())
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(ids.len())
     }
 
     /// Insert a memory row (and its vector) inside a transaction

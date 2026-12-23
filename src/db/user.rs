@@ -131,12 +131,20 @@ impl UserRepo {
     pub async fn delete(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.pool().begin().await?;
 
+        super::session::lock_sessions(
+            &mut tx,
+            self.pool.backend(),
+            "SELECT id FROM sessions WHERE user_id = $1",
+            &[id],
+        )
+        .await?;
+        // Every memory of the account, whatever it came from, with exactly
+        // its vector
+        super::MemoryRepo::delete_where(&mut tx, "user_id = $1", &[id]).await?;
         for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM usage_records WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM sessions WHERE user_id = $1",
-            "DELETE FROM memories_vec WHERE memory_id IN (SELECT id FROM memories WHERE user_id = $1)",
-            "DELETE FROM memories WHERE user_id = $1",
             "DELETE FROM user_context WHERE user_id = $1",
             "DELETE FROM installed_skills WHERE user_id = $1",
             "DELETE FROM billing_workspaces WHERE user_id = $1",
@@ -299,6 +307,16 @@ mod tests {
         .await
         .unwrap();
 
+        let memories = super::super::MemoryRepo::new(repo.pool.clone());
+        for id in ["m1", "m2", "m3", "m4", "m5"] {
+            assert!(
+                memories
+                    .set_embedding(id, &[0.1; super::super::EMBEDDING_DIM])
+                    .await
+                    .unwrap()
+            );
+        }
+
         repo.delete("user-1").await.unwrap();
 
         let left: Vec<String> = sqlx::query_scalar("SELECT id FROM memories ORDER BY id")
@@ -306,6 +324,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, ["m5"]);
+        let vectors: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memories_vec")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(vectors, ["m5"]);
         assert!(repo.find("user-1").await.unwrap().is_none());
     }
 

@@ -169,7 +169,11 @@ impl BuiltinMemoryTools {
             }
         }
 
-        self.memory_repo.add(&memory).await?;
+        if !self.memory_repo.add(&memory).await? {
+            return Err(Error::Tool(
+                "memory_store: this conversation was deleted, so nothing was saved".to_string(),
+            ));
+        }
 
         let response = serde_json::json!({
             "id": memory.id,
@@ -327,6 +331,17 @@ mod tests {
             .delete_web_conversations(Some("test_user"), Some("conv-1"))
             .await
             .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // A turn still running when its chat was deleted saves nothing
+        let late = tools
+            .execute("memory_store", r#"{"content":"User likes tea"}"#)
+            .await;
+        assert!(late.is_err());
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
             .fetch_one(pool.pool())
             .await

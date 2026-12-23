@@ -47,7 +47,7 @@ pub use memory_ai::{MemoryAi, MemoryAiError};
 pub use persona::{InstalledPersona, PersonaRepo};
 pub use refund_budget::RefundBudgetRepo;
 pub use schema::SCHEMA_VERSION;
-pub use session::{Message, MessageRole, Session, SessionRepo};
+pub use session::{Message, MessageRole, Pruned, Session, SessionRepo};
 pub use skill::SkillRepo;
 pub use telegram::{TelegramGroupConfig, TelegramGroupConfigRepo};
 pub use usage::{UsageRecord, UsageRepo};
