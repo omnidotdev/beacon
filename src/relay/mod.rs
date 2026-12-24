@@ -2,7 +2,8 @@
 //!
 //! Supports multiple relay modes:
 //! - Tailscale Serve: tailnet-only access using Tailscale identity
-//! - Tailscale Funnel: public HTTPS access
+//! - Tailscale Funnel: public HTTPS access. A Funnel cannot require a
+//!   password, so one with `BEACON_RELAY_PASSWORD` set refuses to start
 //! - SSH tunnel: reverse tunnel to a remote host
 
 use std::path::PathBuf;
@@ -42,7 +43,8 @@ pub enum RelayMode {
     TailscaleFunnel {
         /// Port to funnel
         port: u16,
-        /// Require password for public access
+        /// A password for public access. Tailscale Funnel cannot require
+        /// one, so the relay refuses to start a Funnel while this is set
         password: Option<String>,
     },
     /// SSH tunnel to remote host
@@ -94,7 +96,9 @@ impl RelayConfig {
     /// - `BEACON_RELAY_ENABLED`: enable relay (default: false)
     /// - `BEACON_RELAY_MODE`: `tailscale_serve`, `tailscale_funnel`, `ssh_tunnel`
     /// - `BEACON_RELAY_PORT`: port for `Tailscale` modes
-    /// - `BEACON_RELAY_PASSWORD`: optional password for funnel mode
+    /// - `BEACON_RELAY_PASSWORD`: not supported. Tailscale Funnel cannot
+    ///   require a password, so a Funnel with one set refuses to start
+    ///   rather than open the gateway to the internet unprotected
     /// - `BEACON_SSH_HOST`: SSH tunnel remote host
     /// - `BEACON_SSH_PORT`: SSH tunnel remote port
     /// - `BEACON_SSH_KEY`: path to SSH private key
@@ -140,7 +144,9 @@ impl RelayConfig {
             "tailscale_serve" | "tailscaleserve" => RelayMode::TailscaleServe { port },
             "tailscale_funnel" | "tailscalefunnel" => RelayMode::TailscaleFunnel {
                 port,
-                password: std::env::var("BEACON_RELAY_PASSWORD").ok(),
+                password: std::env::var("BEACON_RELAY_PASSWORD")
+                    .ok()
+                    .and_then(|password| crate::config::non_blank(&password)),
             },
             "ssh_tunnel" | "sshtunnel" | "ssh" => RelayMode::SshTunnel {
                 host: std::env::var("BEACON_SSH_HOST").unwrap_or_default(),
@@ -296,14 +302,11 @@ impl RelayManager {
                 self.status.connected = true;
             }
             RelayMode::TailscaleFunnel { port, password } => {
+                refuse_passworded_funnel(port, password.as_deref())?;
+
                 let ts = find_binary("tailscale")?;
 
-                tracing::info!(
-                    port,
-                    local_port,
-                    has_password = password.is_some(),
-                    "starting Tailscale Funnel relay"
-                );
+                tracing::info!(port, local_port, "starting Tailscale Funnel relay");
 
                 let child = Command::new(&ts)
                     .args([
@@ -452,9 +455,29 @@ impl RelayManager {
     }
 }
 
+/// Tailscale Funnel has no password option, so starting one with a password
+/// set would publish the gateway to the internet while its operator
+/// believes it is protected. Refuse instead, loudly
+fn refuse_passworded_funnel(port: u16, password: Option<&str>) -> Result<()> {
+    if password.is_some_and(|p| !p.trim().is_empty()) {
+        tracing::error!(
+            port,
+            "not starting Tailscale Funnel: BEACON_RELAY_PASSWORD is set, but a Funnel \
+             cannot require a password and would be open to anyone. Unset it and protect \
+             the gateway with BEACON_API_KEY, or use Tailscale Serve to stay on your tailnet"
+        );
+        return Err(Error::Config(
+            "Tailscale Funnel cannot require a password; unset BEACON_RELAY_PASSWORD and \
+             use BEACON_API_KEY or Tailscale Serve"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RelayMode;
+    use super::{RelayConfig, RelayManager, RelayMode};
 
     #[test]
     fn debug_output_hides_the_funnel_password() {
@@ -471,5 +494,21 @@ mod tests {
             password: None,
         };
         assert!(format!("{open:?}").contains("<unset>"));
+    }
+
+    #[tokio::test]
+    async fn a_funnel_with_a_password_refuses_to_start() {
+        let mut relay = RelayManager::new(RelayConfig {
+            enabled: true,
+            mode: RelayMode::TailscaleFunnel {
+                port: 443,
+                password: Some("hunter2".to_string()),
+            },
+            local_port: 18790,
+        });
+        let refused = relay.start().await.unwrap_err();
+        assert!(refused.to_string().contains("BEACON_RELAY_PASSWORD"));
+        assert!(!refused.to_string().contains("hunter2"));
+        assert!(!relay.status().connected);
     }
 }

@@ -151,6 +151,7 @@ fn build_state(
         key_provisioner: None,
         jwt_cache,
         local_key_store: None,
+        config_providers: Vec::new(),
         persona_knowledge: vec![],
         max_context_tokens: 8000,
         knowledge_cache_dir: std::path::PathBuf::from("/tmp/test-knowledge-cache"),

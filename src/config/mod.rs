@@ -1190,12 +1190,8 @@ impl Config {
         // IRC config (env > toml > None) — only Some if server AND nickname are set
         let irc = {
             let irc_toml = &fc.channels.irc;
-            let server = std::env::var("IRC_SERVER")
-                .ok()
-                .or_else(|| irc_toml.server.clone());
-            let nickname = std::env::var("IRC_NICKNAME")
-                .ok()
-                .or_else(|| irc_toml.nickname.clone());
+            let server = env_or("IRC_SERVER", irc_toml.server.as_ref());
+            let nickname = env_or("IRC_NICKNAME", irc_toml.nickname.as_ref());
             match (server, nickname) {
                 (Some(server), Some(nickname)) => {
                     let port = std::env::var("IRC_PORT")
@@ -1848,7 +1844,7 @@ impl Config {
 }
 
 #[cfg(test)]
-mod telegram_secret_tests {
+mod secret_value_tests {
     use super::{env_or_file, non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
 
     #[test]

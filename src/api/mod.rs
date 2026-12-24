@@ -119,6 +119,8 @@ pub struct ApiState {
     pub key_resolver: Option<Arc<crate::providers::KeyResolver>>,
     pub key_provisioner: Option<Arc<crate::providers::KeyProvisioner>>,
     pub local_key_store: Option<crate::providers::LocalKeyStore>,
+    /// LLM providers whose key the gateway's config has (env or `config.toml`)
+    pub config_providers: Vec<String>,
     pub jwt_cache: Option<Arc<jwt::JwksCache>>,
     pub persona_knowledge: Vec<crate::persona::KnowledgeChunk>,
     pub max_context_tokens: usize,
@@ -266,6 +268,7 @@ pub struct ApiServerBuilder {
     key_resolver: Option<Arc<crate::providers::KeyResolver>>,
     key_provisioner: Option<Arc<crate::providers::KeyProvisioner>>,
     local_key_store: Option<crate::providers::LocalKeyStore>,
+    config_providers: Vec<String>,
     jwt_cache: Option<Arc<jwt::JwksCache>>,
     persona_knowledge: Vec<crate::persona::KnowledgeChunk>,
     max_context_tokens: usize,
@@ -332,6 +335,7 @@ impl ApiServerBuilder {
             key_resolver: None,
             key_provisioner: None,
             local_key_store: None,
+            config_providers: Vec::new(),
             jwt_cache: None,
             persona_knowledge: Vec::new(),
             max_context_tokens: 8000,
@@ -508,6 +512,14 @@ impl ApiServerBuilder {
     #[must_use]
     pub fn local_key_store(mut self, store: crate::providers::LocalKeyStore) -> Self {
         self.local_key_store = Some(store);
+        self
+    }
+
+    /// Note which LLM providers have a key in the gateway's config, so the
+    /// providers list reports them as configured
+    #[must_use]
+    pub fn config_provider_keys(mut self, keys: &crate::config::ApiKeys) -> Self {
+        self.config_providers = providers::config_providers(keys);
         self
     }
 
@@ -748,6 +760,7 @@ impl ApiServerBuilder {
             key_resolver: self.key_resolver,
             key_provisioner: self.key_provisioner,
             local_key_store: self.local_key_store,
+            config_providers: self.config_providers,
             jwt_cache: self.jwt_cache,
             persona_knowledge: self.persona_knowledge,
             max_context_tokens: self.max_context_tokens,
