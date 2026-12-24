@@ -21,7 +21,7 @@ const KEY_SOURCE: &str = "Beacon";
 const KEY_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Response from the Synapse provision-managed-key endpoint
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionedKey {
     /// Raw API key (synapse_...)
@@ -33,6 +33,14 @@ pub struct ProvisionedKey {
     /// User's Synapse plan tier (not Beacon's tier)
     pub plan: String,
 }
+
+crate::config::redact::redacted_debug!(ProvisionedKey {
+    key_hint,
+    user_id,
+    plan,
+} secret {
+    api_key,
+});
 
 /// Entity types Beacon bills
 ///

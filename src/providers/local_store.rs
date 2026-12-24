@@ -4,11 +4,17 @@ use crate::Result;
 use crate::db::DbPool;
 
 /// A stored provider key from the local database
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoredKey {
     pub api_key: String,
     pub model_preference: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(StoredKey {
+    model_preference,
+} secret {
+    api_key,
+});
 
 /// Gateway-local key store — used when Synapse is not configured
 #[derive(Clone)]

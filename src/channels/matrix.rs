@@ -166,12 +166,19 @@ struct ReactionRelatesTo<'a> {
 
 /// Login response (for potential future use)
 #[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct LoginResponse {
     user_id: String,
     access_token: String,
     device_id: String,
 }
+
+crate::config::redact::redacted_debug!(LoginResponse {
+    user_id,
+    device_id,
+} secret {
+    access_token,
+});
 
 /// Whoami response
 #[derive(Debug, Deserialize)]

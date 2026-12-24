@@ -26,6 +26,8 @@ pub struct TwilioConfig {
     pub phone_number: String,
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
+    /// Where the inbound webhook server listens: the API's host
+    pub listen: crate::api::exposure::Listen,
     /// The inbound webhook URL exactly as set in Twilio, which Twilio signs
     /// over; without it inbound SMS are refused
     pub webhook_url: Option<String>,
@@ -35,6 +37,7 @@ crate::config::redact::redacted_debug!(TwilioConfig {
     account_sid,
     phone_number,
     webhook_port,
+    listen,
     webhook_url,
 } secret {
     auth_token,
@@ -115,6 +118,10 @@ fn signed_by_twilio(
     headers: &axum::http::HeaderMap,
     params: &[(String, String)],
 ) -> bool {
+    // A blank token is no key at all: anyone could sign with it
+    if state.auth_token.trim().is_empty() {
+        return false;
+    }
     let expected = twilio_signature(&state.auth_token, url, params);
     !expected.is_empty()
         && headers
@@ -260,9 +267,10 @@ impl Channel for TwilioChannel {
                 .with_state(state);
 
             let port = self.config.webhook_port;
+            let listen = self.config.listen.clone();
             let connected = Arc::clone(&self.connected);
             tokio::spawn(async move {
-                let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                let listener = match listen.bind("Twilio", port).await {
                     Ok(l) => l,
                     Err(e) => {
                         tracing::error!(error = %e, port, "failed to bind Twilio webhook server");
@@ -270,7 +278,7 @@ impl Channel for TwilioChannel {
                     }
                 };
 
-                tracing::info!(port, "Twilio webhook server listening");
+                tracing::info!(host = %listen.host, port, "Twilio webhook server listening");
 
                 if let Err(e) = axum::serve(listener, app).await
                     && connected.load(Ordering::Relaxed)
@@ -344,6 +352,7 @@ mod tests {
             auth_token: "token_test".to_string(),
             phone_number: "+15551234567".to_string(),
             webhook_port: 8090,
+            listen: crate::api::exposure::Listen::default(),
             webhook_url: None,
         };
 
@@ -414,11 +423,19 @@ mod tests {
         webhook_url: Option<&str>,
         signature: Option<&str>,
     ) -> (axum::http::StatusCode, Option<IncomingMessage>) {
+        deliver_with("token", webhook_url, signature).await
+    }
+
+    async fn deliver_with(
+        auth_token: &str,
+        webhook_url: Option<&str>,
+        signature: Option<&str>,
+    ) -> (axum::http::StatusCode, Option<IncomingMessage>) {
         use tower::ServiceExt;
         let (tx, mut rx) = mpsc::channel(1);
         let state = WebhookState {
             tx,
-            auth_token: "token".to_string(),
+            auth_token: auth_token.to_string(),
             webhook_url: webhook_url.map(str::to_string),
         };
         let app = axum::Router::new()
@@ -466,5 +483,19 @@ mod tests {
         let (status, sms) = deliver(None, Some(&good)).await;
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert!(sms.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_blank_auth_token_verifies_nothing() {
+        let params: Vec<(String, String)> = url::form_urlencoded::parse(FORM.as_bytes())
+            .into_owned()
+            .collect();
+        for token in ["", "  "] {
+            // Even a signature made with that same blank token
+            let signature = twilio_signature(token, URL, &params);
+            let (status, sms) = deliver_with(token, Some(URL), Some(&signature)).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{token:?}");
+            assert!(sms.is_none());
+        }
     }
 }

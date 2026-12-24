@@ -715,6 +715,14 @@ pub struct SyncConfig {
     pub interval_secs: u64,
 }
 
+/// `value` trimmed, `None` when blank, for secrets where a blank value
+/// must count as unset rather than as an empty key
+#[must_use]
+pub fn non_blank(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// The Telegram webhook secret: `TELEGRAM_WEBHOOK_SECRET` (`env`) when set,
 /// else one made at boot
 ///
@@ -1013,6 +1021,12 @@ impl Config {
             .or(fc.server.cloud_mode)
             .unwrap_or(false);
 
+        // Channel webhook servers listen where the API does
+        let channel_listen = crate::api::exposure::Listen::new(
+            api_server.host.as_deref(),
+            cloud_mode || api_server.api_key.is_some(),
+        );
+
         // Knowledge pack cache directory
         let knowledge_cache_dir = std::env::var("BEACON_KNOWLEDGE_CACHE_DIR").map_or_else(
             |_| {
@@ -1249,9 +1263,11 @@ impl Config {
             let account_sid = std::env::var("TWILIO_ACCOUNT_SID")
                 .ok()
                 .or_else(|| twilio_toml.account_sid.clone());
+            // A blank auth token would sign every request with an empty key
             let auth_token = std::env::var("TWILIO_AUTH_TOKEN")
                 .ok()
-                .or_else(|| twilio_toml.auth_token.clone());
+                .or_else(|| twilio_toml.auth_token.clone())
+                .and_then(|token| non_blank(&token));
             let phone_number = std::env::var("TWILIO_PHONE_NUMBER")
                 .ok()
                 .or_else(|| twilio_toml.phone_number.clone());
@@ -1273,6 +1289,7 @@ impl Config {
                         phone_number: phone,
                         webhook_port,
                         webhook_url,
+                        listen: channel_listen.clone(),
                     })
                 }
                 _ => None,
@@ -1301,13 +1318,14 @@ impl Config {
                     let encrypt_key = std::env::var("FEISHU_ENCRYPT_KEY")
                         .ok()
                         .or_else(|| feishu_toml.encrypt_key.clone())
-                        .filter(|key| !key.trim().is_empty());
+                        .and_then(|key| non_blank(&key));
                     Some(crate::channels::feishu::FeishuConfig {
                         app_id,
                         app_secret,
                         verification_token,
                         encrypt_key,
                         webhook_port,
+                        listen: channel_listen.clone(),
                     })
                 }
                 _ => None,
@@ -1334,6 +1352,7 @@ impl Config {
                         channel_access_token,
                         channel_secret,
                         webhook_port,
+                        listen: channel_listen,
                     })
                 }
                 _ => None,
@@ -1843,7 +1862,7 @@ impl Config {
 
 #[cfg(test)]
 mod telegram_secret_tests {
-    use super::{set_telegram_webhook_secret, telegram_webhook_secret};
+    use super::{non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
 
     #[test]
     fn a_set_secret_is_kept_and_a_missing_one_is_made() {
@@ -1852,6 +1871,9 @@ mod telegram_secret_tests {
         assert_eq!(made.len(), 64);
         assert_ne!(made, telegram_webhook_secret(Some("")));
         assert_eq!(set_telegram_webhook_secret(Some("   ")), None);
+        // A blank Twilio auth token or Feishu encrypt key counts as unset
+        assert_eq!(non_blank(" \t"), None);
+        assert_eq!(non_blank(" key ").as_deref(), Some("key"));
         assert_eq!(
             set_telegram_webhook_secret(Some(" s3cret\n")).as_deref(),
             Some("s3cret")

@@ -30,11 +30,14 @@ pub struct FeishuConfig {
     pub encrypt_key: Option<String>,
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
+    /// Where the inbound webhook server listens: the API's host
+    pub listen: crate::api::exposure::Listen,
 }
 
 crate::config::redact::redacted_debug!(FeishuConfig {
     app_id,
     webhook_port,
+    listen,
 } secret {
     app_secret,
     verification_token,
@@ -142,14 +145,11 @@ struct EncryptedPayload {
     encrypt: String,
 }
 
-/// Why a callback was refused
+/// A callback that is not signed, not carrying the verification token, or
+/// not readable. Every such failure answers the same way, so a caller
+/// cannot tell a bad decryption from a bad token
 #[derive(Debug, PartialEq, Eq)]
-enum Refused {
-    /// Not signed, or not carrying the verification token
-    Unverified,
-    /// Not a callback body
-    Malformed,
-}
+struct Refused;
 
 /// Feishu's signature over a callback: hex SHA-256 of the timestamp, nonce
 /// and encrypt key followed by the raw body
@@ -201,9 +201,11 @@ fn callback_token(payload: &serde_json::Value) -> Option<&str> {
 
 /// Check a callback and return its plain payload
 ///
-/// The verification token is always checked. With an encrypt key, the body
-/// is decrypted first, and every callback but the URL verification (which
-/// Feishu sends unsigned) must also carry a good signature
+/// The verification token is always checked. With an encrypt key, a
+/// callback that carries Feishu's signature headers must have a good
+/// signature over the raw body before it is decrypted, so tampered
+/// ciphertext never reaches the decryption. Only the URL verification, which
+/// Feishu sends unsigned, may come without them
 fn open_callback(
     state: &WebhookState,
     headers: &axum::http::HeaderMap,
@@ -212,39 +214,39 @@ fn open_callback(
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let payload: serde_json::Value = match &state.encrypt_key {
         Some(key) => {
-            let envelope: EncryptedPayload =
-                serde_json::from_slice(body).map_err(|_| Refused::Unverified)?;
-            let plain = decrypt(key, &envelope.encrypt).ok_or(Refused::Unverified)?;
-            serde_json::from_slice(&plain).map_err(|_| Refused::Malformed)?
+            let signature = (
+                header("x-lark-request-timestamp"),
+                header("x-lark-request-nonce"),
+                header("x-lark-signature"),
+            );
+            let signed = match signature {
+                (Some(timestamp), Some(nonce), Some(signature)) => {
+                    if !crate::security::secret_matches(
+                        signature,
+                        &feishu_signature(timestamp, nonce, key, body),
+                    ) {
+                        return Err(Refused);
+                    }
+                    true
+                }
+                (None, None, None) => false,
+                _ => return Err(Refused),
+            };
+            let envelope: EncryptedPayload = serde_json::from_slice(body).map_err(|_| Refused)?;
+            let plain = decrypt(key, &envelope.encrypt).ok_or(Refused)?;
+            let payload: serde_json::Value = serde_json::from_slice(&plain).map_err(|_| Refused)?;
+            let verifying_url =
+                payload.get("type").and_then(serde_json::Value::as_str) == Some("url_verification");
+            if !signed && !verifying_url {
+                return Err(Refused);
+            }
+            payload
         }
-        None => serde_json::from_slice(body).map_err(|_| Refused::Malformed)?,
+        None => serde_json::from_slice(body).map_err(|_| Refused)?,
     };
     let token = callback_token(&payload)
         .is_some_and(|token| crate::security::secret_matches(token, &state.verification_token));
-    if !token {
-        return Err(Refused::Unverified);
-    }
-    let verifying_url =
-        payload.get("type").and_then(serde_json::Value::as_str) == Some("url_verification");
-    if let Some(key) = &state.encrypt_key
-        && !verifying_url
-    {
-        let signed = match (
-            header("x-lark-request-timestamp"),
-            header("x-lark-request-nonce"),
-            header("x-lark-signature"),
-        ) {
-            (Some(timestamp), Some(nonce), Some(signature)) => crate::security::secret_matches(
-                signature,
-                &feishu_signature(timestamp, nonce, key, body),
-            ),
-            _ => false,
-        };
-        if !signed {
-            return Err(Refused::Unverified);
-        }
-    }
-    Ok(payload)
+    if token { Ok(payload) } else { Err(Refused) }
 }
 
 /// Build the challenge response JSON for URL verification
@@ -262,13 +264,9 @@ async fn handle_webhook(
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
-    let payload = match open_callback(&state, &headers, &body) {
-        Ok(payload) => payload,
-        Err(Refused::Unverified) => {
-            tracing::warn!("Feishu callback refused: missing or wrong token or signature");
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-        Err(Refused::Malformed) => return StatusCode::BAD_REQUEST.into_response(),
+    let Ok(payload) = open_callback(&state, &headers, &body) else {
+        tracing::warn!("Feishu callback refused: unsigned, unreadable, or without the token");
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(payload) = serde_json::from_value::<FeishuWebhookPayload>(payload) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -398,9 +396,10 @@ impl Channel for FeishuChannel {
                 .with_state(state);
 
             let port = self.config.webhook_port;
+            let listen = self.config.listen.clone();
             let connected = Arc::clone(&self.connected);
             tokio::spawn(async move {
-                let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                let listener = match listen.bind("Feishu", port).await {
                     Ok(l) => l,
                     Err(e) => {
                         tracing::error!(error = %e, port, "failed to bind Feishu webhook server");
@@ -408,7 +407,7 @@ impl Channel for FeishuChannel {
                     }
                 };
 
-                tracing::info!(port, "Feishu webhook server listening");
+                tracing::info!(host = %listen.host, port, "Feishu webhook server listening");
 
                 if let Err(e) = axum::serve(listener, app).await
                     && connected.load(Ordering::Relaxed)
@@ -482,6 +481,7 @@ mod tests {
             verification_token: "verify_test".to_string(),
             encrypt_key: None,
             webhook_port: 8091,
+            listen: crate::api::exposure::Listen::default(),
         }
     }
 
@@ -578,12 +578,12 @@ mod tests {
         let wrong = message_event("guess").to_string();
         assert_eq!(
             open_callback(&state, &headers, wrong.as_bytes()).unwrap_err(),
-            Refused::Unverified
+            Refused
         );
         let none = serde_json::json!({ "header": { "event_type": "im.message.receive_v1" } });
         assert_eq!(
             open_callback(&state, &headers, none.to_string().as_bytes()).unwrap_err(),
-            Refused::Unverified
+            Refused
         );
         let challenge = serde_json::json!({ "type": "url_verification", "challenge": "c", "token": "verify_test" });
         assert!(open_callback(&state, &headers, challenge.to_string().as_bytes()).is_ok());
@@ -644,6 +644,48 @@ mod tests {
         };
         assert!(open_callback(&state, &unsigned, challenge("verify_test").as_bytes()).is_ok());
         assert!(open_callback(&state, &unsigned, challenge("guess").as_bytes()).is_err());
+
+        // Only some of the signature headers
+        let mut partial = signed_headers(key, body.as_bytes());
+        partial.remove("x-lark-signature");
+        assert!(open_callback(&state, &partial, body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tampered_ciphertext_is_refused_like_any_other_failure() {
+        let key = "encrypt-key";
+        let (state, _rx) = state(Some(key));
+        let body = serde_json::json!({
+            "encrypt": encrypt(key, message_event("verify_test").to_string().as_bytes()),
+        })
+        .to_string();
+        let headers = signed_headers(key, body.as_bytes());
+
+        // A flipped byte breaks the signature before anything is decrypted
+        let mut tampered = body.into_bytes();
+        let at = tampered.len() - 4;
+        tampered[at] ^= 1;
+        assert_eq!(
+            open_callback(&state, &headers, &tampered).unwrap_err(),
+            Refused
+        );
+
+        // Signed but unreadable bodies are refused the same way
+        for unreadable in [
+            "not json".to_owned(),
+            serde_json::json!({ "encrypt": "%%%" }).to_string(),
+            serde_json::json!({ "encrypt": encrypt(key, b"not json") }).to_string(),
+        ] {
+            assert_eq!(
+                open_callback(
+                    &state,
+                    &signed_headers(key, unreadable.as_bytes()),
+                    unreadable.as_bytes()
+                )
+                .unwrap_err(),
+                Refused
+            );
+        }
     }
 
     #[tokio::test]
@@ -677,5 +719,24 @@ mod tests {
         let (status, mut rx) = post_event("guess").await;
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
         assert!(rx.try_recv().is_err());
+
+        // An unreadable body gets the same answer as a wrong token
+        let (state, _rx) = state(None);
+        let app = axum::Router::new()
+            .route("/feishu/event", post(handle_webhook))
+            .with_state(state);
+        let status = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/feishu/event")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
     }
 }

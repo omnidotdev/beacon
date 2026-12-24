@@ -95,6 +95,65 @@ pub fn exposed_unguarded(host: &str, guarded: bool) -> bool {
     !guarded && !is_loopback(host)
 }
 
+/// Where a channel's own webhook server (Twilio, Feishu, Line) listens: the
+/// API's host, so `BEACON_API_HOST` and the loopback default cover every
+/// port the gateway opens
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listen {
+    /// The host to bind
+    pub host: String,
+    /// Whether the gateway is guarded (an API key, or cloud mode)
+    pub guarded: bool,
+}
+
+impl Listen {
+    /// The API's listening host for `configured` (`BEACON_API_HOST`) on a
+    /// gateway that is `guarded` or not (see [`listen_host`])
+    #[must_use]
+    pub fn new(configured: Option<&str>, guarded: bool) -> Self {
+        Self {
+            host: listen_host(configured, guarded),
+            guarded,
+        }
+    }
+
+    /// `host:port`, with an IPv6 host in brackets
+    #[must_use]
+    pub fn address(&self, port: u16) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{port}", self.host)
+        } else {
+            format!("{}:{port}", self.host)
+        }
+    }
+
+    /// Bind `port` for the webhook server `what`, warning first when it is
+    /// open to other machines on an unguarded gateway
+    ///
+    /// # Errors
+    ///
+    /// Returns the bind error
+    pub async fn bind(&self, what: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+        if exposed_unguarded(&self.host, self.guarded) {
+            tracing::warn!(
+                host = %self.host,
+                port,
+                server = what,
+                "webhook server listens beyond this machine with no API key. Only do this \
+                 on a network you trust"
+            );
+        }
+        tokio::net::TcpListener::bind(self.address(port)).await
+    }
+}
+
+impl Default for Listen {
+    /// Loopback, as on an unguarded gateway with no host set
+    fn default() -> Self {
+        Self::new(None, false)
+    }
+}
+
 /// Whether `origin` is a localhost page, on any port
 fn is_localhost_origin(origin: &str) -> bool {
     let Some(rest) = origin
@@ -663,5 +722,25 @@ mod tests {
             &["rebound.example".to_string()],
             &rebound
         ));
+    }
+
+    #[test]
+    fn channel_servers_listen_where_the_api_does() {
+        assert_eq!(Listen::new(None, false).host, LOOPBACK);
+        assert_eq!(Listen::default().host, LOOPBACK);
+        assert_eq!(Listen::new(None, true).host, ALL_INTERFACES);
+        assert_eq!(Listen::new(Some("192.0.2.10"), false).host, "192.0.2.10");
+        assert_eq!(Listen::new(None, false).address(8090), "127.0.0.1:8090");
+        assert_eq!(Listen::new(Some("::1"), false).address(8090), "[::1]:8090");
+        assert_eq!(
+            Listen::new(Some("[::1]"), false).address(8090),
+            "[::1]:8090"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unguarded_channel_server_binds_loopback_only() {
+        let listener = Listen::default().bind("test", 0).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
     }
 }

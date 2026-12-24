@@ -131,6 +131,7 @@ mod tests {
             auth_token: secret(),
             phone_number: "+15551234567".to_string(),
             webhook_port: 8090,
+            listen: crate::api::exposure::Listen::default(),
             webhook_url: None,
         }));
         assert!(!leaks(&crate::channels::feishu::FeishuConfig {
@@ -139,11 +140,13 @@ mod tests {
             verification_token: secret(),
             encrypt_key: some(),
             webhook_port: 8091,
+            listen: crate::api::exposure::Listen::default(),
         }));
         assert!(!leaks(&crate::channels::line::LineConfig {
             channel_access_token: secret(),
             channel_secret: secret(),
             webhook_port: 8092,
+            listen: crate::api::exposure::Listen::default(),
         }));
         assert!(!leaks(&crate::channels::irc::IrcConfig {
             server: "irc.example.com".to_string(),
@@ -191,5 +194,25 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "provider": "openai", "api_key": SECRET }))
                 .unwrap();
         assert!(!leaks(&request));
+    }
+
+    #[test]
+    fn no_client_or_key_type_shows_its_secrets() {
+        let secret = || SECRET.to_string();
+        assert!(!leaks(&crate::integrations::VortexClient::new(
+            "https://vortex.example.com",
+            Some(secret()),
+        )));
+        assert!(!leaks(&crate::providers::resolver::ResolvedKey {
+            api_key: secret(),
+            model_override: None,
+            is_user_key: true,
+        }));
+        let provisioned: crate::providers::provisioner::ProvisionedKey =
+            serde_json::from_value(serde_json::json!({
+                "apiKey": SECRET, "keyHint": "cret", "userId": "u", "plan": "free",
+            }))
+            .unwrap();
+        assert!(!leaks(&provisioned));
     }
 }

@@ -32,11 +32,17 @@ struct TokenInfo {
 }
 
 /// OAuth token response
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     expires_in: u64,
 }
+
+crate::config::redact::redacted_debug!(TokenResponse {
+    expires_in,
+} secret {
+    access_token,
+});
 
 /// Bot Framework Activity
 #[derive(Debug, Deserialize)]

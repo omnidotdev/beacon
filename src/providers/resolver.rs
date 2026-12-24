@@ -38,13 +38,20 @@ struct CachedUserKeys {
 }
 
 /// Resolved key for a provider
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedKey {
     pub api_key: String,
     pub model_override: Option<String>,
     /// Whether this key came from the user's vault (true) or env var fallback (false)
     pub is_user_key: bool,
 }
+
+crate::config::redact::redacted_debug!(ResolvedKey {
+    model_override,
+    is_user_key,
+} secret {
+    api_key,
+});
 
 /// Resolve per-user API keys with caching and env var fallback
 pub struct KeyResolver {

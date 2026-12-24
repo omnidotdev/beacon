@@ -248,9 +248,18 @@ impl Verifier {
         if let Some(key) = fresh {
             return Ok(key);
         }
-        // Requests that arrive while a fetch runs wait for it, then use what
-        // it got instead of fetching again
-        let _fetching = self.fetching.lock().await;
+        // A request whose key is already in hand, if stale, does not wait on
+        // a fetch another request started. The rest wait for it, then use
+        // what it got instead of fetching again
+        let _fetching = if let Ok(guard) = self.fetching.try_lock() {
+            guard
+        } else {
+            let known = self.keys.read().await.find(kid);
+            if let Some(key) = known {
+                return Ok(key);
+            }
+            self.fetching.lock().await
+        };
         let may_fetch = {
             let keys = self.keys.read().await;
             if let Some(key) = keys.fresh(kid, self.timing) {
@@ -288,7 +297,17 @@ impl Verifier {
         })
     }
 
-    async fn fetch(&self) -> Result<Vec<Key>, reqwest::Error> {
+    /// The sender's current keys. A set with no usable key counts as a
+    /// failed fetch, so it never replaces the last good keys
+    async fn fetch(&self) -> Result<Vec<Key>, String> {
+        let list = self.fetch_set().await.map_err(|e| e.to_string())?;
+        if list.is_empty() {
+            return Err("the key set has no usable keys".to_string());
+        }
+        Ok(list)
+    }
+
+    async fn fetch_set(&self) -> Result<Vec<Key>, reqwest::Error> {
         let jwks_uri = match &self.source {
             KeySource::Jwks(uri) => uri.clone(),
             KeySource::Metadata(uri) => {
@@ -463,7 +482,7 @@ pub mod test_keys {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use super::test_keys::{at, jwk_set, sign, sign_as, sign_with_another_key};
     use super::*;
@@ -577,22 +596,36 @@ mod tests {
         url: String,
         fetches: Arc<AtomicUsize>,
         failing: Arc<AtomicBool>,
+        empty: Arc<AtomicBool>,
+        delay_ms: Arc<AtomicU64>,
     }
 
     async fn key_server() -> KeyServer {
         let fetches = Arc::new(AtomicUsize::new(0));
         let failing = Arc::new(AtomicBool::new(false));
-        let (count, fail) = (Arc::clone(&fetches), Arc::clone(&failing));
+        let empty = Arc::new(AtomicBool::new(false));
+        // Long enough for concurrent requests to pile up
+        let delay_ms = Arc::new(AtomicU64::new(100));
+        let served = (
+            Arc::clone(&fetches),
+            Arc::clone(&failing),
+            Arc::clone(&empty),
+            Arc::clone(&delay_ms),
+        );
         let app = axum::Router::new().route(
             "/keys",
             axum::routing::get(move || {
-                let (count, fail) = (Arc::clone(&count), Arc::clone(&fail));
+                let (count, fail, empty, delay) = served.clone();
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
-                    // Long enough for concurrent requests to pile up
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(delay.load(Ordering::SeqCst))).await;
                     if fail.load(Ordering::SeqCst) {
                         (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+                    } else if empty.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({ "keys": [] }).to_string(),
+                        )
                     } else {
                         (StatusCode::OK, jwk_set().to_string())
                     }
@@ -606,6 +639,8 @@ mod tests {
             url,
             fetches,
             failing,
+            empty,
+            delay_ms,
         }
     }
 
@@ -683,5 +718,57 @@ mod tests {
         server.failing.store(true, Ordering::SeqCst);
         assert!(verifier.verify::<serde_json::Value>(&good).await.is_ok());
         assert_eq!(server.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    fn always_refetching(server: &KeyServer) -> Verifier {
+        let mut verifier = fetching_verifier(server);
+        verifier.timing = Timing {
+            ttl: Duration::ZERO,
+            refetch_after: Duration::ZERO,
+            retry_after: Duration::ZERO,
+        };
+        verifier
+    }
+
+    #[tokio::test]
+    async fn an_empty_key_set_keeps_the_last_good_keys() {
+        let server = key_server().await;
+        let verifier = always_refetching(&server);
+        let good = headers(&sign(&claims(ISSUER, AUDIENCE, at(600))));
+        assert!(verifier.verify::<serde_json::Value>(&good).await.is_ok());
+
+        server.empty.store(true, Ordering::SeqCst);
+        assert!(verifier.verify::<serde_json::Value>(&good).await.is_ok());
+        assert_eq!(server.fetches.load(Ordering::SeqCst), 2);
+        let keys = verifier.keys.read().await;
+        assert!(keys.failed);
+        assert_eq!(keys.list.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_known_key_does_not_wait_on_a_refresh_in_flight() {
+        let server = key_server().await;
+        let verifier = Arc::new(always_refetching(&server));
+        let good = headers(&sign(&claims(ISSUER, AUDIENCE, at(600))));
+        assert!(verifier.verify::<serde_json::Value>(&good).await.is_ok());
+
+        // One request starts a slow refresh
+        server.delay_ms.store(5_000, Ordering::SeqCst);
+        let refreshing = {
+            let (verifier, good) = (Arc::clone(&verifier), good.clone());
+            tokio::spawn(async move { verifier.verify::<serde_json::Value>(&good).await })
+        };
+        while server.fetches.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Another with the same key is answered from the keys in hand
+        let quick = tokio::time::timeout(
+            Duration::from_secs(1),
+            verifier.verify::<serde_json::Value>(&good),
+        )
+        .await;
+        assert!(quick.expect("waited on the refresh").is_ok());
+        refreshing.abort();
     }
 }

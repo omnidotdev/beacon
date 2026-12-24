@@ -18,7 +18,7 @@ use crate::{Error, Result};
 const DEVICE_ID_LENGTH: usize = 32;
 
 /// Device identity stored on disk
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceIdentity {
     /// Unique device identifier (truncated SHA-256 of public key)
     pub device_id: String,
@@ -39,6 +39,16 @@ pub struct DeviceIdentity {
     /// When the identity was created
     pub created_at: DateTime<Utc>,
 }
+
+crate::config::redact::redacted_debug!(DeviceIdentity {
+    device_id,
+    public_key,
+    name,
+    platform,
+    created_at,
+} secret {
+    secret_key,
+});
 
 impl DeviceIdentity {
     /// Generate a new device identity with a random keypair

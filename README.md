@@ -56,7 +56,7 @@ beacon --foreground -v
 beacon --disable-voice
 ```
 
-The gateway's API starts on `http://localhost:18790` and it connects to any configured channels. With no `BEACON_API_KEY` it listens on this machine only; to reach it from a phone or another machine on a trusted network, set `BEACON_API_HOST=0.0.0.0`.
+The gateway's API starts on `http://localhost:18790` and it connects to any configured channels. With no `BEACON_API_KEY` it listens on this machine only; to reach it from a phone or another machine on a trusted network, set `BEACON_API_HOST=0.0.0.0`. The Twilio, Feishu and Line webhook servers listen on the same address.
 
 ### 3. Diagnostics
 

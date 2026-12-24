@@ -77,7 +77,7 @@ async fn login(client: &reqwest::Client, config: &EventsConfig) -> anyhow::Resul
 }
 
 /// Configuration for the Iggy HTTP publisher
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EventsConfig {
     /// Iggy HTTP base URL (e.g., `http://localhost:3000`)
     base_url: String,
@@ -86,6 +86,13 @@ pub struct EventsConfig {
     /// Iggy password
     password: String,
 }
+
+crate::config::redact::redacted_debug!(EventsConfig {
+    base_url,
+    username,
+} secret {
+    password,
+});
 
 impl EventsConfig {
     /// Load configuration from environment variables.
@@ -264,7 +271,7 @@ pub fn publish(event: OmniEvent) {
 
 // -- Private HTTP helpers --
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct LoginRequest<'a> {
     username: &'a str,
     password: &'a str,
@@ -280,10 +287,15 @@ struct LoginTokens {
     access: AccessToken,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AccessToken {
     token: String,
 }
+
+crate::config::redact::redacted_debug!(AccessToken {
+} secret {
+    token,
+});
 
 #[derive(Debug, Serialize)]
 struct CreateStreamRequest<'a> {
@@ -419,6 +431,21 @@ async fn inner_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_hides_the_iggy_password_and_token() {
+        let config = EventsConfig {
+            base_url: "http://localhost:3000".to_string(),
+            username: "iggy".to_string(),
+            password: "do-not-show".to_string(),
+        };
+        let token = AccessToken {
+            token: "do-not-show".to_string(),
+        };
+        for shown in [format!("{config:?}"), format!("{token:?}")] {
+            assert!(!shown.contains("do-not-show"));
+        }
+    }
 
     #[test]
     fn conversation_started_event_has_correct_type() {
