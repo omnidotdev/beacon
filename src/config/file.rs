@@ -14,6 +14,12 @@ pub struct BeaconConfigFile {
     #[serde(default)]
     pub persona: Option<String>,
 
+    /// Whether a leftover `[auth]` table is present. It was never enforced
+    /// and its values are not read; noticed only so the gateway can warn
+    /// that it does nothing
+    #[serde(default, rename = "auth")]
+    pub retired_auth: Option<serde::de::IgnoredAny>,
+
     /// LLM configuration
     #[serde(default)]
     pub llm: LlmFileConfig,
@@ -81,6 +87,7 @@ crate::config::redact::redacted_debug!(BeaconConfigFile {
     media,
     agents,
     routing,
+    retired_auth,
 } secret {
     mcp_servers,
 });

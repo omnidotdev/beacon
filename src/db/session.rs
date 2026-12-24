@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(vectors, ["other-device"]);
 
         let pending: Vec<String> = MemoryRepo::new(repo.pool.clone())
-            .unsynced()
+            .unsynced_for("test-user")
             .await
             .unwrap()
             .into_iter()

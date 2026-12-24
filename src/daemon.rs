@@ -434,10 +434,28 @@ impl Daemon {
             tracing::info!("running in setup mode - chat unavailable until Synapse is reachable");
         }
 
-        // Spawn periodic memory sync if configured
-        if let Some(ref sync_config) = self.config.sync {
-            let sync_client =
-                crate::sync::SyncClient::new(&sync_config.api_url, &sync_config.device_id);
+        // Spawn periodic memory sync if configured, for a user this gateway has
+        let mut sync_config = self.config.sync.as_ref();
+        if let Some(config) = sync_config
+            && UserRepo::new(self.db.clone())
+                .find(&config.user_id)
+                .await?
+                .is_none()
+        {
+            tracing::warn!(
+                user_id = %config.user_id,
+                "memory sync user is not a user of this gateway; set BEACON_SYNC_USER_ID, \
+                 memory sync disabled"
+            );
+            sync_config = None;
+        }
+        if let Some(sync_config) = sync_config {
+            let sync_client = crate::sync::SyncClient::new(
+                &sync_config.api_url,
+                &sync_config.device_id,
+                &sync_config.user_id,
+            )
+            .with_auth_token(sync_config.token.clone());
             let sync_db = self.db.clone();
             let sync_interval = sync_config.interval_secs;
 

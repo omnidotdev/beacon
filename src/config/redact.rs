@@ -183,13 +183,6 @@ mod tests {
             ..Default::default()
         }));
 
-        let auth = crate::security::AuthConfig {
-            token: some(),
-            password_hash: some(),
-            ..Default::default()
-        };
-        assert!(!leaks(&auth));
-
         let request: crate::api::providers::ConfigureRequest =
             serde_json::from_value(serde_json::json!({ "provider": "openai", "api_key": SECRET }))
                 .unwrap();
