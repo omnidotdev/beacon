@@ -144,9 +144,7 @@ impl RelayConfig {
             "tailscale_serve" | "tailscaleserve" => RelayMode::TailscaleServe { port },
             "tailscale_funnel" | "tailscalefunnel" => RelayMode::TailscaleFunnel {
                 port,
-                password: std::env::var("BEACON_RELAY_PASSWORD")
-                    .ok()
-                    .and_then(|password| crate::config::non_blank(&password)),
+                password: relay_password(std::env::var("BEACON_RELAY_PASSWORD").ok()),
             },
             "ssh_tunnel" | "sshtunnel" | "ssh" => RelayMode::SshTunnel {
                 host: std::env::var("BEACON_SSH_HOST").unwrap_or_default(),
@@ -455,6 +453,12 @@ impl RelayManager {
     }
 }
 
+/// `BEACON_RELAY_PASSWORD`, trimmed, with a blank value counting as unset so
+/// it does not stop a Funnel
+fn relay_password(value: Option<String>) -> Option<String> {
+    value.and_then(|password| crate::config::non_blank(&password))
+}
+
 /// Tailscale Funnel has no password option, so starting one with a password
 /// set would publish the gateway to the internet while its operator
 /// believes it is protected. Refuse instead, loudly
@@ -477,7 +481,7 @@ fn refuse_passworded_funnel(port: u16, password: Option<&str>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RelayConfig, RelayManager, RelayMode};
+    use super::{RelayConfig, RelayManager, RelayMode, refuse_passworded_funnel, relay_password};
 
     #[test]
     fn debug_output_hides_the_funnel_password() {
@@ -510,5 +514,21 @@ mod tests {
         assert!(refused.to_string().contains("BEACON_RELAY_PASSWORD"));
         assert!(!refused.to_string().contains("hunter2"));
         assert!(!relay.status().connected);
+    }
+
+    #[test]
+    fn a_blank_relay_password_counts_as_unset() {
+        assert_eq!(relay_password(Some(" \t".to_string())), None);
+        assert_eq!(relay_password(None), None);
+        assert_eq!(
+            relay_password(Some(" pw ".to_string())).as_deref(),
+            Some("pw")
+        );
+        // So the Funnel is allowed, as with no password at all
+        assert!(
+            refuse_passworded_funnel(443, relay_password(Some(String::new())).as_deref()).is_ok()
+        );
+        assert!(refuse_passworded_funnel(443, None).is_ok());
+        assert!(refuse_passworded_funnel(443, Some("pw")).is_err());
     }
 }

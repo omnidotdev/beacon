@@ -2,4 +2,4 @@
 "beacon-gateway": patch
 ---
 
-A Tailscale Funnel relay with `BEACON_RELAY_PASSWORD` set now refuses to start, because a Funnel cannot require a password and would be open to anyone. The providers list now counts LLM keys set in `config.toml` and ignores blank env vars, and the webhook loopback warning no longer appears when `BEACON_API_HOST` is set on purpose.
+The providers list now shows a provider as configured only when the gateway has a key for it, including a key set only in `config.toml`. A blank `IRC_SERVER` or `IRC_NICKNAME` no longer hides the value in `config.toml`. The webhook loopback warning no longer appears when `BEACON_API_HOST` or `server.host` is set.

@@ -277,38 +277,49 @@ async fn list_providers(
         },
     ];
 
-    // Active provider is the user's explicit preference (from Synapse defaultProvider)
-    let active_provider = preferred_provider.as_ref().map_or_else(
-        || {
-            // No Synapse preference — use local store or env order: anthropic → openai → openrouter
-            let all_configured: Vec<&str> = ["anthropic", "openai", "openrouter"]
-                .into_iter()
-                .filter(|p| {
-                    local_configured.contains(&p.to_string())
-                        || state.config_providers.iter().any(|provider| provider == p)
-                })
-                .collect();
-
-            all_configured.first().and_then(|p| match *p {
-                "anthropic" => Some(ProviderType::Anthropic),
-                "openai" => Some(ProviderType::Openai),
-                "openrouter" => Some(ProviderType::Openrouter),
-                _ => None,
-            })
-        },
-        |pref| match pref.as_str() {
-            "anthropic" => Some(ProviderType::Anthropic),
-            "openai" => Some(ProviderType::Openai),
-            "openrouter" => Some(ProviderType::Openrouter),
-            "omni_credits" => Some(ProviderType::OmniCredits),
-            _ => None,
-        },
+    let active_provider = active_provider(
+        preferred_provider.as_deref(),
+        &local_configured,
+        &state.config_providers,
     );
 
     Json(ProvidersResponse {
         providers,
         active_provider,
     })
+}
+
+/// The active provider: the user's explicit preference (Synapse
+/// `defaultProvider`) when there is one, else the first of Anthropic, `OpenAI`
+/// and `OpenRouter` with a key in the local store or the gateway's config
+fn active_provider(
+    preferred: Option<&str>,
+    local_configured: &[String],
+    config_providers: &[String],
+) -> Option<ProviderType> {
+    if let Some(preferred) = preferred {
+        return match preferred {
+            "anthropic" => Some(ProviderType::Anthropic),
+            "openai" => Some(ProviderType::Openai),
+            "openrouter" => Some(ProviderType::Openrouter),
+            "omni_credits" => Some(ProviderType::OmniCredits),
+            _ => None,
+        };
+    }
+    let has_key = |provider: &str| {
+        local_configured
+            .iter()
+            .chain(config_providers)
+            .any(|configured| configured == provider)
+    };
+    [
+        ("anthropic", ProviderType::Anthropic),
+        ("openai", ProviderType::Openai),
+        ("openrouter", ProviderType::Openrouter),
+    ]
+    .into_iter()
+    .find(|(provider, _)| has_key(provider))
+    .map(|(_, provider_type)| provider_type)
 }
 
 /// Error body the app reads (`error.code`, `error.message`)
@@ -564,5 +575,40 @@ mod tests {
             ProviderStatus::Configured
         ));
         assert!(config_providers(&crate::config::ApiKeys::default()).is_empty());
+    }
+
+    #[test]
+    fn the_active_provider_falls_back_in_order() {
+        let list = |providers: &[&str]| -> Vec<String> {
+            providers.iter().map(ToString::to_string).collect()
+        };
+        let none = list(&[]);
+        // Anthropic, then OpenAI, then OpenRouter, from either source
+        assert!(matches!(
+            active_provider(
+                None,
+                &list(&["openrouter"]),
+                &list(&["openai", "anthropic"])
+            ),
+            Some(ProviderType::Anthropic)
+        ));
+        assert!(matches!(
+            active_provider(None, &list(&["openrouter"]), &list(&["openai"])),
+            Some(ProviderType::Openai)
+        ));
+        assert!(matches!(
+            active_provider(None, &none, &list(&["openrouter"])),
+            Some(ProviderType::Openrouter)
+        ));
+        assert!(active_provider(None, &none, &none).is_none());
+        // An explicit preference wins over any key
+        assert!(matches!(
+            active_provider(Some("omni_credits"), &none, &list(&["anthropic"])),
+            Some(ProviderType::OmniCredits)
+        ));
+        assert!(matches!(
+            active_provider(Some("openrouter"), &list(&["anthropic"]), &none),
+            Some(ProviderType::Openrouter)
+        ));
     }
 }
