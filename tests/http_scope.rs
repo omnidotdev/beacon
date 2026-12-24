@@ -560,7 +560,16 @@ async fn deleting_a_legacy_local_chat_deletes_it_and_its_memories() {
     assert_eq!(gateway.message_count().await, messages - 1);
 
     // A signed-in user's id as a chat id names no legacy chat: all of
-    // Alice's stays
+    // Alice's stays, even a memory with no session, which a sweep of her
+    // memories would take
+    sqlx::query(
+        "INSERT INTO memories (id, user_id, category, content, source_session_id, source_channel) \
+         VALUES ('alice-unsourced', $1, 'fact', 'remembered', NULL, 'web')",
+    )
+    .bind(ALICE.to_string())
+    .execute(gateway.db.pool())
+    .await
+    .unwrap();
     assert_eq!(
         gateway
             .send(
@@ -573,7 +582,7 @@ async fn deleting_a_legacy_local_chat_deletes_it_and_its_memories() {
         StatusCode::OK
     );
     assert_eq!(gateway.chats().await, chats(ALL));
-    assert_eq!(gateway.memory_count(ALICE).await, 1);
+    assert_eq!(gateway.memory_count(ALICE).await, 2);
 }
 
 #[tokio::test]

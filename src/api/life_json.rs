@@ -306,7 +306,7 @@ async fn import_memories(
     let content_str = match req.content {
         serde_json::Value::String(s) => s,
         other => serde_json::to_string(&other).map_err(|e| {
-            tracing::debug!(error = %e, "could not read life.json content");
+            tracing::debug!(category = ?e.classify(), "could not read life.json content");
             (
                 StatusCode::BAD_REQUEST,
                 error_response("invalid_content", "The life.json content could not be read"),
@@ -322,9 +322,14 @@ async fn import_memories(
     )
     .await
     .map_err(|e| {
-        let detail = e.to_string();
-        if detail.contains("parse") || detail.contains("JSON") {
-            tracing::debug!(error = %detail, "could not parse life.json");
+        if let crate::Error::Serialization(json) = &e {
+            // Where it failed, never what it read: the content is the user's
+            tracing::debug!(
+                category = ?json.classify(),
+                line = json.line(),
+                column = json.column(),
+                "could not parse life.json"
+            );
             (
                 StatusCode::BAD_REQUEST,
                 error_response("parse_error", "The life.json content could not be read"),
