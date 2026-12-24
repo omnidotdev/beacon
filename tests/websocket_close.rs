@@ -89,6 +89,8 @@ fn build_state(db: DbPool, base_url: &str) -> Arc<beacon_gateway::api::ApiState>
         max_context_tokens: 8000,
         knowledge_cache_dir: std::path::PathBuf::from("/tmp/test-knowledge-cache"),
         cloud_mode: false,
+        cors_origins: None,
+        allowed_hosts: Vec::new(),
         rate_limiter: None,
         ws_senders: None,
         billing_state: None,

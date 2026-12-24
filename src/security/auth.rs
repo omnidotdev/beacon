@@ -176,7 +176,7 @@ impl AuthConfig {
             return false;
         };
 
-        constant_time_eq(expected.as_bytes(), provided.as_bytes())
+        secret_matches(provided, expected)
     }
 }
 
@@ -232,7 +232,7 @@ impl PairingRequest {
         if self.is_expired() {
             return false;
         }
-        constant_time_eq(self.code.as_bytes(), provided.as_bytes())
+        secret_matches(provided, &self.code)
     }
 }
 
@@ -309,7 +309,24 @@ fn generate_nonce(length: usize) -> String {
     hex::encode(bytes)
 }
 
-/// Constant-time byte comparison to prevent timing attacks
+/// Whether `provided` matches the secret `expected`, in constant time
+///
+/// Both sides are hashed first, so the comparison takes the same time
+/// whatever their lengths and leaks nothing about where they differ. Use
+/// it for every API key, token, webhook secret and signature check. An
+/// empty `expected` secret matches nothing
+#[must_use]
+pub fn secret_matches(provided: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    !expected.is_empty()
+        && constant_time_eq(
+            &Sha256::digest(provided.as_bytes()),
+            &Sha256::digest(expected.as_bytes()),
+        )
+}
+
+/// Constant-time byte comparison to prevent timing attacks (it returns
+/// early on a length mismatch, so compare equal-length digests)
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -325,6 +342,53 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_match_only_when_identical() {
+        assert!(secret_matches("test-api-key", "test-api-key"));
+        for wrong in ["", "test-api-ke", "test-api-key!", "TEST-API-KEY", "x"] {
+            assert!(!secret_matches(wrong, "test-api-key"), "{wrong:?}");
+        }
+        // An empty secret is never a secret
+        assert!(!secret_matches("", ""));
+        assert!(!secret_matches("anything", ""));
+    }
+
+    /// Fail on the plain comparisons the secret checks used before
+    /// [`secret_matches`], so a new one cannot slip back in
+    #[test]
+    fn no_secret_is_compared_with_plain_equality() {
+        // Built from pieces so this file does not match itself
+        let shapes = [
+            concat!("== ", "expected"),
+            concat!("!= Some(", "expected"),
+            concat!("== Some(", "expected"),
+            concat!("api_key.as_deref() ", "=="),
+            concat!("== ", "signature"),
+            concat!("!= ", "signature"),
+        ];
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for (number, line) in source.lines().enumerate() {
+                        if shapes.iter().any(|shape| line.contains(shape)) {
+                            found.push(format!("{}:{}", path.display(), number + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "use secret_matches: {found:?}");
+    }
 
     #[test]
     fn test_auth_mode_parsing() {

@@ -216,6 +216,8 @@ pub fn run_setup() -> anyhow::Result<()> {
         channels,
         server: ServerFileConfig {
             port: existing.server.port,
+            host: existing.server.host,
+            cors_origins: existing.server.cors_origins,
             synapse_url: existing.server.synapse_url,
             cloud_mode: existing.server.cloud_mode,
         },
@@ -332,10 +334,22 @@ fn serialize_config(config: &BeaconConfigFile) -> String {
 
     // [server]
     let sv = &config.server;
-    if sv.port.is_some() || sv.synapse_url.is_some() || sv.cloud_mode.is_some() {
+    if sv.port.is_some()
+        || sv.host.is_some()
+        || sv.cors_origins.is_some()
+        || sv.synapse_url.is_some()
+        || sv.cloud_mode.is_some()
+    {
         out.push_str("[server]\n");
         if let Some(port) = sv.port {
             let _ = writeln!(out, "port = {port}");
+        }
+        if let Some(ref host) = sv.host {
+            let _ = writeln!(out, "host = {}", toml_string(host));
+        }
+        if let Some(ref origins) = sv.cors_origins {
+            let list: Vec<String> = origins.iter().map(|o| toml_string(o)).collect();
+            let _ = writeln!(out, "cors_origins = [{}]", list.join(", "));
         }
         if let Some(ref url) = sv.synapse_url {
             let _ = writeln!(out, "synapse_url = \"{url}\"");
@@ -350,6 +364,11 @@ fn serialize_config(config: &BeaconConfigFile) -> String {
     serialize_mcp_servers(&config.mcp_servers, &mut out);
 
     out
+}
+
+/// A TOML basic string holding `value`
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Serialize channel config to TOML

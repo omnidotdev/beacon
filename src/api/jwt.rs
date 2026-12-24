@@ -227,6 +227,37 @@ impl JwksCache {
     }
 }
 
+/// The secret behind [`JwksCache::with_test_key`]
+#[cfg(test)]
+pub const TEST_SECRET: &[u8] = b"beacon-test-secret";
+
+#[cfg(test)]
+impl JwksCache {
+    /// A cache for `auth_base_url` that already holds one HS256 key,
+    /// [`TEST_SECRET`], so tests can sign tokens it accepts
+    ///
+    /// # Panics
+    ///
+    /// Never: the key is a fixed, valid JWK
+    #[must_use]
+    pub fn with_test_key(auth_base_url: &str) -> Self {
+        // `TEST_SECRET`, base64url
+        let jwk = serde_json::from_value(serde_json::json!({
+            "kty": "oct",
+            "alg": "HS256",
+            "k": "YmVhY29uLXRlc3Qtc2VjcmV0",
+        }))
+        .unwrap();
+        Self {
+            keys: Arc::new(RwLock::new(Some(CachedJwks {
+                keys: vec![jwk],
+                expires_at: Instant::now() + Duration::from_secs(3600),
+            }))),
+            ..Self::new(auth_base_url.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use jsonwebtoken::{EncodingKey, Header, encode};

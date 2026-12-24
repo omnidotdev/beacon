@@ -12,7 +12,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiState, auth::require_api_key};
+use super::{
+    ApiState,
+    auth::{require_api_key, require_operator_key},
+};
 use crate::skills::{
     ManifoldClient, Skill, SkillPriority, SkillSnapshot, SkillSource, SnapshotEntry,
 };
@@ -783,24 +786,44 @@ async fn get_snapshot(
         )
     })?;
 
-    let entries: Vec<SnapshotEntry> = skills
-        .iter()
-        .map(|s| SnapshotEntry {
-            name: s.skill.metadata.name.clone(),
-            version: s.skill.metadata.version.clone(),
-            source: s.skill.source.clone(),
-            enabled: s.enabled,
-            priority: s.priority.as_db().to_string(),
-            api_key: s.api_key.clone(),
-            skill_env: s.skill_env.clone(),
-        })
-        .collect();
-
     Ok(Json(SkillSnapshot {
         version: "1".to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        skills: entries,
+        skills: skills.iter().map(snapshot_entry).collect(),
     }))
+}
+
+/// The snapshot entry for an installed skill. It says which secrets are
+/// set, never what they are
+fn snapshot_entry(s: &crate::skills::InstalledSkill) -> SnapshotEntry {
+    SnapshotEntry {
+        name: s.skill.metadata.name.clone(),
+        version: s.skill.metadata.version.clone(),
+        source: s.skill.source.clone(),
+        enabled: s.enabled,
+        priority: s.priority.as_db().to_string(),
+        api_key: s.api_key.as_ref().map(|_| MASKED_SECRET.to_string()),
+        skill_env: s
+            .skill_env
+            .keys()
+            .map(|name| (name.clone(), MASKED_SECRET.to_string()))
+            .collect(),
+    }
+}
+
+/// What an exported snapshot holds in place of each secret
+pub const MASKED_SECRET: &str = "<hidden>";
+
+/// A snapshot entry's API key and env, without the values an export masked
+fn unmasked(entry: &SnapshotEntry) -> (Option<&str>, HashMap<String, String>) {
+    let api_key = entry.api_key.as_deref().filter(|key| *key != MASKED_SECRET);
+    let env = entry
+        .skill_env
+        .iter()
+        .filter(|(_, value)| value.as_str() != MASKED_SECRET)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    (api_key, env)
 }
 
 /// Import a snapshot, installing missing skills
@@ -857,17 +880,17 @@ async fn import_snapshot(
             .await
         {
             Ok(installed) => {
-                // Apply api_key and env from snapshot
-                let has_config = entry.api_key.is_some() || !entry.skill_env.is_empty();
-                if has_config {
-                    let env = if entry.skill_env.is_empty() {
+                // Apply api_key and env from snapshot, never a masked value
+                let (api_key, skill_env) = unmasked(entry);
+                if api_key.is_some() || !skill_env.is_empty() {
+                    let env = if skill_env.is_empty() {
                         None
                     } else {
-                        Some(&entry.skill_env)
+                        Some(&skill_env)
                     };
                     let _ = state
                         .skill_repo
-                        .update_skill_config(&installed.skill.id, entry.api_key.as_deref(), env)
+                        .update_skill_config(&installed.skill.id, api_key, env)
                         .await;
                 }
 
@@ -898,24 +921,126 @@ async fn import_snapshot(
 
 /// Build the skills router
 pub fn router(state: Arc<ApiState>) -> Router {
+    // Host-level work (exporting or importing every skill's settings,
+    // installing from a host path, running installers) always needs the
+    // operator key
+    let operator = Router::new()
+        .route("/install/local", post(install_local))
+        .route("/snapshot", get(get_snapshot).post(import_snapshot))
+        .route("/{skill_id}/install-deps", post(install_deps))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_operator_key,
+        ));
     Router::new()
         .route("/", get(list_installed))
         .route("/commands", get(list_commands))
         .route("/status", get(skill_status))
         .route("/search", get(search_skills))
         .route("/install", post(install_skill))
-        .route("/install/local", post(install_local))
-        .route("/snapshot", get(get_snapshot).post(import_snapshot))
         .route(
             "/{skill_id}",
             get(get_skill).patch(update_skill).delete(uninstall_skill),
         )
         .route("/{skill_id}/enabled", patch(set_enabled))
         .route("/{skill_id}/priority", patch(set_priority))
-        .route("/{skill_id}/install-deps", post(install_deps))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
         ))
+        .merge(operator)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::skills::{InstalledSkill, Skill, SkillMetadata, SkillPriority};
+
+    fn installed(api_key: Option<&str>, skill_env: &[(&str, &str)]) -> InstalledSkill {
+        InstalledSkill {
+            skill: Skill {
+                id: "weather".to_string(),
+                metadata: SkillMetadata {
+                    name: "weather".to_string(),
+                    description: "weather skill".to_string(),
+                    version: Some("1.0.0".to_string()),
+                    author: None,
+                    tags: vec![],
+                    permissions: vec![],
+                    always: false,
+                    user_invocable: true,
+                    disable_model_invocation: false,
+                    emoji: None,
+                    requires_env: vec![],
+                    os: vec![],
+                    requires_bins: vec![],
+                    requires_any_bins: vec![],
+                    primary_env: None,
+                    command_dispatch: None,
+                    command_tool: None,
+                    install: vec![],
+                    requires_config: vec![],
+                },
+                content: String::new(),
+                source: SkillSource::Bundled,
+                location: None,
+            },
+            installed_at: chrono::Utc::now(),
+            enabled: true,
+            priority: SkillPriority::default(),
+            command_name: None,
+            user_id: None,
+            command_dispatch_tool: None,
+            api_key: api_key.map(str::to_string),
+            skill_env: skill_env
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_export_masks_every_secret_value() {
+        let entry = snapshot_entry(&installed(
+            Some("sk-real-key"),
+            &[("TOKEN", "real-token"), ("REGION", "eu")],
+        ));
+        assert_eq!(entry.api_key.as_deref(), Some(MASKED_SECRET));
+        assert_eq!(
+            entry.skill_env,
+            HashMap::from([
+                ("TOKEN".to_string(), MASKED_SECRET.to_string()),
+                ("REGION".to_string(), MASKED_SECRET.to_string()),
+            ])
+        );
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(!json.contains("sk-real-key") && !json.contains("real-token"));
+
+        let entry = snapshot_entry(&installed(None, &[]));
+        assert_eq!(entry.api_key, None);
+        assert!(entry.skill_env.is_empty());
+    }
+
+    #[test]
+    fn an_import_ignores_masked_values() {
+        let entry = SnapshotEntry {
+            name: "weather".to_string(),
+            version: None,
+            source: SkillSource::Bundled,
+            enabled: true,
+            priority: "standard".to_string(),
+            api_key: Some(MASKED_SECRET.to_string()),
+            skill_env: HashMap::from([
+                ("TOKEN".to_string(), MASKED_SECRET.to_string()),
+                ("REGION".to_string(), "eu".to_string()),
+            ]),
+        };
+        let (api_key, env) = unmasked(&entry);
+        assert_eq!(api_key, None);
+        assert_eq!(
+            env,
+            HashMap::from([("REGION".to_string(), "eu".to_string())])
+        );
+    }
 }

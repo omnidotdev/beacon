@@ -16,6 +16,7 @@ use axum::{
 };
 
 use super::ApiState;
+use crate::security::secret_matches;
 
 /// Authenticated user identity extracted from the request
 #[derive(Debug, Clone)]
@@ -86,7 +87,7 @@ pub async fn request_scope(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     if let (Some(expected), Some(token)) = (&state.api_key, token)
-        && token == expected
+        && secret_matches(token, expected)
     {
         return Ok(RequestScope::Operator);
     }
@@ -214,7 +215,7 @@ pub async fn cloud_route_guard(
     let token = extract_bearer(&req).map(str::to_owned);
 
     if let (Some(expected), Some(token)) = (&state.api_key, &token)
-        && token == expected
+        && secret_matches(token, expected)
     {
         req.extensions_mut().insert(AuthIdentity {
             user_id: "api-key".to_string(),
@@ -235,6 +236,52 @@ pub async fn cloud_route_guard(
     }
 
     tracing::debug!(path = %req.uri().path(), ?access, "cloud route guard refused request");
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+/// Whether a keyed self-hosted gateway serves `path` without the key: the
+/// health checks, signature-verified webhooks, and the web UI's static files
+fn open_on_a_keyed_gateway(method: &Method, path: &str) -> bool {
+    matches!(path, "/health" | "/ready")
+        || under(path, "/api/webhooks")
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && !(under(path, "/api") || under(path, "/ws")))
+}
+
+/// Keyed gateway guard: on a self-hosted gateway with `BEACON_API_KEY` set,
+/// require the key on every route but [`open_on_a_keyed_gateway`] ones
+///
+/// Routes default to deny, so one added later is locked too. A matching key
+/// marks the request as the operator's. The chat socket may instead send the
+/// key as its first frame's token, so a browser can open it; its handler
+/// checks that. No-op in cloud mode (see [`cloud_route_guard`]) and on a
+/// gateway with no key
+///
+/// # Errors
+///
+/// Returns `401 Unauthorized` when the request lacks the key
+pub async fn keyed_gateway_guard(
+    State(state): State<Arc<ApiState>>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Some(expected) = state.api_key.as_deref().filter(|_| !state.cloud_mode) else {
+        return Ok(next.run(req).await);
+    };
+    if open_on_a_keyed_gateway(req.method(), req.uri().path()) {
+        return Ok(next.run(req).await);
+    }
+    if extract_bearer(&req).is_some_and(|key| secret_matches(key, expected)) {
+        req.extensions_mut().insert(AuthIdentity {
+            user_id: "api-key".to_string(),
+            method: AuthMethod::ApiKey,
+        });
+        return Ok(next.run(req).await);
+    }
+    if under(req.uri().path(), "/ws/chat") {
+        return Ok(next.run(req).await);
+    }
+    tracing::debug!(path = %req.uri().path(), "keyed gateway refused a request without the key");
     Err(StatusCode::UNAUTHORIZED)
 }
 
@@ -263,7 +310,7 @@ pub async fn require_api_key(
     let provided_key = extract_bearer(&req);
 
     match provided_key {
-        Some(key) if key == expected_key => Ok(next.run(req).await),
+        Some(key) if secret_matches(key, expected_key) => Ok(next.run(req).await),
         Some(_) => {
             tracing::warn!("invalid API key provided");
             Err(StatusCode::UNAUTHORIZED)
@@ -303,7 +350,7 @@ pub async fn require_operator_key(
         return Err(StatusCode::FORBIDDEN);
     };
 
-    if extract_bearer(&req) == Some(expected_key.as_str()) {
+    if extract_bearer(&req).is_some_and(|key| secret_matches(key, expected_key)) {
         Ok(next.run(req).await)
     } else {
         tracing::debug!("operator route refused: API key missing or wrong");
@@ -331,7 +378,7 @@ pub async fn require_auth(
     // Try API key first
     if let Some(expected_key) = &state.api_key
         && let Some(key) = token
-        && key == expected_key
+        && secret_matches(key, expected_key)
     {
         req.extensions_mut().insert(AuthIdentity {
             user_id: "api-key".to_string(),

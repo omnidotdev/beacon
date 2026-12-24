@@ -379,7 +379,7 @@ async fn configure_provider(
             .or_else(|| headers.get("authorization"))
             .and_then(|v| v.to_str().ok())
             .map(|v| v.strip_prefix("Bearer ").unwrap_or(v));
-        if provided != Some(expected_key.as_str()) {
+        if !provided.is_some_and(|key| crate::security::secret_matches(key, expected_key)) {
             return Err((
                 axum::http::StatusCode::UNAUTHORIZED,
                 Json(ConfigureResponse {
@@ -463,7 +463,7 @@ async fn remove_provider(
             .or_else(|| headers.get("authorization"))
             .and_then(|v| v.to_str().ok())
             .map(|v| v.strip_prefix("Bearer ").unwrap_or(v));
-        if header_key != Some(expected_key.as_str()) {
+        if !header_key.is_some_and(|key| crate::security::secret_matches(key, expected_key)) {
             return Err((
                 axum::http::StatusCode::UNAUTHORIZED,
                 Json(ConfigureResponse {

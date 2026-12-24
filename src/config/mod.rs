@@ -179,6 +179,20 @@ pub struct ApiServerConfig {
     /// API key for admin endpoints (from `BEACON_API_KEY` env)
     pub api_key: Option<String>,
 
+    /// Address to listen on (`BEACON_API_HOST` env > `server.host`); `None`
+    /// picks one from how the gateway is secured
+    pub host: Option<String>,
+
+    /// Browser origins allowed cross-origin (`BEACON_CORS_ORIGINS` env,
+    /// comma-separated, > `server.cors_origins`); `None` is the default set
+    pub cors_origins: Option<Vec<String>>,
+
+    /// Host names a loopback gateway also answers
+    ///
+    /// The host of `BEACON_PUBLIC_URL` and each `BEACON_ALLOWED_HOSTS` entry,
+    /// for a tunnel or proxy that forwards a public name to it
+    pub allowed_hosts: Vec<String>,
+
     /// Public URL for webhook registration (from `BEACON_PUBLIC_URL` env)
     /// When set, Telegram uses webhook mode; otherwise falls back to polling
     pub public_url: Option<String>,
@@ -679,7 +693,22 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .or(fc.server.port)
                 .unwrap_or(18790),
-            api_key: std::env::var("BEACON_API_KEY").ok(),
+            // A blank key counts as unset, never as a key that matches blank
+            api_key: std::env::var("BEACON_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty()),
+            host: crate::api::exposure::configured_host(
+                std::env::var("BEACON_API_HOST").ok(),
+                fc.server.host.as_deref(),
+            ),
+            cors_origins: crate::api::exposure::configured_origins(
+                std::env::var("BEACON_CORS_ORIGINS").ok().as_deref(),
+                fc.server.cors_origins.as_deref(),
+            ),
+            allowed_hosts: crate::api::exposure::allowed_hosts(
+                std::env::var("BEACON_ALLOWED_HOSTS").ok().as_deref(),
+                std::env::var("BEACON_PUBLIC_URL").ok().as_deref(),
+            ),
             public_url: std::env::var("BEACON_PUBLIC_URL").ok(),
             manifold_url: std::env::var("MANIFOLD_URL").ok(),
             vortex_url: std::env::var("VORTEX_URL").ok(),

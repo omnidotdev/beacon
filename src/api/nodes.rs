@@ -4,15 +4,18 @@
 //! for listing nodes and invoking commands
 
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json, Router,
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, Path, Query, State, WebSocketUpgrade,
+        ws::rejection::WebSocketUpgradeRejection,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
+    http::{Extensions, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -20,11 +23,33 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::api::exposure;
 use crate::nodes::policy::is_command_allowed;
+use crate::nodes::registry::Refused;
 use crate::nodes::{InvokeResult, NodeRegistration, NodeRegistry, NodeSession};
 
 /// Shared node registry state
 pub type SharedNodeRegistry = Arc<Mutex<NodeRegistry>>;
+
+/// How long a new socket has to register
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the gateway pings a registered node
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a registered node may stay silent (no frame, not even a pong)
+/// before its socket is closed and its slot freed
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// State for the node socket
+#[derive(Clone)]
+struct SocketState {
+    registry: SharedNodeRegistry,
+    /// Browser origins that may open the socket, `None` for the defaults
+    origins: Option<Arc<[String]>>,
+    /// Host names a same-origin page may open it under
+    hosts: Arc<[String]>,
+}
 
 /// Query parameters for node WebSocket connection
 #[derive(Debug, Deserialize)]
@@ -127,122 +152,206 @@ pub fn router(registry: SharedNodeRegistry) -> Router {
         .with_state(registry)
 }
 
-/// Build node WebSocket router
-pub fn ws_router(registry: SharedNodeRegistry) -> Router {
+/// Build node WebSocket router; browsers may open it only from `origins`
+/// (the defaults when `None`), or same-origin under one of `hosts`, an IP
+/// address or `localhost`
+pub fn ws_router(
+    registry: SharedNodeRegistry,
+    origins: Option<Vec<String>>,
+    hosts: Vec<String>,
+) -> Router {
     Router::new()
         .route("/node", get(ws_upgrade))
-        .with_state(registry)
+        .with_state(SocketState {
+            registry,
+            origins: origins.map(Into::into),
+            hosts: hosts.into(),
+        })
 }
 
 /// Handle WebSocket upgrade for node connections
 async fn ws_upgrade(
-    State(registry): State<SharedNodeRegistry>,
+    State(state): State<SocketState>,
     query: Query<NodeWsQuery>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    extensions: Extensions,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> axum::response::Response {
+    // Checked before the upgrade itself, so a refused origin learns nothing
+    if !exposure::socket_origin_allowed(state.origins.as_deref(), &state.hosts, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let remote_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip());
     let device_id = query.0.device_id;
-    ws.on_upgrade(move |socket| handle_node_socket(socket, registry, device_id))
+    ws.on_upgrade(move |socket| handle_node_socket(socket, state.registry, device_id, remote_ip))
+}
+
+/// Send `message` to the node, ignoring a closed socket
+async fn send_to_node(
+    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    message: &GatewayToNode,
+) -> bool {
+    match serde_json::to_string(message) {
+        Ok(json) => sender.send(Message::Text(json.into())).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Send an error frame with `code` and `message`
+async fn send_error(
+    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    code: &str,
+    message: &str,
+) {
+    let error = GatewayToNode::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+    };
+    send_to_node(sender, &error).await;
 }
 
 /// Handle a connected node WebSocket
+#[allow(clippy::too_many_lines)]
 async fn handle_node_socket(
     socket: WebSocket,
     registry: SharedNodeRegistry,
     device_id: Option<String>,
+    remote_ip: Option<IpAddr>,
 ) {
     let (mut sender, mut receiver) = socket.split();
-    let mut node_id: Option<String> = None;
 
     tracing::info!(device_id = ?device_id, "node WebSocket connected, awaiting registration");
 
-    // Wait for registration message
-    while let Some(Ok(msg)) = receiver.next().await {
-        let Message::Text(text) = msg else {
-            continue;
-        };
-
-        let Ok(incoming) = serde_json::from_str::<NodeToGateway>(&text) else {
-            let err = GatewayToNode::Error {
-                code: "invalid_message".to_string(),
-                message: "expected registration message".to_string(),
+    // Wait for the registration message, for a little while at most
+    let registration = tokio::time::timeout(REGISTER_TIMEOUT, async {
+        while let Some(Ok(msg)) = receiver.next().await {
+            let Message::Text(text) = msg else {
+                continue;
             };
-            if let Ok(json) = serde_json::to_string(&err) {
-                let _ = sender.send(Message::Text(json.into())).await;
-            }
-            continue;
-        };
-
-        match incoming {
-            NodeToGateway::Register(registration) => {
-                let id = registry.lock().await.register(registration);
-                node_id = Some(id.clone());
-
-                let ack = GatewayToNode::Registered {
-                    node_id: id.clone(),
-                };
-                if let Ok(json) = serde_json::to_string(&ack)
-                    && sender.send(Message::Text(json.into())).await.is_err()
-                {
-                    return;
+            match serde_json::from_str::<NodeToGateway>(&text) {
+                Ok(NodeToGateway::Register(registration)) => return Some(registration),
+                Ok(NodeToGateway::Ping) => {}
+                Ok(NodeToGateway::InvokeResponse { .. }) => {
+                    send_error(
+                        &mut sender,
+                        "invalid_message",
+                        "must register before sending other messages",
+                    )
+                    .await;
                 }
-
-                tracing::info!(node_id = %id, "node registered");
-                break;
-            }
-            NodeToGateway::Ping => {}
-            NodeToGateway::InvokeResponse { .. } => {
-                let err = GatewayToNode::Error {
-                    code: "invalid_message".to_string(),
-                    message: "must register before sending other messages".to_string(),
-                };
-                if let Ok(json) = serde_json::to_string(&err) {
-                    let _ = sender.send(Message::Text(json.into())).await;
+                Err(_) => {
+                    send_error(
+                        &mut sender,
+                        "invalid_message",
+                        "expected registration message",
+                    )
+                    .await;
                 }
             }
         }
-    }
-
-    let Some(node_id) = node_id else {
-        tracing::warn!("node disconnected before registration");
+        None
+    })
+    .await;
+    let Ok(Some(registration)) = registration else {
+        tracing::warn!("node disconnected or went quiet before registration");
         return;
     };
 
-    // Handle ongoing messages (invoke responses)
-    while let Some(Ok(msg)) = receiver.next().await {
-        match msg {
-            Message::Text(text) => {
-                let Ok(incoming) = serde_json::from_str::<NodeToGateway>(&text) else {
-                    continue;
-                };
+    let registered = registry.lock().await.try_register(registration, remote_ip);
+    let registered = match registered {
+        Ok(registered) => registered,
+        Err(refused) => {
+            tracing::warn!(?refused, "node registration refused");
+            let message = match refused {
+                Refused::Full => "this gateway has as many nodes as it takes",
+                Refused::AddressFull => "too many nodes are connected from this address",
+            };
+            send_error(&mut sender, "too_many_nodes", message).await;
+            let _ = sender.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let node_id = registered.node_id;
+    let mut superseded = registered.superseded;
+    if let Some(old) = &registered.replaced {
+        tracing::info!(node_id = %node_id, replaced = %old, "node reconnected, old session closed");
+    }
 
-                match incoming {
-                    NodeToGateway::InvokeResponse {
-                        correlation_id,
-                        ok,
-                        payload,
-                        error,
-                    } => {
-                        let result = InvokeResult { ok, payload, error };
-                        let mut reg = registry.lock().await;
-                        if !reg.handle_response(&correlation_id, result) {
-                            tracing::warn!(
-                                correlation_id = %correlation_id,
-                                "no pending invocation for correlation ID"
-                            );
+    let ack = GatewayToNode::Registered {
+        node_id: node_id.clone(),
+    };
+    if !send_to_node(&mut sender, &ack).await {
+        registry.lock().await.unregister(&node_id);
+        return;
+    }
+    tracing::info!(node_id = %node_id, "node registered");
+
+    // Handle ongoing messages (invoke responses), pinging the node and
+    // closing the socket when it goes quiet or reconnects elsewhere
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.tick().await;
+    let idle = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            msg = receiver.next() => {
+                let Some(Ok(msg)) = msg else { break };
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                match msg {
+                    Message::Text(text) => {
+                        let Ok(incoming) = serde_json::from_str::<NodeToGateway>(&text) else {
+                            continue;
+                        };
+                        match incoming {
+                            NodeToGateway::InvokeResponse {
+                                correlation_id,
+                                ok,
+                                payload,
+                                error,
+                            } => {
+                                let result = InvokeResult { ok, payload, error };
+                                let resolved = registry.lock().await.handle_response(&node_id, &correlation_id, result);
+                                if !resolved {
+                                    tracing::warn!(
+                                        correlation_id = %correlation_id,
+                                        "no pending invocation for correlation ID"
+                                    );
+                                }
+                            }
+                            NodeToGateway::Ping => {}
+                            NodeToGateway::Register(_) => {
+                                tracing::warn!(node_id = %node_id, "duplicate registration ignored");
+                            }
                         }
                     }
-                    NodeToGateway::Ping => {}
-                    NodeToGateway::Register(_) => {
-                        tracing::warn!(node_id = %node_id, "duplicate registration ignored");
-                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            _ = ping.tick() => {
+                if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            () = &mut idle => {
+                tracing::info!(node_id = %node_id, "node went quiet, closing its socket");
+                break;
+            }
+            _ = &mut superseded => {
+                let _ = sender.send(Message::Close(None)).await;
+                return;
+            }
         }
     }
 
     // Cleanup on disconnect
+    let _ = sender.send(Message::Close(None)).await;
     registry.lock().await.unregister(&node_id);
     tracing::info!(node_id = %node_id, "node disconnected and unregistered");
 }

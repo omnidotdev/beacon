@@ -6,22 +6,33 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, post},
+    middleware,
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 
-use super::ApiState;
+use super::{ApiState, auth::require_api_key};
 use crate::Persona;
 use crate::db::PersonaRepo;
 use crate::skills::ManifoldClient;
 
 /// Build personas router
 pub fn router(state: Arc<ApiState>) -> Router {
+    // Installs change the gateway for everyone, so they need the API key
+    // when one is set (a keyless local gateway answers only this machine
+    // and the app's origins)
+    let changes = Router::new()
+        .route("/install", post(install))
+        .route("/{persona_id}", delete(uninstall))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
     Router::new()
         .route("/", get(list_installed))
         .route("/search", get(search))
-        .route("/install", post(install))
-        .route("/{persona_id}", get(get_persona).delete(uninstall))
+        .route("/{persona_id}", get(get_persona))
+        .merge(changes)
         .with_state(state)
 }
 
