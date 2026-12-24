@@ -16,6 +16,7 @@ use axum::{
 };
 
 use super::ApiState;
+use crate::security::secret_matches;
 
 /// Authenticated user identity extracted from the request
 #[derive(Debug, Clone)]
@@ -86,7 +87,7 @@ pub async fn request_scope(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     if let (Some(expected), Some(token)) = (&state.api_key, token)
-        && token == expected
+        && secret_matches(token, expected)
     {
         return Ok(RequestScope::Operator);
     }
@@ -214,7 +215,7 @@ pub async fn cloud_route_guard(
     let token = extract_bearer(&req).map(str::to_owned);
 
     if let (Some(expected), Some(token)) = (&state.api_key, &token)
-        && token == expected
+        && secret_matches(token, expected)
     {
         req.extensions_mut().insert(AuthIdentity {
             user_id: "api-key".to_string(),
@@ -263,7 +264,7 @@ pub async fn require_api_key(
     let provided_key = extract_bearer(&req);
 
     match provided_key {
-        Some(key) if key == expected_key => Ok(next.run(req).await),
+        Some(key) if secret_matches(key, expected_key) => Ok(next.run(req).await),
         Some(_) => {
             tracing::warn!("invalid API key provided");
             Err(StatusCode::UNAUTHORIZED)
@@ -303,7 +304,7 @@ pub async fn require_operator_key(
         return Err(StatusCode::FORBIDDEN);
     };
 
-    if extract_bearer(&req) == Some(expected_key.as_str()) {
+    if extract_bearer(&req).is_some_and(|key| secret_matches(key, expected_key)) {
         Ok(next.run(req).await)
     } else {
         tracing::debug!("operator route refused: API key missing or wrong");
@@ -331,7 +332,7 @@ pub async fn require_auth(
     // Try API key first
     if let Some(expected_key) = &state.api_key
         && let Some(key) = token
-        && key == expected_key
+        && secret_matches(key, expected_key)
     {
         req.extensions_mut().insert(AuthIdentity {
             user_id: "api-key".to_string(),

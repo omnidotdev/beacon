@@ -62,7 +62,7 @@ async fn handle_update_for_account(
             .get("x-telegram-bot-api-secret-token")
             .and_then(|v| v.to_str().ok());
 
-        if provided != Some(expected) {
+        if !provided.is_some_and(|token| crate::security::secret_matches(token, expected)) {
             tracing::warn!("Telegram webhook secret mismatch");
             return (StatusCode::FORBIDDEN, Json(WebhookResponse { ok: false }));
         }

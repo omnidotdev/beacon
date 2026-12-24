@@ -215,7 +215,11 @@ async fn validated_user(state: &ApiState, headers: &HeaderMap) -> Option<String>
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))?;
 
-    if state.api_key.as_deref() == Some(token) {
+    if state
+        .api_key
+        .as_deref()
+        .is_some_and(|key| crate::security::secret_matches(token, key))
+    {
         return Some("api-key".to_string());
     }
 

@@ -78,7 +78,7 @@ pub fn verify_signature(channel_secret: &str, body: &[u8], signature: &str) -> b
     };
     mac.update(body);
     let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-    expected == signature
+    crate::security::secret_matches(signature, &expected)
 }
 
 /// Top-level webhook request body
