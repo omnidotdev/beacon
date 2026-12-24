@@ -1,12 +1,21 @@
 //! Microsoft Teams webhook handler
 //!
-//! Receives Bot Framework activities from Microsoft Teams
+//! Receives Bot Framework activities from Microsoft Teams. Each delivery
+//! carries a Bot Framework token for this bot's app ID, and the bot replies
+//! to the activity's `serviceUrl` with its own access token, so an activity
+//! is only taken when the token is good, names that same `serviceUrl`, and
+//! the URL is a Bot Framework host
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
-use serde::Serialize;
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
+use serde::{Deserialize, Serialize};
 
+use super::bearer::{KeySource, Verifier};
 use crate::api::ApiState;
 use crate::channels::TeamsActivity;
 use crate::context::ContextBuilder;
@@ -18,12 +27,108 @@ pub struct WebhookResponse {
     pub ok: bool,
 }
 
+/// Where Bot Framework publishes the keys it signs deliveries with
+pub const METADATA_URL: &str = "https://login.botframework.com/v1/.well-known/openidconfiguration";
+
+/// The issuer of the tokens on Bot Framework deliveries
+pub const ISSUER: &str = "https://api.botframework.com";
+
+/// Hosts Bot Framework sends from and takes replies at, by suffix (the
+/// public cloud and the US government clouds)
+const SERVICE_HOST_SUFFIXES: &[&str] = &[
+    ".botframework.com",
+    ".botframework.us",
+    ".botframework.azure.us",
+    ".teams.microsoft.com",
+    ".teams.microsoft.us",
+];
+
+/// The Teams service host, which no suffix above covers
+const TEAMS_SERVICE_HOST: &str = "smba.trafficmanager.net";
+
+/// A verifier for deliveries to the bot with app ID `app_id`
+#[must_use]
+pub fn verifier(app_id: &str) -> Verifier {
+    Verifier::new(
+        KeySource::Metadata(METADATA_URL.to_string()),
+        &[ISSUER],
+        app_id,
+    )
+}
+
+/// The claims of a delivery token this handler reads
+#[derive(Deserialize)]
+struct DeliveryClaims {
+    /// The `serviceUrl` the token was issued for
+    #[serde(alias = "serviceUrl")]
+    serviceurl: Option<String>,
+}
+
+/// Whether replies may go to `url`: HTTPS on a Bot Framework host
+#[must_use]
+pub fn official_service_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && (host == TEAMS_SERVICE_HOST
+            || SERVICE_HOST_SUFFIXES
+                .iter()
+                .any(|suffix| host.ends_with(suffix)))
+}
+
+/// Whether two service URLs are the same, ignoring case and a trailing slash
+fn same_service_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// Check a delivery before anything in it is acted on
+///
+/// # Errors
+///
+/// Returns the status to refuse the delivery with
+async fn authorize(
+    state: &ApiState,
+    headers: &HeaderMap,
+    activity: &TeamsActivity,
+) -> Result<(), StatusCode> {
+    let Some(verifier) = &state.webhook_auth.teams else {
+        tracing::warn!("Teams delivery refused: TEAMS_CLIENT_ID not set");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let claims: DeliveryClaims = verifier.verify(headers).await.map_err(|refusal| {
+        tracing::warn!(reason = %refusal, "Teams delivery refused");
+        refusal.status()
+    })?;
+    let trusted = match (
+        activity.service_url.as_deref(),
+        claims.serviceurl.as_deref(),
+    ) {
+        (Some(url), Some(claimed)) => same_service_url(url, claimed) && official_service_url(url),
+        _ => false,
+    };
+    if !trusted {
+        tracing::warn!("Teams delivery refused: serviceUrl is not the signed Bot Framework one");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
 /// Handle incoming Teams Bot Framework activity
 #[allow(clippy::too_many_lines)]
 pub async fn handle_activity(
     State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
     Json(activity): Json<TeamsActivity>,
 ) -> (StatusCode, Json<WebhookResponse>) {
+    if let Err(status) = authorize(&state, &headers, &activity).await {
+        return (status, Json(WebhookResponse { ok: false }));
+    }
+
     tracing::debug!(
         activity_type = %activity.activity_type,
         id = ?activity.id,
@@ -190,4 +295,43 @@ pub async fn handle_activity(
     }
 
     (StatusCode::OK, Json(WebhookResponse { ok: true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_only_go_to_bot_framework_hosts_over_https() {
+        for url in [
+            "https://smba.trafficmanager.net/amer/",
+            "https://smba.trafficmanager.net/teams",
+            "https://europe.webchat.botframework.com/",
+            "https://smba.infra.gov.teams.microsoft.us/",
+        ] {
+            assert!(official_service_url(url), "{url}");
+        }
+        for url in [
+            "http://smba.trafficmanager.net/amer/",
+            "https://evil.example/",
+            "https://botframework.com.evil.example/",
+            "https://evilbotframework.com/",
+            "https://smba.trafficmanager.net.evil.example/",
+            "not a url",
+        ] {
+            assert!(!official_service_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn service_urls_match_without_case_or_trailing_slash() {
+        assert!(same_service_url(
+            "https://smba.trafficmanager.net/amer/",
+            "https://SMBA.trafficmanager.net/amer"
+        ));
+        assert!(!same_service_url(
+            "https://smba.trafficmanager.net/amer/",
+            "https://smba.trafficmanager.net/emea/"
+        ));
+    }
 }

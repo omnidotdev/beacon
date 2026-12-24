@@ -1,12 +1,19 @@
 //! Google Chat webhook handler
 //!
-//! Receives events from Google Chat via Pub/Sub or HTTP push
+//! Receives events from Google Chat via HTTP push. Google signs each one
+//! with a bearer token for the audience set in the Chat app's settings, and
+//! an event is only taken when that token checks out
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
-use serde::Serialize;
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
+use serde::{Deserialize, Serialize};
 
+use super::bearer::{KeySource, Refusal, Verifier};
 use crate::api::ApiState;
 use crate::channels::GoogleChatEvent;
 use crate::context::ContextBuilder;
@@ -20,12 +27,129 @@ pub struct WebhookResponse {
     pub text: Option<String>,
 }
 
+/// The account Google Chat signs deliveries as
+pub const CHAT_ISSUER: &str = "chat@system.gserviceaccount.com";
+
+/// The keys Google Chat signs project-number tokens with
+const CHAT_KEYS: &str =
+    "https://www.googleapis.com/service_accounts/v1/jwk/chat@system.gserviceaccount.com";
+
+/// The keys Google signs ID tokens with
+const GOOGLE_KEYS: &str = "https://www.googleapis.com/oauth2/v3/certs";
+
+/// The issuers of Google ID tokens
+const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
+
+/// Checks the bearer token on a Google Chat delivery
+///
+/// With the project number as audience, Google Chat signs the token itself,
+/// as [`CHAT_ISSUER`]. With the endpoint URL as audience, the token is a
+/// Google ID token, and it must be for [`CHAT_ISSUER`]'s verified email
+#[derive(Debug)]
+pub struct ChatAuth {
+    verifier: Verifier,
+    id_token: bool,
+}
+
+/// The claims of a Google ID token this handler reads
+#[derive(Deserialize)]
+struct IdTokenClaims {
+    email: Option<String>,
+    email_verified: Option<bool>,
+}
+
+impl ChatAuth {
+    /// Checks for deliveries signed for `audience`: a project number, or the
+    /// endpoint URL (anything starting with `https://` or `http://`)
+    #[must_use]
+    pub fn new(audience: &str) -> Self {
+        let audience = audience.trim();
+        if is_url(audience) {
+            Self {
+                verifier: Verifier::new(
+                    KeySource::Jwks(GOOGLE_KEYS.to_string()),
+                    GOOGLE_ISSUERS,
+                    audience,
+                ),
+                id_token: true,
+            }
+        } else {
+            Self {
+                verifier: Verifier::new(
+                    KeySource::Jwks(CHAT_KEYS.to_string()),
+                    &[CHAT_ISSUER],
+                    audience,
+                ),
+                id_token: false,
+            }
+        }
+    }
+
+    /// Check the delivery's bearer token
+    ///
+    /// # Errors
+    ///
+    /// Returns why the delivery was refused
+    pub async fn check(&self, headers: &HeaderMap) -> Result<(), Refusal> {
+        if !self.id_token {
+            return self
+                .verifier
+                .verify::<serde_json::Value>(headers)
+                .await
+                .map(drop);
+        }
+        let claims: IdTokenClaims = self.verifier.verify(headers).await?;
+        if claims.email.as_deref() == Some(CHAT_ISSUER) && claims.email_verified == Some(true) {
+            Ok(())
+        } else {
+            Err(Refusal::Invalid(
+                "ID token is not Google Chat's".to_string(),
+            ))
+        }
+    }
+}
+
+fn is_url(audience: &str) -> bool {
+    audience.starts_with("https://") || audience.starts_with("http://")
+}
+
+#[cfg(test)]
+impl ChatAuth {
+    /// Checks for `audience` that hold the test key instead of Google's
+    #[must_use]
+    pub fn with_test_key(audience: &str) -> Self {
+        let id_token = is_url(audience);
+        let issuers: &[&str] = if id_token {
+            GOOGLE_ISSUERS
+        } else {
+            &[CHAT_ISSUER]
+        };
+        Self {
+            verifier: Verifier::with_test_key(issuers, audience),
+            id_token,
+        }
+    }
+}
+
 /// Handle incoming Google Chat event
 #[allow(clippy::too_many_lines)]
 pub async fn handle_event(
     State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
     Json(event): Json<GoogleChatEvent>,
 ) -> (StatusCode, Json<WebhookResponse>) {
+    let Some(auth) = &state.webhook_auth.google_chat else {
+        tracing::warn!("Google Chat delivery refused: GOOGLE_CHAT_AUDIENCE not set");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(WebhookResponse { text: None }),
+        );
+    };
+    if let Err(refusal) = auth.check(&headers).await {
+        tracing::warn!(reason = %refusal, "Google Chat delivery refused");
+        return (refusal.status(), Json(WebhookResponse { text: None }));
+    }
+
     tracing::debug!(
         event_type = %event.event_type,
         "received Google Chat event"
@@ -189,4 +313,61 @@ pub async fn handle_event(
             text: Some(response),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::webhooks::bearer::test_keys::{at, sign};
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_project_number_audience_takes_tokens_google_chat_signed() {
+        let auth = ChatAuth::with_test_key("123456789");
+        let good = sign(&serde_json::json!({
+            "iss": CHAT_ISSUER, "aud": "123456789", "exp": at(600),
+        }));
+        assert!(auth.check(&bearer(&good)).await.is_ok());
+
+        let other_project = sign(&serde_json::json!({
+            "iss": CHAT_ISSUER, "aud": "987654321", "exp": at(600),
+        }));
+        assert!(auth.check(&bearer(&other_project)).await.is_err());
+
+        let not_chat = sign(&serde_json::json!({
+            "iss": "someone@example.iam.gserviceaccount.com", "aud": "123456789", "exp": at(600),
+        }));
+        assert!(auth.check(&bearer(&not_chat)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_audience_takes_only_google_chats_id_tokens() {
+        let url = "https://beacon.example.com/api/webhooks/google-chat";
+        let auth = ChatAuth::with_test_key(url);
+        let token = |email: &str, verified: bool| {
+            sign(&serde_json::json!({
+                "iss": "https://accounts.google.com", "aud": url, "exp": at(600),
+                "email": email, "email_verified": verified,
+            }))
+        };
+        assert!(auth.check(&bearer(&token(CHAT_ISSUER, true))).await.is_ok());
+        assert!(
+            auth.check(&bearer(&token(CHAT_ISSUER, false)))
+                .await
+                .is_err()
+        );
+        assert!(
+            auth.check(&bearer(&token("someone@example.com", true)))
+                .await
+                .is_err()
+        );
+    }
 }

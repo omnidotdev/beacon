@@ -16,7 +16,8 @@ use std::net::IpAddr;
 
 use axum::extract::{Request, State};
 use axum::http::{
-    HeaderMap, HeaderValue, Method, StatusCode, header::HOST, header::ORIGIN, request::Parts,
+    HeaderMap, HeaderValue, Method, StatusCode, Uri, header::HOST, header::ORIGIN, request::Parts,
+    uri::Authority,
 };
 use axum::middleware::Next;
 use axum::response::Response;
@@ -162,8 +163,10 @@ pub async fn origin_guard(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    // Webhooks come from other services, which check their own secret or
-    // signature, whatever origin they claim
+    // Webhooks come from other services, not pages, and each verifies its
+    // sender itself. A page cannot forge one either: every webhook takes a
+    // JSON body, and a cross-site JSON request needs a CORS preflight, which
+    // only the whitelisted origins pass
     let webhook = req.uri().path().starts_with("/api/webhooks/");
     if !reads
         && !webhook
@@ -202,11 +205,30 @@ fn same_origin(headers: &HeaderMap, hosts: &[String]) -> bool {
     };
     let name = host_name(host);
     let fixed = name.parse::<IpAddr>().is_ok() || name == "localhost" || hosts.contains(&name);
-    fixed
-        && origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"))
-            .is_some_and(|authority| authority.eq_ignore_ascii_case(host.trim()))
+    if !fixed {
+        return false;
+    }
+    let (Ok(origin), Ok(host)) = (
+        origin.trim().parse::<Uri>(),
+        host.trim().parse::<Authority>(),
+    ) else {
+        return false;
+    };
+    let default_port = match origin.scheme_str() {
+        Some("http") => 80,
+        Some("https") => 443,
+        _ => return false,
+    };
+    let origin_port = origin.port_u16().unwrap_or(default_port);
+    // A `Host` without a port reached the default port of the scheme the page
+    // used, so the page's port must be that default too
+    let port_matches = host
+        .port_u16()
+        .map_or(origin_port == default_port, |port| port == origin_port);
+    origin
+        .host()
+        .is_some_and(|origin_host| host_name(origin_host) == name)
+        && port_matches
 }
 
 /// A header value for a log line, cut short so a long one cannot flood logs
@@ -229,22 +251,37 @@ fn shown(value: Option<&HeaderValue>) -> String {
 /// host of `BEACON_PUBLIC_URL` (`public_url`), lowercase and without ports.
 /// A tunnel or proxy that forwards a public name to a gateway on 127.0.0.1
 /// needs that name here
+///
+/// An entry may be a bare name, a `host:port`, or a URL. One that names no
+/// host is skipped with a warning
 #[must_use]
 pub fn allowed_hosts(env: Option<&str>, public_url: Option<&str>) -> Vec<String> {
-    let public = public_url
-        .and_then(|url| url.trim().parse::<axum::http::Uri>().ok())
-        .and_then(|uri| uri.host().map(str::to_string));
-    let mut hosts: Vec<String> = env
-        .unwrap_or_default()
-        .split(',')
-        .map(str::to_string)
-        .chain(public)
-        .map(|host| host_name(&host))
-        .filter(|host| !host.is_empty())
-        .collect();
+    let public = public_url.and_then(uri_host);
+    let mut hosts: Vec<String> = Vec::new();
+    for entry in env.unwrap_or_default().split(',').map(str::trim) {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(host) = uri_host(entry) {
+            hosts.push(host);
+        } else {
+            tracing::warn!(
+                entry = %shown(HeaderValue::from_str(entry).ok().as_ref()),
+                "BEACON_ALLOWED_HOSTS entry names no host, skipped"
+            );
+        }
+    }
+    hosts.extend(public);
     hosts.sort();
     hosts.dedup();
     hosts
+}
+
+/// The host name a URL, `host:port` or bare name gives, normalized
+fn uri_host(value: &str) -> Option<String> {
+    let uri = value.trim().parse::<Uri>().ok()?;
+    let host = host_name(uri.host()?);
+    (!host.is_empty()).then_some(host)
 }
 
 /// The host name in a `Host` value, without its port, lowercase
@@ -460,6 +497,15 @@ mod tests {
         assert!(allowed_hosts(None, None).is_empty());
         assert!(allowed_hosts(Some(""), Some("not a url")).is_empty());
 
+        // URLs give their host, and entries with none are skipped
+        assert_eq!(
+            allowed_hosts(
+                Some("https://Tunnel.Example.com/, http://[2001:db8::1]:8080, /path, https://"),
+                None
+            ),
+            ["2001:db8::1", "tunnel.example.com"]
+        );
+
         let whitelist = HostWhitelist::new("127.0.0.1", &hosts);
         assert!(whitelist.allows("beacon.example.com"));
         assert!(whitelist.allows("BEACON.example.com:443"));
@@ -502,6 +548,34 @@ mod tests {
             &headers("http://rebound.example:18790", "rebound.example:18790"),
             &hosts
         ));
+        // A `Host` without a port matches only the page scheme's default port
+        assert!(same_origin(
+            &headers("http://beacon.example.com", "beacon.example.com"),
+            &hosts
+        ));
+        assert!(!same_origin(
+            &headers("https://beacon.example.com:8443", "beacon.example.com"),
+            &hosts
+        ));
+        // An explicit port matches the page's effective one
+        assert!(same_origin(
+            &headers("https://beacon.example.com", "beacon.example.com:443"),
+            &hosts
+        ));
+        assert!(!same_origin(
+            &headers("https://beacon.example.com", "beacon.example.com:80"),
+            &hosts
+        ));
+        assert!(same_origin(
+            &headers("http://[::1]:18790", "[::1]:18790"),
+            &[]
+        ));
+        // Only web pages count
+        assert!(!same_origin(
+            &headers("ftp://192.0.2.10:18790", "192.0.2.10:18790"),
+            &[]
+        ));
+        assert!(!same_origin(&headers("null", "192.0.2.10:18790"), &[]));
     }
 
     #[test]

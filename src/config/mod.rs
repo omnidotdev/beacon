@@ -308,6 +308,10 @@ pub struct ApiKeys {
 
     /// Google Chat service account JSON file path
     pub google_chat_service_account: Option<std::path::PathBuf>,
+
+    /// The audience Google Chat signs deliveries for: the project number, or
+    /// the endpoint URL when the app's authentication audience is set to it
+    pub google_chat_audience: Option<String>,
 }
 
 /// Skills system configuration
@@ -580,6 +584,22 @@ pub struct SyncConfig {
     pub interval_secs: u64,
 }
 
+/// The Telegram webhook secret: `TELEGRAM_WEBHOOK_SECRET` (`env`) when set,
+/// else one made at boot
+///
+/// The gateway registers its own webhook with Telegram at boot, passing this
+/// secret, so one made here works with no setup. Gateways that share a bot
+/// need the same secret, so they must set it
+#[must_use]
+pub fn telegram_webhook_secret(env: Option<&str>) -> String {
+    use rand::Rng;
+    if let Some(secret) = env.map(str::trim).filter(|secret| !secret.is_empty()) {
+        return secret.to_string();
+    }
+    let bytes: [u8; 32] = rand::thread_rng().r#gen();
+    hex::encode(bytes)
+}
+
 /// Return the XDG cache directory for persona files, creating it if needed
 ///
 /// Uses `~/.cache/omni/beacon/personas/` on Linux
@@ -683,6 +703,9 @@ impl Config {
             google_chat_service_account: std::env::var("GOOGLE_CHAT_SERVICE_ACCOUNT")
                 .ok()
                 .map(std::path::PathBuf::from),
+            google_chat_audience: std::env::var("GOOGLE_CHAT_AUDIENCE")
+                .ok()
+                .filter(|audience| !audience.trim().is_empty()),
         };
 
         // API server config (env > toml > default)
@@ -1176,7 +1199,9 @@ impl Config {
             if let Ok(emoji) = std::env::var("TELEGRAM_DONE_REACTION") {
                 tg.done_reaction = emoji;
             }
-            tg.webhook_secret = std::env::var("TELEGRAM_WEBHOOK_SECRET").ok();
+            tg.webhook_secret = Some(telegram_webhook_secret(
+                std::env::var("TELEGRAM_WEBHOOK_SECRET").ok().as_deref(),
+            ));
             tg.streaming_mode = std::env::var("TELEGRAM_STREAMING_MODE")
                 .map(|s| StreamingMode::from_str(&s))
                 .unwrap_or_default();
@@ -1658,5 +1683,18 @@ impl Config {
         })
         .join()
         .map_err(|_| Error::Config("persona fetch thread panicked".to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod telegram_secret_tests {
+    use super::telegram_webhook_secret;
+
+    #[test]
+    fn a_set_secret_is_kept_and_a_missing_one_is_made() {
+        assert_eq!(telegram_webhook_secret(Some(" s3cret ")), "s3cret");
+        let made = telegram_webhook_secret(None);
+        assert_eq!(made.len(), 64);
+        assert_ne!(made, telegram_webhook_secret(Some("")));
     }
 }

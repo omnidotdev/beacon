@@ -918,6 +918,7 @@ dependencies = [
  "mini-moka",
  "minimp3",
  "notify",
+ "openssl",
  "pdf-extract",
  "rand 0.8.8",
  "regex",

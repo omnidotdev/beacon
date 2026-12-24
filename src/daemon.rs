@@ -702,6 +702,10 @@ impl Daemon {
         .host(self.config.api_server.host.clone())
         .cors_origins(self.config.api_server.cors_origins.clone())
         .allowed_hosts(self.config.api_server.allowed_hosts.clone())
+        .webhook_auth(crate::api::webhooks::WebhookAuth::new(
+            self.config.api_keys.teams_client_id.as_deref(),
+            self.config.api_keys.google_chat_audience.as_deref(),
+        ))
         .persona_knowledge(all_knowledge.clone())
         .max_context_tokens(self.config.persona.memory.max_context_tokens)
         .knowledge_cache_dir(self.config.knowledge_cache_dir.clone())
