@@ -687,7 +687,10 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .or(fc.server.port)
                 .unwrap_or(18790),
-            api_key: std::env::var("BEACON_API_KEY").ok(),
+            // A blank key counts as unset, never as a key that matches blank
+            api_key: std::env::var("BEACON_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty()),
             host: crate::api::exposure::configured_host(
                 std::env::var("BEACON_API_HOST").ok(),
                 fc.server.host.as_deref(),

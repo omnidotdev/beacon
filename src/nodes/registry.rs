@@ -13,8 +13,26 @@ use super::types::{InvokeResult, NodeRegistration, NodeSession};
 pub const MAX_NODES: usize = 32;
 
 /// Most nodes connected at once from one address, so one client cannot
-/// take every slot
+/// take every slot. IPv6 addresses count by /64, the block one host or
+/// network usually holds
 pub const MAX_NODES_PER_ADDRESS: usize = 8;
+
+/// The address that counts toward [`MAX_NODES_PER_ADDRESS`] for `ip`: an
+/// IPv4 address itself (also when mapped into IPv6), an IPv6 address's /64
+#[must_use]
+pub fn address_group(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || {
+                IpAddr::V6(std::net::Ipv6Addr::from(
+                    u128::from(v6) & !u128::from(u64::MAX),
+                ))
+            },
+            IpAddr::V4,
+        ),
+    }
+}
 
 /// Why a registration was refused
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +59,8 @@ pub struct Registered {
 /// The connection behind a registered node
 #[derive(Debug)]
 struct Connection {
-    remote_ip: Option<IpAddr>,
+    /// The [`address_group`] the node connected from
+    address: Option<IpAddr>,
     supersede: oneshot::Sender<()>,
 }
 
@@ -50,8 +69,9 @@ struct Connection {
 pub struct NodeRegistry {
     nodes: HashMap<String, NodeSession>,
     connections: HashMap<String, Connection>,
-    /// Pending invocation responses keyed by correlation ID
-    pending: HashMap<String, oneshot::Sender<InvokeResult>>,
+    /// Pending invocation responses keyed by correlation ID, with the node
+    /// each one waits on
+    pending: HashMap<String, (String, oneshot::Sender<InvokeResult>)>,
 }
 
 impl Default for NodeRegistry {
@@ -95,11 +115,12 @@ impl NodeRegistry {
         if self.nodes.keys().filter(|id| others(id)).count() >= MAX_NODES {
             return Err(Refused::Full);
         }
-        if let Some(ip) = remote_ip {
+        let address = remote_ip.map(address_group);
+        if let Some(address) = address {
             let from_address = self
                 .connections
                 .iter()
-                .filter(|(id, connection)| others(id) && connection.remote_ip == Some(ip))
+                .filter(|(id, connection)| others(id) && connection.address == Some(address))
                 .count();
             if from_address >= MAX_NODES_PER_ADDRESS {
                 return Err(Refused::AddressFull);
@@ -109,19 +130,14 @@ impl NodeRegistry {
         if let Some(old) = &replaced
             && let Some(connection) = self.connections.remove(old)
         {
-            self.nodes.remove(old);
+            self.unregister(old);
             let _ = connection.supersede.send(());
         }
 
         let (supersede, superseded) = oneshot::channel();
         let node_id = self.register(registration);
-        self.connections.insert(
-            node_id.clone(),
-            Connection {
-                remote_ip,
-                supersede,
-            },
-        );
+        self.connections
+            .insert(node_id.clone(), Connection { address, supersede });
         Ok(Registered {
             node_id,
             replaced,
@@ -146,9 +162,12 @@ impl NodeRegistry {
         node_id
     }
 
-    /// Unregister a node, cleaning up any pending invocations
+    /// Unregister a node. Its pending invocations are dropped, so whoever
+    /// waits on one learns the node is gone instead of waiting out the
+    /// timeout
     pub fn unregister(&mut self, node_id: &str) -> Option<NodeSession> {
         self.connections.remove(node_id);
+        self.pending.retain(|_, (node, _)| node != node_id);
         self.nodes.remove(node_id)
     }
 
@@ -197,18 +216,32 @@ impl NodeRegistry {
 
         let correlation_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(correlation_id.clone(), tx);
+        self.pending
+            .insert(correlation_id.clone(), (node_id.to_string(), tx));
 
         Ok((correlation_id, rx))
     }
 
-    /// Handle a response from a node for a pending invocation
+    /// Handle a response from `node_id` for a pending invocation
     ///
-    /// Returns true if the correlation ID was found and resolved
-    pub fn handle_response(&mut self, correlation_id: &str, result: InvokeResult) -> bool {
+    /// Returns true if the correlation ID was found, was sent to `node_id`,
+    /// and resolved. A node cannot answer another node's invocation
+    pub fn handle_response(
+        &mut self,
+        node_id: &str,
+        correlation_id: &str,
+        result: InvokeResult,
+    ) -> bool {
+        if self
+            .pending
+            .get(correlation_id)
+            .is_none_or(|(node, _)| node != node_id)
+        {
+            return false;
+        }
         self.pending
             .remove(correlation_id)
-            .is_some_and(|tx| tx.send(result).is_ok())
+            .is_some_and(|(_, tx)| tx.send(result).is_ok())
     }
 
     /// Number of connected nodes
@@ -392,9 +425,58 @@ mod tests {
             error: None,
         };
 
-        assert!(registry.handle_response(&corr_id, result));
+        let other = registry.register(from_device("other"));
+        assert!(!registry.handle_response(&other, &corr_id, result.clone()));
+        assert!(registry.handle_response(&node_id, &corr_id, result));
 
         let received = rx.try_recv().unwrap();
         assert!(received.ok);
+    }
+
+    #[test]
+    fn unregistering_a_node_drops_its_pending_invocations() {
+        let mut registry = NodeRegistry::new();
+        let node_id = registry.register(sample_registration());
+        let other = registry.register(from_device("other"));
+        let (_, mut gone) = registry.prepare_invoke(&node_id).unwrap();
+        let (_, mut kept) = registry.prepare_invoke(&other).unwrap();
+
+        registry.unregister(&node_id);
+        assert!(matches!(
+            gone.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            kept.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn ipv6_peers_count_by_their_64() {
+        let host = |last: u16| IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, last]);
+        assert_eq!(address_group(host(1)), address_group(host(2)));
+        assert_ne!(
+            address_group(host(1)),
+            address_group(IpAddr::from([0x2001, 0xdb8, 0, 2, 0, 0, 0, 1]))
+        );
+        let mapped = IpAddr::from(std::net::Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+        assert_eq!(address_group(mapped), IpAddr::from([192, 0, 2, 1]));
+
+        let mut registry = NodeRegistry::new();
+        for n in 0..MAX_NODES_PER_ADDRESS {
+            let ip = Some(host(u16::try_from(n).unwrap()));
+            assert!(
+                registry
+                    .try_register(from_device(&format!("d{n}")), ip)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            registry
+                .try_register(from_device("one-more"), Some(host(999)))
+                .err(),
+            Some(Refused::AddressFull)
+        );
     }
 }

@@ -367,7 +367,8 @@ impl ApiServerBuilder {
     /// Set the API key for admin endpoints
     #[must_use]
     pub fn api_key(mut self, key: Option<String>) -> Self {
-        self.api_key = key;
+        // A blank key counts as unset
+        self.api_key = key.filter(|key| !key.trim().is_empty());
         self
     }
 
@@ -856,6 +857,14 @@ impl ApiServer {
             tracing::info!(path = %static_dir.display(), "serving static files");
         }
 
+        // Keyed gateway guard: a self-hosted gateway with a key needs it on
+        // every route but health, webhooks and static files (no-op in cloud
+        // mode and without a key)
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            self.state.clone(),
+            auth::keyed_gateway_guard,
+        ));
+
         // Cloud route guard: fail closed on every route a multi-user gateway
         // must not expose (no-op when self-hosted)
         let router = router.layer(axum::middleware::from_fn_with_state(
@@ -885,12 +894,51 @@ impl ApiServer {
             rate_limit::rate_limit_middleware,
         ));
 
-        // Cross-origin requests only from the app's origins, so a page on
-        // another site cannot call the API (the sockets check the origin
-        // on upgrade)
-        let cors = exposure::cors_layer(self.state.cors_origins.clone());
+        self.browser_guards(router)
+            .layer(TraceLayer::new_for_http())
+    }
 
-        router.layer(cors).layer(TraceLayer::new_for_http())
+    /// Wrap `router` in the checks that limit what a page in a browser can
+    /// do (see [`exposure`]): origin, host name on loopback, and CORS
+    fn browser_guards(&self, router: Router) -> Router {
+        // A page on another site may not change anything, even with a
+        // request CORS lets through unasked
+        let origins: Option<Arc<[String]>> = self.state.cors_origins.clone().map(Into::into);
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            origins,
+            exposure::origin_guard,
+        ));
+
+        // On loopback, answer only the gateway's own names, so a page cannot
+        // reach it through a domain name rebound to 127.0.0.1
+        let listen = self.listen_host();
+        let router = if exposure::is_loopback(&listen) {
+            router.layer(axum::middleware::from_fn_with_state(
+                Arc::<str>::from(listen),
+                exposure::loopback_host_guard,
+            ))
+        } else {
+            router
+        };
+
+        // Cross-origin requests only from the app's origins, so a page on
+        // another site cannot read the API's answers (the sockets check the
+        // origin on upgrade)
+        router.layer(exposure::cors_layer(self.state.cors_origins.clone()))
+    }
+
+    /// Whether the gateway checks who is calling
+    ///
+    /// It does with an API key (which the keyed gateway guard requires
+    /// everywhere) or in cloud mode. Sign-in tokens are only required in
+    /// cloud mode, so a JWKS cache alone guards nothing
+    fn guarded(&self) -> bool {
+        self.state.cloud_mode || self.state.api_key.is_some()
+    }
+
+    /// The host the API listens on (see [`exposure::listen_host`])
+    fn listen_host(&self) -> String {
+        exposure::listen_host(self.host.as_deref(), self.guarded())
     }
 
     /// Run the API server
@@ -908,11 +956,8 @@ impl ApiServer {
             }
         }
 
-        // Guarded: the gateway checks who is calling. Sign-in tokens are
-        // only required in cloud mode, so a JWKS cache alone guards nothing
-        let guarded = self.state.cloud_mode || self.state.api_key.is_some();
-        let host = exposure::listen_host(self.host.as_deref(), guarded);
-        if exposure::exposed_unguarded(&host, guarded) {
+        let host = self.listen_host();
+        if exposure::exposed_unguarded(&host, self.guarded()) {
             tracing::warn!(
                 host = %host,
                 "API listens beyond this machine with no API key: anyone who can reach it \
@@ -1068,12 +1113,228 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_and_the_node_socket_stay_open() {
-        let router = server_router(Some("test-api-key")).await;
+    async fn pairing_and_the_node_socket_are_open_on_a_keyless_gateway() {
+        let router = server_router(None).await;
         for (method, path) in [("GET", "/api/pair/gateway"), ("GET", "/ws/node")] {
             let open = status(&router, method, path, None).await;
             assert!(!refused(open), "{method} {path}: {open}");
         }
+    }
+
+    /// Routes a keyed self-hosted gateway refuses without its key, one per
+    /// kind (none of them is an operator route on a keyless gateway)
+    const KEYED_ROUTES: &[(&str, &str)] = &[
+        ("POST", "/api/voice/transcribe"),
+        ("POST", "/api/voice/synthesize"),
+        ("GET", "/api/voice/capabilities"),
+        ("POST", "/api/personas/orin/activate"),
+        ("GET", "/api/personas"),
+        ("GET", "/api/persona"),
+        ("GET", "/api/status"),
+        ("GET", "/api/pair/gateway"),
+        ("GET", "/api/providers"),
+        ("GET", "/api/conversations"),
+        ("GET", "/api/skills"),
+        ("GET", "/api/personas/marketplace"),
+        ("GET", "/api/not-a-route"),
+        ("GET", "/ws/node"),
+    ];
+
+    #[tokio::test]
+    async fn a_keyed_gateway_needs_its_key_everywhere_by_default() {
+        let router = server_router(Some("test-api-key")).await;
+        for (method, path) in KEYED_ROUTES {
+            for key in [None, Some("wrong")] {
+                assert_eq!(
+                    status(&router, method, path, key).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} {key:?}"
+                );
+            }
+            let with_key = status(&router, method, path, Some("test-api-key")).await;
+            assert!(!refused(with_key), "{method} {path}: {with_key}");
+        }
+        // Health checks and signature-checked webhooks stay open
+        assert_eq!(
+            status(&router, "GET", "/health", None).await,
+            StatusCode::OK
+        );
+        let webhook = status(&router, "POST", "/api/webhooks/vortex", None).await;
+        assert_ne!(webhook, StatusCode::UNAUTHORIZED, "webhook: {webhook}");
+    }
+
+    #[tokio::test]
+    async fn a_keyed_gateway_lets_the_chat_socket_send_its_key_first() {
+        // The upgrade goes ahead without a header; the socket then wants the
+        // key in its first frame (see `the_chat_socket_needs_the_key`)
+        let router = server_router(Some("test-api-key")).await;
+        let upgrade = status(&router, "GET", "/ws/chat/some-chat", None).await;
+        assert_ne!(upgrade, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The type of the first frame a keyed gateway's chat socket sends back
+    /// after `first` (sent when given), opened with `header` as its bearer
+    async fn chat_socket_reply(
+        addr: std::net::SocketAddr,
+        header: Option<&str>,
+        first: Option<serde_json::Value>,
+    ) -> String {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let mut request = format!("ws://{addr}/ws/chat/some-chat")
+            .into_client_request()
+            .unwrap();
+        if let Some(key) = header {
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        if let Some(first) = first {
+            socket
+                .send(Message::Text(first.to_string().into()))
+                .await
+                .unwrap();
+        }
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .expect("the socket answers")
+                .expect("the socket stays open")
+                .unwrap();
+            if let Message::Text(text) = frame {
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let kind = frame["type"].as_str().unwrap().to_string();
+                return if kind == "error" {
+                    format!("error:{}", frame["code"].as_str().unwrap())
+                } else {
+                    kind
+                };
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chat_socket_needs_the_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server_router(Some("test-api-key")).await;
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let auth = |token: &str| serde_json::json!({ "type": "auth", "token": token });
+        let chat = serde_json::json!({ "type": "chat", "content": "hi" });
+        assert_eq!(
+            chat_socket_reply(addr, None, Some(chat)).await,
+            "error:auth_required"
+        );
+        assert_eq!(
+            chat_socket_reply(addr, None, Some(auth("wrong"))).await,
+            "error:auth_required"
+        );
+        assert_eq!(
+            chat_socket_reply(addr, None, Some(auth("test-api-key"))).await,
+            "connected"
+        );
+        assert_eq!(
+            chat_socket_reply(addr, Some("test-api-key"), None).await,
+            "connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_key_counts_as_no_key() {
+        let router = server_router(Some("  ")).await;
+        assert_eq!(
+            status(&router, "GET", "/api/admin/sessions", Some("  ")).await,
+            StatusCode::FORBIDDEN
+        );
+        let open = status(&router, "GET", "/api/personas", None).await;
+        assert!(!refused(open), "{open}");
+    }
+
+    /// The status of a `method` request to `path` with these `headers`
+    async fn status_with(
+        router: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> StatusCode {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_page_on_another_site_cannot_change_anything() {
+        let router = server_router(None).await;
+        for (method, path) in [
+            ("POST", "/api/personas/marketplace/install"),
+            ("DELETE", "/api/personas/marketplace/some-persona"),
+            ("POST", "/api/personas/orin/activate"),
+            ("POST", "/api/voice/synthesize"),
+        ] {
+            assert_eq!(
+                status_with(&router, method, path, &[("origin", "https://evil.example")]).await,
+                StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+            for origin in ["https://beacon.omni.dev", "http://localhost:3000"] {
+                let allowed = status_with(&router, method, path, &[("origin", origin)]).await;
+                assert_ne!(allowed, StatusCode::FORBIDDEN, "{method} {path} {origin}");
+            }
+            let native = status_with(&router, method, path, &[]).await;
+            assert_ne!(native, StatusCode::FORBIDDEN, "{method} {path} native");
+        }
+        // Reads stay subject to CORS alone
+        let read = status_with(
+            &router,
+            "GET",
+            "/api/personas",
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+        assert_ne!(read, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_gateway_answers_only_its_own_host_names() {
+        let router = server_router(None).await;
+        for host in ["evil.example", "evil.example:18790", "192.0.2.10:18790"] {
+            assert_eq!(
+                status_with(&router, "GET", "/api/personas", &[("host", host)]).await,
+                StatusCode::FORBIDDEN,
+                "{host}"
+            );
+        }
+        for host in ["localhost:18790", "127.0.0.1:18790", "[::1]:18790"] {
+            let ok = status_with(&router, "GET", "/api/personas", &[("host", host)]).await;
+            assert_ne!(ok, StatusCode::FORBIDDEN, "{host}");
+        }
+
+        // A gateway listening on every interface answers any name
+        let keyed = server_router(Some("test-api-key")).await;
+        let any = status_with(
+            &keyed,
+            "GET",
+            "/api/personas",
+            &[
+                ("host", "gateway.example"),
+                ("authorization", "Bearer test-api-key"),
+            ],
+        )
+        .await;
+        assert_ne!(any, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1099,8 +1360,8 @@ mod tests {
             let with_key = status(&keyed, method, path, Some("test-api-key")).await;
             assert!(!refused(with_key), "{method} {path}: {with_key}");
         }
-        // Browsing the marketplace stays open
-        let list = status(&keyed, "GET", "/api/personas/marketplace", None).await;
+        // Browsing the marketplace stays open without a key
+        let list = status(&keyless, "GET", "/api/personas/marketplace", None).await;
         assert!(!refused(list), "list: {list}");
     }
 

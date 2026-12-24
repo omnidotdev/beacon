@@ -308,7 +308,7 @@ async fn handle_node_socket(
                                 error,
                             } => {
                                 let result = InvokeResult { ok, payload, error };
-                                let resolved = registry.lock().await.handle_response(&correlation_id, result);
+                                let resolved = registry.lock().await.handle_response(&node_id, &correlation_id, result);
                                 if !resolved {
                                     tracing::warn!(
                                         correlation_id = %correlation_id,

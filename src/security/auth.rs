@@ -313,14 +313,16 @@ fn generate_nonce(length: usize) -> String {
 ///
 /// Both sides are hashed first, so the comparison takes the same time
 /// whatever their lengths and leaks nothing about where they differ. Use
-/// it for every API key, token, webhook secret and signature check
+/// it for every API key, token, webhook secret and signature check. An
+/// empty `expected` secret matches nothing
 #[must_use]
 pub fn secret_matches(provided: &str, expected: &str) -> bool {
     use sha2::{Digest, Sha256};
-    constant_time_eq(
-        &Sha256::digest(provided.as_bytes()),
-        &Sha256::digest(expected.as_bytes()),
-    )
+    !expected.is_empty()
+        && constant_time_eq(
+            &Sha256::digest(provided.as_bytes()),
+            &Sha256::digest(expected.as_bytes()),
+        )
 }
 
 /// Constant-time byte comparison to prevent timing attacks (it returns
@@ -347,7 +349,9 @@ mod tests {
         for wrong in ["", "test-api-ke", "test-api-key!", "TEST-API-KEY", "x"] {
             assert!(!secret_matches(wrong, "test-api-key"), "{wrong:?}");
         }
-        assert!(secret_matches("", ""));
+        // An empty secret is never a secret
+        assert!(!secret_matches("", ""));
+        assert!(!secret_matches("anything", ""));
     }
 
     /// Fail on the plain comparisons the secret checks used before

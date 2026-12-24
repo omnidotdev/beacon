@@ -2,13 +2,23 @@
 //!
 //! A self-hosted gateway with no API key serves whoever reaches it (sign-in
 //! tokens are only required in cloud mode), so it listens on loopback only
-//! unless told otherwise. Browsers get answers only from the Beacon app and
-//! localhost: a page on another site can neither call the API nor open its
-//! sockets
+//! unless told otherwise. What a page in the user's browser can do is
+//! limited by origin: CORS lets only the whitelisted origins (the Beacon app
+//! and localhost by default) read responses, a request that carries any
+//! other `Origin` is refused unless it is a `GET`, `HEAD` or `OPTIONS`, and
+//! so is a socket upgrade from one. A gateway on loopback also refuses any
+//! `Host` but its own loopback names, so a page cannot reach it through a
+//! rebound domain name. Clients outside a browser send no `Origin` and are
+//! not limited by any of this
 
 use std::net::IpAddr;
 
-use axum::http::{HeaderMap, HeaderValue, header::ORIGIN, request::Parts};
+use axum::extract::{Request, State};
+use axum::http::{
+    HeaderMap, HeaderValue, Method, StatusCode, header::HOST, header::ORIGIN, request::Parts,
+};
+use axum::middleware::Next;
+use axum::response::Response;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 /// Loopback, where an unguarded gateway listens by default
@@ -41,10 +51,11 @@ pub fn configured_host(env: Option<String>, file: Option<&str>) -> Option<String
 /// the defaults apply
 #[must_use]
 pub fn configured_origins(env: Option<&str>, file: Option<&[String]>) -> Option<Vec<String>> {
+    // Browsers send origins lowercase with no trailing slash
     let clean = |origins: Vec<String>| {
         let origins: Vec<String> = origins
             .into_iter()
-            .map(|origin| origin.trim().to_string())
+            .map(|origin| origin.trim().trim_end_matches('/').to_ascii_lowercase())
             .filter(|origin| !origin.is_empty())
             .collect();
         (!origins.is_empty()).then_some(origins)
@@ -128,6 +139,83 @@ pub fn socket_origin_allowed(configured: Option<&[String]>, headers: &HeaderMap)
     })
 }
 
+/// Refuse a request from a disallowed origin that may change something
+///
+/// That is any method but `GET`, `HEAD` and `OPTIONS` with an `Origin` that
+/// is not allowed. CORS only hides the response, and a browser sends a
+/// simple cross-site `POST` without asking first, so this stops it from
+/// acting at all
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` for such a request
+pub async fn origin_guard(
+    State(origins): State<Option<std::sync::Arc<[String]>>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !reads && !socket_origin_allowed(origins.as_deref(), req.headers()) {
+        tracing::debug!(path = %req.uri().path(), "refused a request from a disallowed origin");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
+/// The host name in a `Host` value, without its port, lowercase
+fn host_name(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if let Some(v6) = host.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or_default().to_string();
+    }
+    // A bare IPv6 address has several colons and no port
+    if host.matches(':').count() > 1 {
+        return host;
+    }
+    host.split(':').next().unwrap_or_default().to_string()
+}
+
+/// Whether a request naming `host` may reach a gateway that listens on the
+/// loopback address `listen`: `localhost`, `127.0.0.1` and `::1` on any
+/// port, and `listen` itself
+#[must_use]
+pub fn loopback_host_allowed(listen: &str, host: &str) -> bool {
+    let name = host_name(host);
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1") || name == host_name(listen)
+}
+
+/// Refuse a request for any host name but the gateway's own loopback names
+///
+/// See [`loopback_host_allowed`]. A page that rebinds its domain name to
+/// 127.0.0.1 reaches the gateway under that name, so this stops it. Only
+/// applied when the gateway listens on loopback; a request with no `Host`
+/// (which no browser sends) goes ahead
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` for such a request
+pub async fn loopback_host_guard(
+    State(listen): State<std::sync::Arc<str>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            req.uri()
+                .authority()
+                .map(|authority| authority.as_str().to_string())
+        });
+    if host.is_some_and(|host| !loopback_host_allowed(&listen, &host)) {
+        tracing::debug!(path = %req.uri().path(), "refused a request for another host name");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
 /// The CORS layer for `configured` origins; `*` among them allows any
 pub fn cors_layer(configured: Option<Vec<String>>) -> CorsLayer {
     let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any);
@@ -201,6 +289,48 @@ mod tests {
         assert!(!origin_allowed(Some(&configured), "http://localhost:3000"));
         let any = vec!["*".to_string()];
         assert!(origin_allowed(Some(&any), "https://anything.example"));
+    }
+
+    #[test]
+    fn configured_origins_are_lowercase_with_no_trailing_slash() {
+        assert_eq!(
+            configured_origins(
+                Some("https://Beacon.Example.com/, http://LOCALHOST:3000"),
+                None
+            ),
+            Some(vec![
+                "https://beacon.example.com".to_string(),
+                "http://localhost:3000".to_string()
+            ])
+        );
+        let file = vec!["https://Home.Example/".to_string()];
+        assert_eq!(
+            configured_origins(None, Some(&file)),
+            Some(vec!["https://home.example".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_loopback_gateway_answers_only_its_own_names() {
+        for host in [
+            "localhost",
+            "localhost:18790",
+            "127.0.0.1:18790",
+            "[::1]:18790",
+            "[::1]",
+            "LOCALHOST:3000",
+        ] {
+            assert!(loopback_host_allowed("127.0.0.1", host), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:18790",
+            "127.0.0.1.evil.example",
+            "192.0.2.10:18790",
+        ] {
+            assert!(!loopback_host_allowed("127.0.0.1", host), "{host}");
+        }
+        assert!(loopback_host_allowed("127.0.0.2", "127.0.0.2:18790"));
     }
 
     #[test]

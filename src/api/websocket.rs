@@ -189,6 +189,7 @@ async fn ws_upgrade(
     State(state): State<Arc<ApiState>>,
     Path(session_id): Path<String>,
     headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> axum::response::Response {
     // Browsers do not apply CORS to sockets, so a page on another site
@@ -200,9 +201,14 @@ async fn ws_upgrade(
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
     };
+    // The keyed gateway guard marks an upgrade that sent the key in its
+    // header; otherwise a keyed gateway wants it in the first frame
+    let holds_key = extensions
+        .get::<super::auth::AuthIdentity>()
+        .is_some_and(|identity| identity.method == super::auth::AuthMethod::ApiKey);
     // The token comes in the first frame, never the URL (URLs land in proxy
     // and server logs), so a query string is ignored
-    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, holds_key))
 }
 
 /// How long a client has to send its `auth` frame after connecting
@@ -237,7 +243,12 @@ async fn first_frame(receiver: &mut futures::stream::SplitStream<WebSocket>) -> 
 
 /// Handle WebSocket connection
 #[allow(clippy::too_many_lines)]
-async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<ApiState>,
+    session_id: String,
+    holds_key: bool,
+) {
     let (mut sender, mut receiver) = socket.split();
 
     let feedback = Arc::new(FeedbackManager::new());
@@ -245,8 +256,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     // The client sends its token in its first frame (never in the URL). A
     // gateway that cannot check tokens takes whatever comes first as an
     // ordinary message
+    // A keyed self-hosted gateway needs its key, in the upgrade's header or
+    // as the first frame's token
+    let key_required = !state.cloud_mode && state.api_key.is_some() && !holds_key;
     let mut pending_first: Option<String> = None;
-    let token = if state.jwt_cache.is_none() {
+    let token = if state.jwt_cache.is_none() && !key_required {
         None
     } else {
         match first_frame(&mut receiver).await {
@@ -255,9 +269,30 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
                 pending_first = Some(text);
                 None
             }
-            FirstFrame::Gone if state.cloud_mode => return,
+            FirstFrame::Gone if state.cloud_mode || key_required => return,
             FirstFrame::Gone => None,
         }
+    };
+    let token = if key_required {
+        let sent_key = token
+            .as_deref()
+            .zip(state.api_key.as_deref())
+            .is_some_and(|(token, key)| crate::security::secret_matches(token, key));
+        if !sent_key {
+            tracing::warn!(session_id = %session_id, "keyed gateway: rejecting a socket without the key");
+            let error = WsOutgoing::Error {
+                code: "auth_required".to_string(),
+                message: "This gateway needs its API key.".to_string(),
+            };
+            if let Ok(msg) = serde_json::to_string(&error) {
+                let _ = sender.send(Message::Text(msg.into())).await;
+            }
+            return;
+        }
+        // The key is not a sign-in token, so it never reaches the JWT check
+        None
+    } else {
+        token
     };
 
     tracing::info!(session_id = %session_id, "WebSocket connected");

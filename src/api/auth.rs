@@ -239,6 +239,52 @@ pub async fn cloud_route_guard(
     Err(StatusCode::UNAUTHORIZED)
 }
 
+/// Whether a keyed self-hosted gateway serves `path` without the key: the
+/// health checks, signature-verified webhooks, and the web UI's static files
+fn open_on_a_keyed_gateway(method: &Method, path: &str) -> bool {
+    matches!(path, "/health" | "/ready")
+        || under(path, "/api/webhooks")
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && !(under(path, "/api") || under(path, "/ws")))
+}
+
+/// Keyed gateway guard: on a self-hosted gateway with `BEACON_API_KEY` set,
+/// require the key on every route but [`open_on_a_keyed_gateway`] ones
+///
+/// Routes default to deny, so one added later is locked too. A matching key
+/// marks the request as the operator's. The chat socket may instead send the
+/// key as its first frame's token, so a browser can open it; its handler
+/// checks that. No-op in cloud mode (see [`cloud_route_guard`]) and on a
+/// gateway with no key
+///
+/// # Errors
+///
+/// Returns `401 Unauthorized` when the request lacks the key
+pub async fn keyed_gateway_guard(
+    State(state): State<Arc<ApiState>>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Some(expected) = state.api_key.as_deref().filter(|_| !state.cloud_mode) else {
+        return Ok(next.run(req).await);
+    };
+    if open_on_a_keyed_gateway(req.method(), req.uri().path()) {
+        return Ok(next.run(req).await);
+    }
+    if extract_bearer(&req).is_some_and(|key| secret_matches(key, expected)) {
+        req.extensions_mut().insert(AuthIdentity {
+            user_id: "api-key".to_string(),
+            method: AuthMethod::ApiKey,
+        });
+        return Ok(next.run(req).await);
+    }
+    if under(req.uri().path(), "/ws/chat") {
+        return Ok(next.run(req).await);
+    }
+    tracing::debug!(path = %req.uri().path(), "keyed gateway refused a request without the key");
+    Err(StatusCode::UNAUTHORIZED)
+}
+
 /// Middleware to verify API key (admin endpoints)
 ///
 /// # Errors
