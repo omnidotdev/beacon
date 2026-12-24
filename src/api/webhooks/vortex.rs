@@ -48,6 +48,10 @@ pub struct AgentRunPayload {
     /// Optional persona override (defaults to `state.persona_id`)
     #[serde(default)]
     pub persona_id: Option<String>,
+    /// The configured agent to run as: its persona, skills, model and MCP
+    /// servers (defaults to the daemon's own)
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// Channel to deliver agent results to
@@ -394,10 +398,22 @@ async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::
 pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate::Result<()> {
     let payload: AgentRunPayload = serde_json::from_value(callback.payload.clone())
         .map_err(|e| crate::Error::Config(format!("invalid agent_run payload: {e}")))?;
+    run_agent_job(state, payload).await
+}
 
+/// Run one scheduled agent turn and deliver its answer. Vortex callbacks and
+/// the local scheduler both run jobs here, so they check, bill and deliver
+/// the same way
+///
+/// # Errors
+///
+/// Returns error if the delivery would reach another user, the agent is not
+/// configured, or the run fails
+pub async fn run_agent_job(state: &ApiState, payload: AgentRunPayload) -> crate::Result<()> {
     tracing::info!(
         user_id = %payload.user_id,
         channel = %payload.channel,
+        agent = payload.agent.as_deref().unwrap_or("default"),
         "processing agent_run action"
     );
 
@@ -405,23 +421,21 @@ pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> cr
     // spent on the run
     let delivery_channel = check_delivery(&payload)?;
 
+    // An unknown agent is refused before anything is spent on the run
+    let scope = JobScope::resolve(state, &payload)?;
+    let agent = scope.agent;
+    let persona_id = scope.persona_id;
+
     // Find or create user
     let user = state.user_repo.find_or_create(&payload.user_id).await?;
 
-    // Resolve persona
-    let persona_id = payload.persona_id.as_deref().unwrap_or(&state.persona_id);
-    let system_prompt = state.persona_system_prompt.clone().unwrap_or_default();
-
     // Find or create session for this channel: the run's context comes
     // from its history
-    let session = state
-        .session_repo
-        .find_or_create(&user.id, &payload.channel, &payload.channel_id, persona_id)
-        .await?;
+    let session = scope.session(state, &user.id, &payload).await?;
 
     // Build context with memory
     let context_config =
-        crate::api::ApiServer::context_config(persona_id, state.persona_system_prompt.clone());
+        crate::api::ApiServer::context_config(persona_id, scope.persona_system_prompt);
     let context_builder = ContextBuilder::new(context_config);
     let built_context = context_builder
         .build_with_memory(
@@ -449,7 +463,10 @@ pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> cr
             .map_err(|e| crate::Error::Agent(format!("managed AI unavailable: {e:?}")))?;
         (Some(managed.client), managed.default_model)
     } else {
-        (None, state.llm_model.clone())
+        let model = agent
+            .and_then(|a| a.model_override.clone())
+            .unwrap_or_else(|| state.llm_model.clone());
+        (None, model)
     };
 
     let memory_ai = crate::api::managed::memory_ai_for(
@@ -471,7 +488,7 @@ pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> cr
     let saved_memories = crate::tools::memory::SavedMemories::default();
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
-        system_prompt,
+        system_prompt: scope.system_prompt,
         model,
         max_tokens: state.llm_max_tokens,
         max_iterations,
@@ -486,6 +503,8 @@ pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> cr
         memory_ai,
         attachments: None,
         billed,
+        mcp_servers: agent.and_then(|a| a.mcp_servers.clone()),
+        cron_caller: None,
     };
 
     let (result, answered) = run_scheduled_turn(state, agent_config, &payload.user_id).await?;
@@ -509,6 +528,77 @@ pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> cr
 
     // Deliver result to the specified channel
     deliver_agent_result(state, delivery_channel, &payload.channel_id, &result).await
+}
+
+/// Who a scheduled run runs as: the configured agent it names, if any, and
+/// the persona and prompt that follow from it
+struct JobScope<'a> {
+    agent: Option<&'a crate::agent::AgentConfig>,
+    persona_id: &'a str,
+    persona_system_prompt: Option<String>,
+    system_prompt: String,
+}
+
+impl<'a> JobScope<'a> {
+    /// The agent's own persona and skills, else the payload's persona, else
+    /// the daemon's. An agent that is not configured is refused
+    fn resolve(state: &'a ApiState, payload: &'a AgentRunPayload) -> crate::Result<Self> {
+        let agent = match payload.agent.as_deref() {
+            Some(id) => Some(
+                state
+                    .agent_scopes
+                    .agent(id)
+                    .ok_or_else(|| crate::Error::Config(format!("unknown agent: {id}")))?,
+            ),
+            None => None,
+        };
+
+        let Some(scoped) = agent.and_then(|a| state.agent_scopes.prompt(a.id.as_str())) else {
+            return Ok(Self {
+                agent,
+                persona_id: payload.persona_id.as_deref().unwrap_or(&state.persona_id),
+                persona_system_prompt: state.persona_system_prompt.clone(),
+                system_prompt: state.persona_system_prompt.clone().unwrap_or_default(),
+            });
+        };
+
+        Ok(Self {
+            agent,
+            persona_id: &scoped.persona_id,
+            persona_system_prompt: scoped.persona_system_prompt.clone(),
+            system_prompt: scoped.system_prompt.clone(),
+        })
+    }
+
+    /// The run's session on its channel: the agent's own when it names one
+    async fn session(
+        &self,
+        state: &ApiState,
+        user_id: &str,
+        payload: &AgentRunPayload,
+    ) -> crate::Result<crate::db::Session> {
+        let (channel, channel_id) = (payload.channel.as_str(), payload.channel_id.as_str());
+        match self.agent {
+            Some(agent) => {
+                state
+                    .session_repo
+                    .find_or_create_with_agent(
+                        user_id,
+                        channel,
+                        channel_id,
+                        self.persona_id,
+                        agent.id.as_str(),
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .session_repo
+                    .find_or_create(user_id, channel, channel_id, self.persona_id)
+                    .await
+            }
+        }
+    }
 }
 
 /// Run a scheduled turn, returning what to deliver and whether it is an
@@ -760,6 +850,7 @@ mod tests {
             channel_id: channel_id.to_string(),
             max_iterations: None,
             persona_id: None,
+            agent: None,
         }
     }
 

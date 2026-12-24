@@ -192,6 +192,7 @@ fn build_state(
         condenser: None,
         reranker: None,
         mcp_manager: None,
+        agent_scopes: std::sync::Arc::default(),
         sandbox_config: None,
         usage_repo: None,
         adapter_registry: Arc::new(beacon_gateway::agent::AdapterRegistry::new()),
@@ -228,6 +229,8 @@ async fn run(
         memory_ai: None,
         attachments: None,
         billed: None,
+        mcp_servers: None,
+        cron_caller: None,
     };
     let result = run_agent_turn(&state, config).await;
     let stored = state
@@ -470,6 +473,8 @@ async fn run_billed(
         memory_ai: None,
         attachments: None,
         billed: Some(BillingEntity::organization("ws-1")),
+        mcp_servers: None,
+        cron_caller: None,
     };
     let result = run_agent_turn(&state, config).await;
     state

@@ -78,6 +78,9 @@ pub struct AgentFileConfig {
     pub model_override: Option<String>,
     /// Optional skill filter (allowlist)
     pub skill_filter: Option<Vec<String>>,
+    /// MCP servers (by `[[mcp_servers]]` name) whose tools this agent may
+    /// use. Unset gives the agent every server's tools
+    pub mcp_servers: Option<Vec<String>>,
     /// Optional DM policy override ("open", "pairing", "allowlist")
     pub dm_policy_override: Option<String>,
     /// Channels this agent is enabled for

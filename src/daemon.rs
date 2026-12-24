@@ -134,6 +134,7 @@ impl Daemon {
         crate::events::init_publisher(crate::events::EventsConfig::from_env());
 
         // Initialize cron tools (Vortex if configured, otherwise local scheduler)
+        let mut local_cron_rx: Option<mpsc::UnboundedReceiver<crate::cron::CronJob>> = None;
         let cron_tools: Arc<crate::tools::BuiltinCronTools> = if let Some(ref vortex_url) =
             self.config.api_server.vortex_url
         {
@@ -155,9 +156,14 @@ impl Daemon {
         } else {
             tracing::info!("Vortex not configured, using local cron scheduler");
             let scheduler = Arc::new(crate::cron::LocalScheduler::new());
-            scheduler.start(|job| {
-                tracing::info!(job_id = %job.id, schedule = %job.schedule, "local cron job fired");
+            // Fired jobs queue until the API state exists to run them on
+            let (fired_tx, fired_rx) = mpsc::unbounded_channel();
+            scheduler.start(move |job| {
+                if fired_tx.send(job).is_err() {
+                    tracing::warn!("local cron job fired after its runner stopped");
+                }
             });
+            local_cron_rx = Some(fired_rx);
             Arc::new(crate::tools::BuiltinCronTools::new(
                 crate::tools::CronTools::local(scheduler),
             ))
@@ -309,6 +315,13 @@ impl Daemon {
             self.config.persona.system_prompt().unwrap_or_default(),
             &enabled_skills,
         );
+        // Each agent's own persona, skills and MCP servers, for channel turns
+        let agent_scopes = Arc::new(crate::agent::AgentScopes::build(
+            &agent_registry,
+            &self.config.persona,
+            &enabled_skills,
+            mcp_manager.clone(),
+        ));
         let model_id = self.config.llm_model.clone();
 
         // Initialize BYOK key resolver if Gatekeeper or Synapse API is configured
@@ -696,6 +709,7 @@ impl Daemon {
         if let Some(ref mcp) = mcp_manager {
             api_builder = api_builder.mcp_manager(Arc::clone(mcp));
         }
+        api_builder = api_builder.agent_scopes(Arc::clone(&agent_scopes));
 
         if let Some(provisioner) = key_provisioner {
             api_builder = api_builder.key_provisioner(provisioner);
@@ -767,6 +781,17 @@ impl Daemon {
             .harness(Arc::clone(&adapter_registry), harness_session_repo.clone());
 
         let api_server = api_builder.build();
+
+        // Run local cron jobs as they fire, one at a time, on the API state
+        if let Some(mut fired_rx) = local_cron_rx {
+            let state = api_server.state();
+            tokio::spawn(async move {
+                while let Some(job) = fired_rx.recv().await {
+                    crate::cron::run_fired_job(&state, job).await;
+                }
+            });
+        }
+
         let _api_handle = api_server.spawn();
         tracing::info!(port = self.config.api_server.port, "API server started");
 
@@ -835,6 +860,7 @@ impl Daemon {
                 Arc::clone(&routing_engine),
                 Arc::clone(&adapter_registry),
                 harness_session_repo.clone(),
+                Arc::clone(&agent_scopes),
             )
             .await;
         } else {
@@ -852,6 +878,7 @@ impl Daemon {
                 Arc::clone(&tool_policy),
                 &mut shutdown_rx,
                 plugin_manager,
+                agent_scopes.mcp_manager().cloned(),
             )
             .await?;
         } else {
@@ -888,6 +915,7 @@ impl Daemon {
         routing_engine: Arc<crate::routing::RoutingEngine>,
         adapter_registry: Arc<crate::agent::AdapterRegistry>,
         harness_session_repo: crate::agent::HarnessSessionRepo,
+        agent_scopes: Arc<crate::agent::AgentScopes>,
     ) {
         let persona_id = self.config.persona.id().to_string();
         let persona_system_prompt = self.config.persona.system_prompt().map(String::from);
@@ -923,6 +951,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "discord",
@@ -950,6 +979,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -986,6 +1016,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "slack",
@@ -1013,6 +1044,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1053,6 +1085,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "whatsapp",
@@ -1080,6 +1113,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1122,6 +1156,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "signal",
@@ -1149,6 +1184,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1185,6 +1221,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "irc",
@@ -1212,6 +1249,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1249,6 +1287,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "gmail",
@@ -1276,6 +1315,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1313,6 +1353,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "twilio",
@@ -1340,6 +1381,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1377,6 +1419,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "feishu",
@@ -1404,6 +1447,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1440,6 +1484,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "line",
@@ -1467,6 +1512,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1509,6 +1555,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "imessage",
@@ -1536,6 +1583,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1580,6 +1628,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "matrix",
@@ -1607,6 +1656,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1653,6 +1703,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "teams",
@@ -1680,6 +1731,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1717,6 +1769,7 @@ impl Daemon {
                 let routing = Arc::clone(&routing_engine);
                 let adapters = Arc::clone(&adapter_registry);
                 let harness_sessions = harness_session_repo.clone();
+                let scopes = Arc::clone(&agent_scopes);
                 tokio::spawn(async move {
                     handle_channel_messages(
                         "google_chat",
@@ -1744,6 +1797,7 @@ impl Daemon {
                         routing,
                         adapters,
                         harness_sessions,
+                        scopes,
                     )
                     .await;
                 });
@@ -1776,6 +1830,7 @@ impl Daemon {
             let routing = Arc::clone(&routing_engine);
             let adapters = Arc::clone(&adapter_registry);
             let harness_sessions = harness_session_repo.clone();
+            let scopes = Arc::clone(&agent_scopes);
             let tg_config = self.config.telegram.clone();
             tokio::spawn(async move {
                 handle_channel_messages(
@@ -1804,6 +1859,7 @@ impl Daemon {
                     routing,
                     adapters,
                     harness_sessions,
+                    scopes,
                 )
                 .await;
             });
@@ -1821,6 +1877,7 @@ impl Daemon {
         tool_policy: Arc<crate::tools::ToolPolicy>,
         shutdown_rx: &mut mpsc::Receiver<()>,
         plugin_manager: crate::api::plugins::SharedPluginManager,
+        mcp_manager: Option<Arc<crate::mcp::McpServerManager>>,
     ) -> Result<()> {
         // Voice uses Full profile — tool_policy checked at handler level
         let _ = &tool_policy;
@@ -1873,6 +1930,7 @@ impl Daemon {
                         tts_speed,
                         voice_context.as_deref(),
                         &plugin_manager,
+                        mcp_manager.as_ref(),
                     ).await {
                         tracing::error!(error = %e, "voice processing error");
                     }
@@ -1901,6 +1959,7 @@ impl Daemon {
         tts_speed: f64,
         voice_context: Option<&str>,
         plugin_manager: &crate::api::plugins::SharedPluginManager,
+        mcp_manager: Option<&Arc<crate::mcp::McpServerManager>>,
     ) -> Result<()> {
         let samples = capture.take_buffer();
 
@@ -1942,6 +2001,7 @@ impl Daemon {
                                 &command,
                                 voice_context,
                                 plugin_manager,
+                                mcp_manager,
                             )
                             .await?;
                         }
@@ -1969,6 +2029,7 @@ impl Daemon {
                         &result.text,
                         voice_context,
                         plugin_manager,
+                        mcp_manager,
                     )
                     .await?;
                 }
@@ -2161,6 +2222,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
     routing_engine: Arc<crate::routing::RoutingEngine>,
     adapter_registry: Arc<crate::agent::AdapterRegistry>,
     harness_session_repo: crate::agent::HarnessSessionRepo,
+    agent_scopes: Arc<crate::agent::AgentScopes>,
 ) {
     let exec_tool = Arc::new(crate::tools::BuiltinExecTool::default());
     let browser_tools = Arc::new(crate::tools::BuiltinBrowserTools::new());
@@ -2250,6 +2312,16 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         let resolved_agent = routing_agent_override
             .unwrap_or_else(|| binding_router.resolve(channel_name, Some(&msg.sender_id)));
         let agent_config = agent_registry.get(resolved_agent.as_str());
+        // The agent's own persona and skills, else the daemon's defaults
+        let agent_prompt = agent_scopes.prompt(resolved_agent.as_str());
+        let turn_persona_id = agent_prompt.map_or(persona_id.as_str(), |p| p.persona_id.as_str());
+        let turn_persona_system_prompt = agent_prompt.map_or_else(
+            || persona_system_prompt.clone(),
+            |p| p.persona_system_prompt.clone(),
+        );
+        let turn_system_prompt =
+            agent_prompt.map_or(system_prompt.as_str(), |p| p.system_prompt.as_str());
+        let mcp_whitelist = agent_config.and_then(|a| a.mcp_servers.clone());
         let effective_model = agent_config
             .and_then(|a| a.model_override.as_deref())
             .unwrap_or(&model_id);
@@ -2266,7 +2338,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                 &user.id,
                 channel_name,
                 &msg.channel_id,
-                &persona_id,
+                turn_persona_id,
                 resolved_agent.as_str(),
             )
             .await
@@ -2384,9 +2456,9 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         let context_config = ContextConfig {
             max_messages: 20,
             max_tokens: 4000,
-            persona_id: persona_id.clone(),
+            persona_id: turn_persona_id.to_string(),
             max_memories: 10,
-            persona_system_prompt: persona_system_prompt.clone(),
+            persona_system_prompt: turn_persona_system_prompt,
         };
         let context_builder = ContextBuilder::new(context_config);
         let mut built_context = context_builder
@@ -2597,12 +2669,23 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                 plugin_manager.clone(),
             )
             .with_exec_tool(Arc::clone(&exec_tool))
-            .with_browser_tools(Arc::clone(&browser_tools));
+            .with_browser_tools(Arc::clone(&browser_tools))
+            .with_optional_mcp_manager(agent_scopes.mcp_manager())
+            .with_mcp_server_whitelist(mcp_whitelist.clone());
+            // An agent that names its MCP servers is granted their tools on
+            // top of the channel's tool profile, which only knows built-ins
+            let granted_mcp = if mcp_whitelist.is_some() {
+                executor.mcp_tool_names().await
+            } else {
+                std::collections::HashSet::new()
+            };
             executor.list_tools().await.ok().map(|tools| {
                 let filtered: Vec<_> = tools
                     .into_iter()
                     .filter(|t| {
-                        tool_policy.is_allowed(channel_name, &normalize_tool_name(&t.function.name))
+                        granted_mcp.contains(&t.function.name)
+                            || tool_policy
+                                .is_allowed(channel_name, &normalize_tool_name(&t.function.name))
                     })
                     .collect();
                 let names: Vec<&str> = filtered.iter().map(|t| t.function.name.as_str()).collect();
@@ -2633,7 +2716,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         // Process with Synapse (multi-turn tool loop)
         let response = {
             let mut llm_messages = vec![
-                synapse_client::Message::system(&system_prompt),
+                synapse_client::Message::system(turn_system_prompt),
                 synapse_client::Message::user(&augmented_prompt),
             ];
             let mut final_response = String::new();
@@ -2645,7 +2728,10 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
                 plugin_manager.clone(),
             )
             .with_exec_tool(Arc::clone(&exec_tool))
-            .with_browser_tools(Arc::clone(&browser_tools));
+            .with_browser_tools(Arc::clone(&browser_tools))
+            .with_optional_mcp_manager(agent_scopes.mcp_manager())
+            .with_mcp_server_whitelist(mcp_whitelist.clone())
+            .with_offered_tools(tools.iter().flatten().map(|t| t.function.name.clone()));
             let mut loop_detector = crate::tools::LoopDetector::default();
 
             for _turn in 0..10 {
@@ -3061,6 +3147,7 @@ async fn handle_voice_command(
     command: &str,
     voice_context: Option<&str>,
     plugin_manager: &crate::api::plugins::SharedPluginManager,
+    mcp_manager: Option<&Arc<crate::mcp::McpServerManager>>,
 ) -> Result<()> {
     tracing::info!(command, "processing voice command");
 
@@ -3079,7 +3166,8 @@ async fn handle_voice_command(
         let executor =
             crate::tools::executor::ToolExecutor::new(Arc::clone(synapse), plugin_manager.clone())
                 .with_exec_tool(Arc::clone(&exec_tool))
-                .with_browser_tools(Arc::clone(&browser_tools));
+                .with_browser_tools(Arc::clone(&browser_tools))
+                .with_optional_mcp_manager(mcp_manager);
         executor.list_tools().await.ok()
     };
 
@@ -3092,7 +3180,8 @@ async fn handle_voice_command(
     let executor =
         crate::tools::executor::ToolExecutor::new(Arc::clone(synapse), plugin_manager.clone())
             .with_exec_tool(exec_tool)
-            .with_browser_tools(browser_tools);
+            .with_browser_tools(browser_tools)
+            .with_optional_mcp_manager(mcp_manager);
 
     for _turn in 0..10 {
         let request = synapse_client::ChatRequest {

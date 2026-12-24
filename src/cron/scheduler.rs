@@ -35,12 +35,26 @@ pub struct CronJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CronAction {
-    /// Send a prompt to an agent on a channel
+    /// Run a prompt as a headless agent turn and deliver the answer to a
+    /// channel
     AgentPrompt {
         /// Prompt text
         prompt: String,
-        /// Target channel
+        /// Delivery channel (`telegram`, `discord`, `slack`, `ws_push`)
         channel: String,
+        /// The chat on `channel` the answer goes to
+        #[serde(default)]
+        channel_id: Option<String>,
+        /// The user the run acts for and bills, taken from the caller when
+        /// the job is scheduled. A job without one never runs
+        #[serde(default)]
+        user_id: Option<String>,
+        /// The configured agent to run as (`None`: the daemon's defaults)
+        #[serde(default)]
+        agent: Option<String>,
+        /// Tool-loop cap for the run (clamped like a Vortex `agent_run`)
+        #[serde(default)]
+        max_iterations: Option<u32>,
     },
     /// Send an HTTP webhook
     Webhook {
@@ -306,6 +320,10 @@ mod tests {
                 CronAction::AgentPrompt {
                     prompt: "Good morning!".to_string(),
                     channel: "general".to_string(),
+                    channel_id: None,
+                    user_id: None,
+                    agent: None,
+                    max_iterations: None,
                 },
                 Some("Morning greeting".to_string()),
                 None,
@@ -318,6 +336,18 @@ mod tests {
         let found = found.unwrap();
         assert_eq!(found.id, job.id);
         assert_eq!(found.schedule, "0 9 * * MON");
+    }
+
+    #[test]
+    fn an_agent_prompt_saved_before_agents_still_loads() {
+        let action: CronAction = serde_json::from_str(
+            r#"{"type":"agent_prompt","prompt":"Good morning!","channel":"telegram"}"#,
+        )
+        .unwrap();
+        let CronAction::AgentPrompt { user_id, agent, .. } = action else {
+            panic!("expected an agent prompt");
+        };
+        assert!(user_id.is_none() && agent.is_none());
     }
 
     #[tokio::test]

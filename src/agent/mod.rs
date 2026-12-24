@@ -5,6 +5,7 @@ pub mod binding;
 pub mod harness;
 pub mod registry;
 pub mod runner;
+pub mod scope;
 
 pub use binding::{AgentBinding, BindingRouter};
 pub use harness::{
@@ -13,3 +14,4 @@ pub use harness::{
 };
 pub use registry::{AgentConfig, AgentId, AgentRegistry};
 pub use runner::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
+pub use scope::{AgentScopes, ScopedPrompt};

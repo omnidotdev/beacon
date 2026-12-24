@@ -883,7 +883,8 @@ async fn handle_chat_message(
             Arc::clone(&synapse),
             state.plugin_manager.clone(),
         )
-        .with_exec_tool(Arc::new(crate::tools::BuiltinExecTool::default()));
+        .with_exec_tool(Arc::new(crate::tools::BuiltinExecTool::default()))
+        .with_optional_mcp_manager(state.mcp_manager.as_ref());
         let result = executor
             .execute(tool_name, arguments)
             .await
@@ -998,6 +999,15 @@ async fn handle_chat_message(
         memory_ai: memory_ai.clone(),
         attachments: (!attachments.is_empty()).then_some(attachments),
         billed,
+        mcp_servers: None,
+        // A self-hosted gateway's web chat can schedule runs that answer back
+        // in this chat; a cloud one leaves scheduling to Vortex-backed
+        // channels
+        cron_caller: (!state.cloud_mode).then(|| crate::tools::CronCaller {
+            user_id: user_id.clone(),
+            channel: "ws_push".to_string(),
+            channel_id: user_id.clone(),
+        }),
     };
 
     // Spawn keepalive heartbeat to prevent proxy timeout during LLM processing.
