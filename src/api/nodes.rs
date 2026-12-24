@@ -49,6 +49,9 @@ struct SocketState {
     origins: Option<Arc<[String]>>,
     /// Host names a same-origin page may open it under
     hosts: Arc<[String]>,
+    /// The key a self-hosted gateway wants from a socket that did not send
+    /// it in the upgrade's header, `None` when it wants none
+    api_key: Option<Arc<str>>,
 }
 
 /// Query parameters for node WebSocket connection
@@ -89,6 +92,12 @@ enum NodeToGateway {
     },
     /// Keepalive ping
     Ping,
+    /// The first frame of a socket that could not send the gateway's key in
+    /// a header (a browser), carrying it instead
+    Auth {
+        #[serde(default)]
+        token: Option<String>,
+    },
 }
 
 /// REST response for listing nodes
@@ -155,10 +164,14 @@ pub fn router(registry: SharedNodeRegistry) -> Router {
 /// Build node WebSocket router; browsers may open it only from `origins`
 /// (the defaults when `None`), or same-origin under one of `hosts`, an IP
 /// address or `localhost`
+///
+/// With `api_key` set, a socket that did not send the key in its upgrade's
+/// header must send it in its first frame
 pub fn ws_router(
     registry: SharedNodeRegistry,
     origins: Option<Vec<String>>,
     hosts: Vec<String>,
+    api_key: Option<String>,
 ) -> Router {
     Router::new()
         .route("/node", get(ws_upgrade))
@@ -166,6 +179,7 @@ pub fn ws_router(
             registry,
             origins: origins.map(Into::into),
             hosts: hosts.into(),
+            api_key: api_key.map(Into::into),
         })
 }
 
@@ -189,7 +203,24 @@ async fn ws_upgrade(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip());
     let device_id = query.0.device_id;
-    ws.on_upgrade(move |socket| handle_node_socket(socket, state.registry, device_id, remote_ip))
+    // The keyed gateway guard marks an upgrade that sent the key in its
+    // header; otherwise the key has to come in the first frame
+    let holds_key = extensions
+        .get::<super::auth::AuthIdentity>()
+        .is_some_and(|identity| identity.method == super::auth::AuthMethod::ApiKey);
+    let required_key = state.api_key.filter(|_| !holds_key);
+    ws.on_upgrade(move |socket| {
+        handle_node_socket(socket, state.registry, device_id, remote_ip, required_key)
+    })
+}
+
+/// Whether the frame `text` is an `auth` frame carrying `key`
+fn auth_frame_holds(text: &str, key: &str) -> bool {
+    matches!(
+        serde_json::from_str::<NodeToGateway>(text),
+        Ok(NodeToGateway::Auth { token: Some(token) })
+            if crate::security::secret_matches(&token, key)
+    )
 }
 
 /// Send `message` to the node, ignoring a closed socket
@@ -223,8 +254,30 @@ async fn handle_node_socket(
     registry: SharedNodeRegistry,
     device_id: Option<String>,
     remote_ip: Option<IpAddr>,
+    required_key: Option<Arc<str>>,
 ) {
     let (mut sender, mut receiver) = socket.split();
+
+    // A keyed gateway's socket opened without the key in its header must
+    // send it first, before anything reaches the registry
+    if let Some(key) = required_key {
+        let first = tokio::time::timeout(REGISTER_TIMEOUT, receiver.next()).await;
+        let sent_key = matches!(
+            &first,
+            Ok(Some(Ok(Message::Text(text)))) if auth_frame_holds(text, &key)
+        );
+        if !sent_key {
+            tracing::warn!(device_id = ?device_id, "keyed gateway: rejecting a node socket without the key");
+            send_error(
+                &mut sender,
+                "auth_required",
+                "This gateway needs its API key.",
+            )
+            .await;
+            let _ = sender.send(Message::Close(None)).await;
+            return;
+        }
+    }
 
     tracing::info!(device_id = ?device_id, "node WebSocket connected, awaiting registration");
 
@@ -236,7 +289,8 @@ async fn handle_node_socket(
             };
             match serde_json::from_str::<NodeToGateway>(&text) {
                 Ok(NodeToGateway::Register(registration)) => return Some(registration),
-                Ok(NodeToGateway::Ping) => {}
+                // An `auth` frame a gateway did not ask for changes nothing
+                Ok(NodeToGateway::Ping | NodeToGateway::Auth { .. }) => {}
                 Ok(NodeToGateway::InvokeResponse { .. }) => {
                     send_error(
                         &mut sender,
@@ -324,7 +378,7 @@ async fn handle_node_socket(
                                     );
                                 }
                             }
-                            NodeToGateway::Ping => {}
+                            NodeToGateway::Ping | NodeToGateway::Auth { .. } => {}
                             NodeToGateway::Register(_) => {
                                 tracing::warn!(node_id = %node_id, "duplicate registration ignored");
                             }
@@ -442,5 +496,23 @@ async fn invoke_node(
             "invocation channel closed unexpectedly",
         )),
         Err(_) => Err(err(StatusCode::GATEWAY_TIMEOUT, "invocation timed out")),
+    }
+}
+
+#[cfg(test)]
+mod auth_frame_tests {
+    use super::auth_frame_holds;
+
+    #[test]
+    fn only_an_auth_frame_with_the_key_counts() {
+        assert!(auth_frame_holds(r#"{"type":"auth","token":"key"}"#, "key"));
+        assert!(!auth_frame_holds(
+            r#"{"type":"auth","token":"wrong"}"#,
+            "key"
+        ));
+        assert!(!auth_frame_holds(r#"{"type":"auth","token":""}"#, "key"));
+        assert!(!auth_frame_holds(r#"{"type":"auth"}"#, "key"));
+        assert!(!auth_frame_holds(r#"{"type":"ping"}"#, "key"));
+        assert!(!auth_frame_holds("not json", "key"));
     }
 }
