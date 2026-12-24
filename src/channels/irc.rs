@@ -10,7 +10,7 @@ use super::{Channel, IncomingMessage, OutgoingMessage};
 use crate::{Error, Result};
 
 /// IRC connection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IrcConfig {
     /// IRC server hostname
     pub server: String,
@@ -25,6 +25,16 @@ pub struct IrcConfig {
     /// Optional server password
     pub password: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(IrcConfig {
+    server,
+    port,
+    nickname,
+    channels,
+    use_tls,
+} secret {
+    password,
+});
 
 /// IRC channel adapter
 pub struct IrcChannel {

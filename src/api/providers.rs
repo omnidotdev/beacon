@@ -70,12 +70,19 @@ pub struct ProvidersResponse {
 }
 
 /// Request body for POST /api/providers/configure
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ConfigureRequest {
     pub provider: String,
     pub api_key: String,
     pub model_preference: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(ConfigureRequest {
+    provider,
+    model_preference,
+} secret {
+    api_key,
+});
 
 /// Response for configure/remove operations
 #[derive(Debug, Serialize)]

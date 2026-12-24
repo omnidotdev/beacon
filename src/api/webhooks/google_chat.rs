@@ -44,11 +44,15 @@ const GOOGLE_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.googl
 ///
 /// With the project number as audience, Google Chat signs the token itself,
 /// as [`CHAT_ISSUER`]. With the endpoint URL as audience, the token is a
-/// Google ID token, and it must be for [`CHAT_ISSUER`]'s verified email
+/// Google ID token, and it must be for [`CHAT_ISSUER`]'s verified email, or
+/// for the Workspace add-on account of the configured project when the
+/// Chat app is built as a Workspace add-on
 #[derive(Debug)]
 pub struct ChatAuth {
     verifier: Verifier,
-    id_token: bool,
+    /// The emails an ID token may be for, empty with a project number
+    /// audience, whose tokens are not ID tokens
+    signers: Vec<String>,
 }
 
 /// The claims of a Google ID token this handler reads
@@ -58,11 +62,37 @@ struct IdTokenClaims {
     email_verified: Option<bool>,
 }
 
+/// The account Google signs a project's Workspace add-on requests as
+fn addon_signer(project_number: &str) -> String {
+    format!("service-{project_number}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com")
+}
+
+/// The signers an endpoint audience takes: Google Chat, and the Workspace
+/// add-on account of `addon_project` when it is a project number
+fn id_token_signers(addon_project: Option<&str>) -> Vec<String> {
+    let mut signers = vec![CHAT_ISSUER.to_string()];
+    match addon_project
+        .map(str::trim)
+        .filter(|number| !number.is_empty())
+    {
+        Some(number) if number.bytes().all(|b| b.is_ascii_digit()) => {
+            signers.push(addon_signer(number));
+        }
+        Some(_) => tracing::warn!(
+            "GOOGLE_CHAT_PROJECT_NUMBER is not a project number, Workspace add-on deliveries refused"
+        ),
+        None => {}
+    }
+    signers
+}
+
 impl ChatAuth {
     /// Checks for deliveries signed for `audience`: a project number, or the
-    /// endpoint URL (anything starting with `https://` or `http://`)
+    /// endpoint URL (anything starting with `https://` or `http://`).
+    /// `addon_project` (`GOOGLE_CHAT_PROJECT_NUMBER`) also lets that
+    /// project's Workspace add-on account sign for an endpoint audience
     #[must_use]
-    pub fn new(audience: &str) -> Self {
+    pub fn new(audience: &str, addon_project: Option<&str>) -> Self {
         let audience = audience.trim();
         if is_url(audience) {
             Self {
@@ -71,7 +101,7 @@ impl ChatAuth {
                     GOOGLE_ISSUERS,
                     audience,
                 ),
-                id_token: true,
+                signers: id_token_signers(addon_project),
             }
         } else {
             Self {
@@ -80,7 +110,7 @@ impl ChatAuth {
                     &[CHAT_ISSUER],
                     audience,
                 ),
-                id_token: false,
+                signers: Vec::new(),
             }
         }
     }
@@ -91,15 +121,19 @@ impl ChatAuth {
     ///
     /// Returns why the delivery was refused
     pub async fn check(&self, headers: &HeaderMap) -> Result<(), Refusal> {
-        if !self.id_token {
+        if self.signers.is_empty() {
             return self
                 .verifier
                 .verify::<serde_json::Value>(headers)
                 .await
                 .map(drop);
         }
-        let claims: IdTokenClaims = self.verifier.verify(headers).await?;
-        if claims.email.as_deref() == Some(CHAT_ISSUER) && claims.email_verified == Some(true) {
+        let claims: IdTokenClaims = self.verifier.verify(headers).await?.claims;
+        let signer = claims
+            .email
+            .as_deref()
+            .is_some_and(|email| self.signers.iter().any(|signer| signer == email));
+        if signer && claims.email_verified == Some(true) {
             Ok(())
         } else {
             Err(Refusal::Invalid(
@@ -117,7 +151,7 @@ fn is_url(audience: &str) -> bool {
 impl ChatAuth {
     /// Checks for `audience` that hold the test key instead of Google's
     #[must_use]
-    pub fn with_test_key(audience: &str) -> Self {
+    pub fn with_test_key(audience: &str, addon_project: Option<&str>) -> Self {
         let id_token = is_url(audience);
         let issuers: &[&str] = if id_token {
             GOOGLE_ISSUERS
@@ -126,7 +160,11 @@ impl ChatAuth {
         };
         Self {
             verifier: Verifier::with_test_key(issuers, audience),
-            id_token,
+            signers: if id_token {
+                id_token_signers(addon_project)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -331,7 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_project_number_audience_takes_tokens_google_chat_signed() {
-        let auth = ChatAuth::with_test_key("123456789");
+        let auth = ChatAuth::with_test_key("123456789", None);
         let good = sign(&serde_json::json!({
             "iss": CHAT_ISSUER, "aud": "123456789", "exp": at(600),
         }));
@@ -351,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_audience_takes_only_google_chats_id_tokens() {
         let url = "https://beacon.example.com/api/webhooks/google-chat";
-        let auth = ChatAuth::with_test_key(url);
+        let auth = ChatAuth::with_test_key(url, Some("123456789"));
         let token = |email: &str, verified: bool| {
             sign(&serde_json::json!({
                 "iss": "https://accounts.google.com", "aud": url, "exp": at(600),
@@ -369,5 +407,26 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // The configured project's Workspace add-on account, and no other's
+        let addon = |project: &str| token(&addon_signer(project), true);
+        assert!(auth.check(&bearer(&addon("123456789"))).await.is_ok());
+        assert!(auth.check(&bearer(&addon("987654321"))).await.is_err());
+        let no_project = ChatAuth::with_test_key(url, None);
+        assert!(
+            no_project
+                .check(&bearer(&addon("123456789")))
+                .await
+                .is_err()
+        );
+        let not_a_number = ChatAuth::with_test_key(url, Some("123*"));
+        assert!(not_a_number.check(&bearer(&addon("123*"))).await.is_err());
+
+        // A token Google Chat signed itself is not an ID token
+        let self_signed = sign(&serde_json::json!({
+            "iss": CHAT_ISSUER, "aud": url, "exp": at(600),
+            "email": CHAT_ISSUER, "email_verified": true,
+        }));
+        assert!(auth.check(&bearer(&self_signed)).await.is_err());
     }
 }

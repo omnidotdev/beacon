@@ -1,6 +1,8 @@
 //! Twilio SMS channel adapter
 //!
-//! Sends SMS via the Twilio REST API and receives inbound SMS via an axum webhook server
+//! Sends SMS via the Twilio REST API and receives inbound SMS via an axum
+//! webhook server. Each inbound request must carry Twilio's signature, made
+//! with the account's auth token over the webhook URL and the form fields
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,7 @@ use super::{Channel, IncomingMessage, OutgoingMessage};
 use crate::{Error, Result};
 
 /// Twilio connection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TwilioConfig {
     /// Twilio Account SID
     pub account_sid: String,
@@ -24,7 +26,19 @@ pub struct TwilioConfig {
     pub phone_number: String,
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
+    /// The inbound webhook URL exactly as set in Twilio, which Twilio signs
+    /// over; without it inbound SMS are refused
+    pub webhook_url: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(TwilioConfig {
+    account_sid,
+    phone_number,
+    webhook_port,
+    webhook_url,
+} secret {
+    auth_token,
+});
 
 /// Twilio SMS channel adapter
 pub struct TwilioChannel {
@@ -66,6 +80,63 @@ impl TwilioChannel {
 #[derive(Clone)]
 struct WebhookState {
     tx: mpsc::Sender<IncomingMessage>,
+    auth_token: String,
+    webhook_url: Option<String>,
+}
+
+/// The header Twilio signs requests in
+const SIGNATURE_HEADER: &str = "x-twilio-signature";
+
+/// Twilio's signature over a request: the base64 HMAC-SHA1, keyed with the
+/// auth token, of the URL Twilio called followed by each form field's name
+/// and value, sorted by name
+#[must_use]
+pub fn twilio_signature(auth_token: &str, url: &str, params: &[(String, String)]) -> String {
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+
+    let mut sorted: Vec<&(String, String)> = params.iter().collect();
+    sorted.sort();
+    let Ok(mut mac) = Hmac::<sha1::Sha1>::new_from_slice(auth_token.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(url.as_bytes());
+    for (name, value) in sorted {
+        mac.update(name.as_bytes());
+        mac.update(value.as_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+/// Whether a request with form fields `params` carries Twilio's signature
+fn signed_by_twilio(
+    state: &WebhookState,
+    url: &str,
+    headers: &axum::http::HeaderMap,
+    params: &[(String, String)],
+) -> bool {
+    let expected = twilio_signature(&state.auth_token, url, params);
+    !expected.is_empty()
+        && headers
+            .get(SIGNATURE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|provided| crate::security::secret_matches(provided, &expected))
+}
+
+/// The SMS in a webhook's form fields, `None` when one is missing
+fn sms_from(params: &[(String, String)]) -> Option<TwilioIncomingSms> {
+    let field = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    Some(TwilioIncomingSms {
+        from: field("From")?,
+        to: field("To")?,
+        body: field("Body")?,
+        message_sid: field("MessageSid")?,
+    })
 }
 
 /// Form data Twilio sends to the webhook endpoint
@@ -111,11 +182,26 @@ pub fn build_sms_form_body(to: &str, from: &str, body: &str) -> Vec<(String, Str
     ]
 }
 
-/// Handle incoming SMS webhook POST
+/// Handle incoming SMS webhook POST, refusing any Twilio did not sign
 async fn handle_webhook(
     State(state): State<WebhookState>,
-    axum::Form(sms): axum::Form<TwilioIncomingSms>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+
+    let Some(url) = state.webhook_url.as_deref() else {
+        tracing::warn!("Twilio SMS refused: TWILIO_WEBHOOK_URL not set, so it cannot be verified");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let params: Vec<(String, String)> = url::form_urlencoded::parse(&body).into_owned().collect();
+    if !signed_by_twilio(&state, url, &headers, &params) {
+        tracing::warn!("Twilio SMS refused: missing or wrong signature");
+        return StatusCode::FORBIDDEN;
+    }
+    let Some(sms) = sms_from(&params) else {
+        return StatusCode::BAD_REQUEST;
+    };
     let incoming = sms.into_incoming_message();
 
     if let Err(e) = state.tx.send(incoming).await {
@@ -161,7 +247,14 @@ impl Channel for TwilioChannel {
 
         // Start webhook server for inbound SMS
         if let Some(tx) = &self.message_tx {
-            let state = WebhookState { tx: tx.clone() };
+            if self.config.webhook_url.is_none() {
+                tracing::warn!("TWILIO_WEBHOOK_URL not set, inbound Twilio SMS refused");
+            }
+            let state = WebhookState {
+                tx: tx.clone(),
+                auth_token: self.config.auth_token.clone(),
+                webhook_url: self.config.webhook_url.clone(),
+            };
             let app = axum::Router::new()
                 .route("/twilio/sms", post(handle_webhook))
                 .with_state(state);
@@ -251,6 +344,7 @@ mod tests {
             auth_token: "token_test".to_string(),
             phone_number: "+15551234567".to_string(),
             webhook_port: 8090,
+            webhook_url: None,
         };
 
         let channel = TwilioChannel::new(config);
@@ -288,5 +382,89 @@ mod tests {
         assert!(msg.is_dm);
         assert!(msg.reply_to.is_none());
         assert!(msg.attachments.is_empty());
+    }
+
+    #[test]
+    fn signs_like_twilio() {
+        // Twilio's own documented example
+        let params: Vec<(String, String)> = [
+            ("CallSid", "CA1234567890ABCDE"),
+            ("Caller", "+12349013030"),
+            ("Digits", "1234"),
+            ("From", "+12349013030"),
+            ("To", "+18005551212"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            twilio_signature(
+                "12345",
+                "https://mycompany.com/myapp.php?foo=1&bar=2",
+                &params
+            ),
+            "0/KCTR6DLpKmkAf8muzZqo1nDgQ="
+        );
+    }
+
+    const URL: &str = "https://sms.example.com/twilio/sms";
+    const FORM: &str = "From=%2B15559876543&To=%2B15551234567&Body=hi&MessageSid=SM1";
+
+    async fn deliver(
+        webhook_url: Option<&str>,
+        signature: Option<&str>,
+    ) -> (axum::http::StatusCode, Option<IncomingMessage>) {
+        use tower::ServiceExt;
+        let (tx, mut rx) = mpsc::channel(1);
+        let state = WebhookState {
+            tx,
+            auth_token: "token".to_string(),
+            webhook_url: webhook_url.map(str::to_string),
+        };
+        let app = axum::Router::new()
+            .route("/twilio/sms", post(handle_webhook))
+            .with_state(state);
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/twilio/sms")
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(signature) = signature {
+            request = request.header(SIGNATURE_HEADER, signature);
+        }
+        let status = app
+            .oneshot(request.body(axum::body::Body::from(FORM)).unwrap())
+            .await
+            .unwrap()
+            .status();
+        (status, rx.try_recv().ok())
+    }
+
+    #[tokio::test]
+    async fn takes_only_sms_twilio_signed() {
+        let params: Vec<(String, String)> = url::form_urlencoded::parse(FORM.as_bytes())
+            .into_owned()
+            .collect();
+        let good = twilio_signature("token", URL, &params);
+
+        let (status, sms) = deliver(Some(URL), Some(&good)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(sms.unwrap().content, "hi");
+
+        for signature in [None, Some("bm90IGl0"), Some(good.as_str())] {
+            let url = if signature == Some(good.as_str()) {
+                // Signed for another URL
+                "https://other.example.com/twilio/sms"
+            } else {
+                URL
+            };
+            let (status, sms) = deliver(Some(url), signature).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+            assert!(sms.is_none());
+        }
+
+        // Without the URL Twilio signs over, nothing can be verified
+        let (status, sms) = deliver(None, Some(&good)).await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(sms.is_none());
     }
 }

@@ -1,6 +1,9 @@
 //! Feishu (Lark) channel adapter
 //!
-//! Receives messages via HTTP webhook callbacks and sends replies via the Feishu REST API
+//! Receives messages via HTTP webhook callbacks and sends replies via the
+//! Feishu REST API. Each callback must carry the app's verification token,
+//! and with event encryption on, it is also signed and encrypted with the
+//! encrypt key
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +18,7 @@ use super::{Channel, IncomingMessage, OutgoingMessage};
 use crate::{Error, Result};
 
 /// Feishu bot connection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FeishuConfig {
     /// Feishu app ID
     pub app_id: String,
@@ -23,9 +26,20 @@ pub struct FeishuConfig {
     pub app_secret: String,
     /// Verification token for webhook validation
     pub verification_token: String,
+    /// Encrypt key, when event encryption is on
+    pub encrypt_key: Option<String>,
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
 }
+
+crate::config::redact::redacted_debug!(FeishuConfig {
+    app_id,
+    webhook_port,
+} secret {
+    app_secret,
+    verification_token,
+    encrypt_key,
+});
 
 /// Feishu channel adapter
 pub struct FeishuChannel {
@@ -118,6 +132,119 @@ pub fn parse_feishu_text_content(content_json: &str) -> Option<String> {
 #[derive(Clone)]
 struct WebhookState {
     tx: mpsc::Sender<IncomingMessage>,
+    verification_token: String,
+    encrypt_key: Option<String>,
+}
+
+/// An encrypted callback body
+#[derive(Deserialize)]
+struct EncryptedPayload {
+    encrypt: String,
+}
+
+/// Why a callback was refused
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// Not signed, or not carrying the verification token
+    Unverified,
+    /// Not a callback body
+    Malformed,
+}
+
+/// Feishu's signature over a callback: hex SHA-256 of the timestamp, nonce
+/// and encrypt key followed by the raw body
+#[must_use]
+pub fn feishu_signature(timestamp: &str, nonce: &str, encrypt_key: &str, body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(timestamp.as_bytes());
+    hasher.update(nonce.as_bytes());
+    hasher.update(encrypt_key.as_bytes());
+    hasher.update(body);
+    hex::encode(hasher.finalize())
+}
+
+/// Decrypt an `encrypt` field: base64 of a 16-byte IV followed by
+/// AES-256-CBC ciphertext, keyed with the SHA-256 of the encrypt key
+fn decrypt(encrypt_key: &str, encrypted: &str) -> Option<Vec<u8>> {
+    use aws_lc_rs::cipher::{
+        AES_256, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey,
+    };
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encrypted.trim())
+        .ok()?;
+    if data.len() <= 16 {
+        return None;
+    }
+    let (iv, ciphertext) = data.split_at(16);
+    let iv: [u8; 16] = iv.try_into().ok()?;
+    let key = UnboundCipherKey::new(&AES_256, &Sha256::digest(encrypt_key.as_bytes())).ok()?;
+    let key = PaddedBlockDecryptingKey::cbc_pkcs7(key).ok()?;
+    let mut buffer = ciphertext.to_vec();
+    let plaintext = key
+        .decrypt(&mut buffer, DecryptionContext::Iv128(iv.into()))
+        .ok()?;
+    Some(plaintext.to_vec())
+}
+
+/// The verification token a callback carries: in the header of a v2 event,
+/// at the top of a v1 event or a URL verification
+fn callback_token(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .pointer("/header/token")
+        .or_else(|| payload.get("token"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Check a callback and return its plain payload
+///
+/// The verification token is always checked. With an encrypt key, the body
+/// is decrypted first, and every callback but the URL verification (which
+/// Feishu sends unsigned) must also carry a good signature
+fn open_callback(
+    state: &WebhookState,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> std::result::Result<serde_json::Value, Refused> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let payload: serde_json::Value = match &state.encrypt_key {
+        Some(key) => {
+            let envelope: EncryptedPayload =
+                serde_json::from_slice(body).map_err(|_| Refused::Unverified)?;
+            let plain = decrypt(key, &envelope.encrypt).ok_or(Refused::Unverified)?;
+            serde_json::from_slice(&plain).map_err(|_| Refused::Malformed)?
+        }
+        None => serde_json::from_slice(body).map_err(|_| Refused::Malformed)?,
+    };
+    let token = callback_token(&payload)
+        .is_some_and(|token| crate::security::secret_matches(token, &state.verification_token));
+    if !token {
+        return Err(Refused::Unverified);
+    }
+    let verifying_url =
+        payload.get("type").and_then(serde_json::Value::as_str) == Some("url_verification");
+    if let Some(key) = &state.encrypt_key
+        && !verifying_url
+    {
+        let signed = match (
+            header("x-lark-request-timestamp"),
+            header("x-lark-request-nonce"),
+            header("x-lark-signature"),
+        ) {
+            (Some(timestamp), Some(nonce), Some(signature)) => crate::security::secret_matches(
+                signature,
+                &feishu_signature(timestamp, nonce, key, body),
+            ),
+            _ => false,
+        };
+        if !signed {
+            return Err(Refused::Unverified);
+        }
+    }
+    Ok(payload)
 }
 
 /// Build the challenge response JSON for URL verification
@@ -126,13 +253,26 @@ pub fn build_challenge_response(challenge: &str) -> serde_json::Value {
     serde_json::json!({ "challenge": challenge })
 }
 
-/// Handle incoming Feishu webhook POST
+/// Handle incoming Feishu webhook POST, refusing any not from Feishu
 async fn handle_webhook(
     State(state): State<WebhookState>,
-    axum::Json(payload): axum::Json<FeishuWebhookPayload>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    let payload = match open_callback(&state, &headers, &body) {
+        Ok(payload) => payload,
+        Err(Refused::Unverified) => {
+            tracing::warn!("Feishu callback refused: missing or wrong token or signature");
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        Err(Refused::Malformed) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Ok(payload) = serde_json::from_value::<FeishuWebhookPayload>(payload) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
 
     // URL verification challenge
     if let Some(challenge) = &payload.challenge {
@@ -248,7 +388,11 @@ impl Channel for FeishuChannel {
 
         // Start webhook server for inbound messages
         if let Some(tx) = &self.message_tx {
-            let state = WebhookState { tx: tx.clone() };
+            let state = WebhookState {
+                tx: tx.clone(),
+                verification_token: self.config.verification_token.clone(),
+                encrypt_key: self.config.encrypt_key.clone(),
+            };
             let app = axum::Router::new()
                 .route("/feishu/event", post(handle_webhook))
                 .with_state(state);
@@ -336,6 +480,7 @@ mod tests {
             app_id: "cli_test123".to_string(),
             app_secret: "secret_test".to_string(),
             verification_token: "verify_test".to_string(),
+            encrypt_key: None,
             webhook_port: 8091,
         }
     }
@@ -370,5 +515,167 @@ mod tests {
     fn feishu_challenge_response() {
         let resp = build_challenge_response("test_challenge_abc");
         assert_eq!(resp["challenge"], "test_challenge_abc");
+    }
+
+    fn state(encrypt_key: Option<&str>) -> (WebhookState, mpsc::Receiver<IncomingMessage>) {
+        let (tx, rx) = mpsc::channel(1);
+        let state = WebhookState {
+            tx,
+            verification_token: "verify_test".to_string(),
+            encrypt_key: encrypt_key.map(str::to_string),
+        };
+        (state, rx)
+    }
+
+    fn message_event(token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "2.0",
+            "header": { "event_type": "im.message.receive_v1", "token": token },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_1" } },
+                "message": { "chat_id": "oc_1", "message_id": "om_1", "content": "{\"text\":\"hi\"}" },
+            },
+        })
+    }
+
+    /// `plain` encrypted the way Feishu does, under `key`
+    fn encrypt(key: &str, plain: &[u8]) -> String {
+        use aws_lc_rs::cipher::{
+            AES_256, EncryptionContext, PaddedBlockEncryptingKey, UnboundCipherKey,
+        };
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let iv = [7u8; 16];
+        let key = UnboundCipherKey::new(&AES_256, &Sha256::digest(key.as_bytes())).unwrap();
+        let key = PaddedBlockEncryptingKey::cbc_pkcs7(key).unwrap();
+        let mut buffer = plain.to_vec();
+        key.less_safe_encrypt(&mut buffer, EncryptionContext::Iv128(iv.into()))
+            .unwrap();
+        let mut data = iv.to_vec();
+        data.extend_from_slice(&buffer);
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    fn signed_headers(key: &str, body: &[u8]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-lark-request-timestamp", "1700000000".parse().unwrap());
+        headers.insert("x-lark-request-nonce", "nonce".parse().unwrap());
+        headers.insert(
+            "x-lark-signature",
+            feishu_signature("1700000000", "nonce", key, body)
+                .parse()
+                .unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn a_plain_callback_needs_the_verification_token() {
+        let (state, _rx) = state(None);
+        let headers = axum::http::HeaderMap::new();
+        let good = message_event("verify_test").to_string();
+        assert!(open_callback(&state, &headers, good.as_bytes()).is_ok());
+        let wrong = message_event("guess").to_string();
+        assert_eq!(
+            open_callback(&state, &headers, wrong.as_bytes()).unwrap_err(),
+            Refused::Unverified
+        );
+        let none = serde_json::json!({ "header": { "event_type": "im.message.receive_v1" } });
+        assert_eq!(
+            open_callback(&state, &headers, none.to_string().as_bytes()).unwrap_err(),
+            Refused::Unverified
+        );
+        let challenge = serde_json::json!({ "type": "url_verification", "challenge": "c", "token": "verify_test" });
+        assert!(open_callback(&state, &headers, challenge.to_string().as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn an_encrypted_callback_needs_its_signature_and_token() {
+        let key = "encrypt-key";
+        let (state, _rx) = state(Some(key));
+        let body = serde_json::json!({
+            "encrypt": encrypt(key, message_event("verify_test").to_string().as_bytes()),
+        })
+        .to_string();
+        let opened = open_callback(
+            &state,
+            &signed_headers(key, body.as_bytes()),
+            body.as_bytes(),
+        );
+        assert_eq!(opened.unwrap()["header"]["token"], "verify_test");
+
+        // No signature, a signature with another key, or a plain body
+        let unsigned = axum::http::HeaderMap::new();
+        assert!(open_callback(&state, &unsigned, body.as_bytes()).is_err());
+        let forged = signed_headers("other-key", body.as_bytes());
+        assert!(open_callback(&state, &forged, body.as_bytes()).is_err());
+        let plain = message_event("verify_test").to_string();
+        assert!(
+            open_callback(
+                &state,
+                &signed_headers(key, plain.as_bytes()),
+                plain.as_bytes()
+            )
+            .is_err()
+        );
+
+        // Encrypted with another key
+        let other = serde_json::json!({
+            "encrypt": encrypt("other-key", message_event("verify_test").to_string().as_bytes()),
+        })
+        .to_string();
+        assert!(
+            open_callback(
+                &state,
+                &signed_headers(key, other.as_bytes()),
+                other.as_bytes()
+            )
+            .is_err()
+        );
+
+        // The URL verification is unsigned, but still needs the token
+        let challenge = |token: &str| {
+            serde_json::json!({
+                "encrypt": encrypt(key, serde_json::json!({
+                    "type": "url_verification", "challenge": "c", "token": token,
+                }).to_string().as_bytes()),
+            })
+            .to_string()
+        };
+        assert!(open_callback(&state, &unsigned, challenge("verify_test").as_bytes()).is_ok());
+        assert!(open_callback(&state, &unsigned, challenge("guess").as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_webhook_forwards_only_verified_messages() {
+        use tower::ServiceExt;
+        let post_event = |token: &str| {
+            let (state, rx) = state(None);
+            let app = axum::Router::new()
+                .route("/feishu/event", post(handle_webhook))
+                .with_state(state);
+            let body = message_event(token).to_string();
+            async move {
+                let status = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/feishu/event")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status();
+                (status, rx)
+            }
+        };
+        let (status, mut rx) = post_event("verify_test").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(rx.try_recv().unwrap().content, "hi");
+        let (status, mut rx) = post_event("guess").await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        assert!(rx.try_recv().is_err());
     }
 }

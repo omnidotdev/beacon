@@ -164,9 +164,10 @@ pub async fn origin_guard(
 ) -> Result<Response, StatusCode> {
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     // Webhooks come from other services, not pages, and each verifies its
-    // sender itself. A page cannot forge one either: every webhook takes a
-    // JSON body, and a cross-site JSON request needs a CORS preflight, which
-    // only the whitelisted origins pass
+    // sender itself, which is what stops a page from forging one. Vortex
+    // and the identity service read the raw body whatever its type, so
+    // their HMAC signature is the only guard; the others here take a JSON
+    // body with a token or secret only their service has
     let webhook = req.uri().path().starts_with("/api/webhooks/");
     if !reads
         && !webhook
@@ -233,15 +234,21 @@ fn same_origin(headers: &HeaderMap, hosts: &[String]) -> bool {
 
 /// A header value for a log line, cut short so a long one cannot flood logs
 fn shown(value: Option<&HeaderValue>) -> String {
+    value.map_or_else(
+        || "-".to_string(),
+        |value| clip(&String::from_utf8_lossy(value.as_bytes())),
+    )
+}
+
+/// `text` for a log line, cut to 64 characters so a long one sent by a
+/// caller cannot flood logs
+#[must_use]
+pub fn clip(text: &str) -> String {
     const MAX: usize = 64;
-    let Some(value) = value else {
-        return "-".to_string();
-    };
-    let text = String::from_utf8_lossy(value.as_bytes());
     if text.chars().count() > MAX {
         format!("{}...", text.chars().take(MAX).collect::<String>())
     } else {
-        text.into_owned()
+        text.to_string()
     }
 }
 

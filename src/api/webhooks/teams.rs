@@ -33,15 +33,10 @@ pub const METADATA_URL: &str = "https://login.botframework.com/v1/.well-known/op
 /// The issuer of the tokens on Bot Framework deliveries
 pub const ISSUER: &str = "https://api.botframework.com";
 
-/// Hosts Bot Framework sends from and takes replies at, by suffix (the
-/// public cloud and the US government clouds)
-const SERVICE_HOST_SUFFIXES: &[&str] = &[
-    ".botframework.com",
-    ".botframework.us",
-    ".botframework.azure.us",
-    ".teams.microsoft.com",
-    ".teams.microsoft.us",
-];
+/// Hosts Bot Framework sends from and takes replies at, by suffix, in the
+/// public cloud: the only cloud whose [`ISSUER`] is accepted, so a delivery
+/// from a government cloud is refused before its `serviceUrl` is looked at
+const SERVICE_HOST_SUFFIXES: &[&str] = &[".botframework.com", ".teams.microsoft.com"];
 
 /// The Teams service host, which no suffix above covers
 const TEAMS_SERVICE_HOST: &str = "smba.trafficmanager.net";
@@ -100,10 +95,28 @@ async fn authorize(
         tracing::warn!("Teams delivery refused: TEAMS_CLIENT_ID not set");
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let claims: DeliveryClaims = verifier.verify(headers).await.map_err(|refusal| {
-        tracing::warn!(reason = %refusal, "Teams delivery refused");
-        refusal.status()
-    })?;
+    let delivery = verifier
+        .verify::<DeliveryClaims>(headers)
+        .await
+        .map_err(|refusal| {
+            tracing::warn!(reason = %refusal, "Teams delivery refused");
+            refusal.status()
+        })?;
+    // Bot Framework endorses each signing key for the channels it may sign
+    // for, so a key must vouch for the activity's channel
+    let endorsed = activity.channel_id.as_deref().is_some_and(|channel| {
+        delivery
+            .endorsements
+            .as_ref()
+            .is_some_and(|endorsements| endorsements.iter().any(|e| e == channel))
+    });
+    if !endorsed {
+        tracing::warn!(
+            "Teams delivery refused: signing key not endorsed for the activity's channel"
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let claims = delivery.claims;
     let trusted = match (
         activity.service_url.as_deref(),
         claims.serviceurl.as_deref(),
@@ -307,7 +320,7 @@ mod tests {
             "https://smba.trafficmanager.net/amer/",
             "https://smba.trafficmanager.net/teams",
             "https://europe.webchat.botframework.com/",
-            "https://smba.infra.gov.teams.microsoft.us/",
+            "https://smba.infra.gcc.teams.microsoft.com/",
         ] {
             assert!(official_service_url(url), "{url}");
         }
@@ -317,6 +330,7 @@ mod tests {
             "https://botframework.com.evil.example/",
             "https://evilbotframework.com/",
             "https://smba.trafficmanager.net.evil.example/",
+            "https://smba.infra.gov.teams.microsoft.us/",
             "not a url",
         ] {
             assert!(!official_service_url(url), "{url}");

@@ -21,7 +21,7 @@ use crate::{Error, Result};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Line connection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LineConfig {
     /// Line channel access token
     pub channel_access_token: String,
@@ -30,6 +30,13 @@ pub struct LineConfig {
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
 }
+
+crate::config::redact::redacted_debug!(LineConfig {
+    webhook_port,
+} secret {
+    channel_access_token,
+    channel_secret,
+});
 
 /// Line messaging channel adapter
 pub struct LineChannel {

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 /// Top-level TOML configuration file schema
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct BeaconConfigFile {
     /// Persona identifier (e.g. "orin")
     #[serde(default)]
@@ -66,6 +66,24 @@ pub struct BeaconConfigFile {
     #[serde(default)]
     pub routing: Vec<crate::routing::RoutingRule>,
 }
+
+crate::config::redact::redacted_debug!(BeaconConfigFile {
+    persona,
+    llm,
+    voice,
+    api_keys,
+    channels,
+    server,
+    skills,
+    life_json,
+    ecosystem,
+    sandbox,
+    media,
+    agents,
+    routing,
+} secret {
+    mcp_servers,
+});
 
 /// Per-agent configuration in TOML
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -145,7 +163,7 @@ pub struct VoiceFileConfig {
 }
 
 /// API keys configuration
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ApiKeysFileConfig {
     pub openai: Option<String>,
     pub anthropic: Option<String>,
@@ -156,6 +174,18 @@ pub struct ApiKeysFileConfig {
     pub slack: Option<String>,
     pub telegram: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(ApiKeysFileConfig {
+} secret {
+    openai,
+    anthropic,
+    openrouter,
+    elevenlabs,
+    deepgram,
+    discord,
+    slack,
+    telegram,
+});
 
 /// Channel-specific configuration
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -208,7 +238,7 @@ pub struct GmailFileConfig {
 }
 
 /// IRC channel configuration
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct IrcFileConfig {
     /// IRC server hostname
     pub server: Option<String>,
@@ -224,8 +254,18 @@ pub struct IrcFileConfig {
     pub password: Option<String>,
 }
 
+crate::config::redact::redacted_debug!(IrcFileConfig {
+    server,
+    port,
+    nickname,
+    channels,
+    use_tls,
+} secret {
+    password,
+});
+
 /// Twilio channel configuration
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct TwilioFileConfig {
     /// Twilio Account SID
     pub account_sid: Option<String>,
@@ -235,10 +275,21 @@ pub struct TwilioFileConfig {
     pub phone_number: Option<String>,
     /// Webhook server port for inbound SMS
     pub webhook_port: Option<u16>,
+    /// The inbound webhook URL exactly as set in Twilio, which Twilio signs
+    pub webhook_url: Option<String>,
 }
 
+crate::config::redact::redacted_debug!(TwilioFileConfig {
+    account_sid,
+    phone_number,
+    webhook_port,
+    webhook_url,
+} secret {
+    auth_token,
+});
+
 /// Feishu (Lark) channel configuration
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct FeishuFileConfig {
     /// Feishu app ID
     pub app_id: Option<String>,
@@ -246,12 +297,24 @@ pub struct FeishuFileConfig {
     pub app_secret: Option<String>,
     /// Verification token for webhook validation
     pub verification_token: Option<String>,
+    /// Encrypt key, when event encryption is on: events are then signed
+    /// and encrypted with it
+    pub encrypt_key: Option<String>,
     /// Webhook server port for inbound events
     pub webhook_port: Option<u16>,
 }
 
+crate::config::redact::redacted_debug!(FeishuFileConfig {
+    app_id,
+    webhook_port,
+} secret {
+    app_secret,
+    verification_token,
+    encrypt_key,
+});
+
 /// Line channel configuration
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct LineFileConfig {
     /// Line channel access token
     pub channel_access_token: Option<String>,
@@ -260,6 +323,13 @@ pub struct LineFileConfig {
     /// Webhook server port for inbound events
     pub webhook_port: Option<u16>,
 }
+
+crate::config::redact::redacted_debug!(LineFileConfig {
+    webhook_port,
+} secret {
+    channel_access_token,
+    channel_secret,
+});
 
 /// iMessage-specific channel config
 #[derive(Debug, Default, Clone, Deserialize)]

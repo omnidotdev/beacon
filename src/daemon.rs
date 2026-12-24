@@ -705,6 +705,7 @@ impl Daemon {
         .webhook_auth(crate::api::webhooks::WebhookAuth::new(
             self.config.api_keys.teams_client_id.as_deref(),
             self.config.api_keys.google_chat_audience.as_deref(),
+            self.config.api_keys.google_chat_project_number.as_deref(),
         ))
         .persona_knowledge(all_knowledge.clone())
         .max_context_tokens(self.config.persona.memory.max_context_tokens)
