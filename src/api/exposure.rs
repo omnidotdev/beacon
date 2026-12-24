@@ -134,16 +134,30 @@ impl Listen {
     ///
     /// Returns the bind error
     pub async fn bind(&self, what: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
-        if exposed_unguarded(&self.host, self.guarded) {
-            tracing::warn!(
-                host = %self.host,
-                port,
-                server = what,
-                "webhook server listens beyond this machine with no API key. Only do this \
-                 on a network you trust"
-            );
+        if let Some(warning) = self.warning() {
+            tracing::warn!(host = %self.host, port, server = what, "{warning}");
         }
         tokio::net::TcpListener::bind(self.address(port)).await
+    }
+
+    /// What to warn about at bind on an unguarded gateway: a server open to
+    /// other machines, or one on loopback that its service cannot reach
+    #[must_use]
+    pub fn warning(&self) -> Option<&'static str> {
+        if self.guarded {
+            None
+        } else if is_loopback(&self.host) {
+            Some(
+                "webhook server listens on this machine only, so its service cannot reach \
+                 it without a tunnel or reverse proxy here. Set BEACON_API_HOST or \
+                 BEACON_API_KEY to listen beyond it",
+            )
+        } else {
+            Some(
+                "webhook server listens beyond this machine with no API key. Only do this \
+                 on a network you trust",
+            )
+        }
     }
 }
 
@@ -742,5 +756,15 @@ mod tests {
     async fn an_unguarded_channel_server_binds_loopback_only() {
         let listener = Listen::default().bind("test", 0).await.unwrap();
         assert!(listener.local_addr().unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn an_unguarded_channel_server_warns_wherever_it_listens() {
+        let loopback = Listen::default().warning().unwrap();
+        assert!(loopback.contains("tunnel or reverse proxy"));
+        let open = Listen::new(Some("0.0.0.0"), false).warning().unwrap();
+        assert!(open.contains("network you trust"));
+        assert_eq!(Listen::new(None, true).warning(), None);
+        assert_eq!(Listen::new(Some("127.0.0.1"), true).warning(), None);
     }
 }

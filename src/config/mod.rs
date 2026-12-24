@@ -723,6 +723,20 @@ pub fn non_blank(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// The first non-blank of an env value and a config file value, trimmed
+///
+/// A blank env var counts as unset, so it cannot hide the value in
+/// `config.toml`, and a blank value in both counts as no value at all
+fn env_or_file(env: Option<String>, file: Option<&String>) -> Option<String> {
+    env.and_then(|value| non_blank(&value))
+        .or_else(|| file.and_then(|value| non_blank(value)))
+}
+
+/// [`env_or_file`] for the env var `name`
+fn env_or(name: &str, file: Option<&String>) -> Option<String> {
+    env_or_file(std::env::var(name).ok(), file)
+}
+
 /// The Telegram webhook secret: `TELEGRAM_WEBHOOK_SECRET` (`env`) when set,
 /// else one made at boot
 ///
@@ -820,24 +834,14 @@ impl Config {
 
         // Load API keys (env > toml > None)
         let api_keys = ApiKeys {
-            openai: std::env::var("OPENAI_API_KEY").ok().or(fc.api_keys.openai),
-            anthropic: std::env::var("ANTHROPIC_API_KEY")
-                .ok()
-                .or(fc.api_keys.anthropic),
-            openrouter: std::env::var("OPENROUTER_API_KEY")
-                .ok()
-                .or(fc.api_keys.openrouter),
-            elevenlabs: std::env::var("ELEVENLABS_API_KEY")
-                .ok()
-                .or(fc.api_keys.elevenlabs),
-            deepgram: std::env::var("DEEPGRAM_API_KEY")
-                .ok()
-                .or(fc.api_keys.deepgram),
-            discord: std::env::var("DISCORD_TOKEN").ok().or(fc.api_keys.discord),
-            slack: std::env::var("SLACK_BOT_TOKEN").ok().or(fc.api_keys.slack),
-            telegram: std::env::var("TELEGRAM_BOT_TOKEN")
-                .ok()
-                .or(fc.api_keys.telegram),
+            openai: env_or("OPENAI_API_KEY", fc.api_keys.openai.as_ref()),
+            anthropic: env_or("ANTHROPIC_API_KEY", fc.api_keys.anthropic.as_ref()),
+            openrouter: env_or("OPENROUTER_API_KEY", fc.api_keys.openrouter.as_ref()),
+            elevenlabs: env_or("ELEVENLABS_API_KEY", fc.api_keys.elevenlabs.as_ref()),
+            deepgram: env_or("DEEPGRAM_API_KEY", fc.api_keys.deepgram.as_ref()),
+            discord: env_or("DISCORD_TOKEN", fc.api_keys.discord.as_ref()),
+            slack: env_or("SLACK_BOT_TOKEN", fc.api_keys.slack.as_ref()),
+            telegram: env_or("TELEGRAM_BOT_TOKEN", fc.api_keys.telegram.as_ref()),
             whatsapp: std::env::var("WHATSAPP_TOKEN").ok(),
             whatsapp_phone_id: std::env::var("WHATSAPP_PHONE_ID").ok(),
             signal_api_url: std::env::var("SIGNAL_API_URL").ok(),
@@ -1209,9 +1213,7 @@ impl Config {
                         .map(|s| s.split(',').map(|c| c.trim().to_string()).collect())
                         .or_else(|| irc_toml.channels.clone())
                         .unwrap_or_default();
-                    let password = std::env::var("IRC_PASSWORD")
-                        .ok()
-                        .or_else(|| irc_toml.password.clone());
+                    let password = env_or("IRC_PASSWORD", irc_toml.password.as_ref());
                     Some(crate::channels::irc::IrcConfig {
                         server,
                         port,
@@ -1260,17 +1262,11 @@ impl Config {
         // Twilio config (env > toml > None) — only Some if account_sid AND auth_token AND phone_number are set
         let twilio = {
             let twilio_toml = &fc.channels.twilio;
-            let account_sid = std::env::var("TWILIO_ACCOUNT_SID")
-                .ok()
-                .or_else(|| twilio_toml.account_sid.clone());
-            // A blank auth token would sign every request with an empty key
-            let auth_token = std::env::var("TWILIO_AUTH_TOKEN")
-                .ok()
-                .or_else(|| twilio_toml.auth_token.clone())
-                .and_then(|token| non_blank(&token));
-            let phone_number = std::env::var("TWILIO_PHONE_NUMBER")
-                .ok()
-                .or_else(|| twilio_toml.phone_number.clone());
+            let account_sid = env_or("TWILIO_ACCOUNT_SID", twilio_toml.account_sid.as_ref());
+            // A blank auth token would sign every request with an empty key,
+            // so it counts as unset
+            let auth_token = env_or("TWILIO_AUTH_TOKEN", twilio_toml.auth_token.as_ref());
+            let phone_number = env_or("TWILIO_PHONE_NUMBER", twilio_toml.phone_number.as_ref());
             match (account_sid, auth_token, phone_number) {
                 (Some(sid), Some(token), Some(phone)) => {
                     let webhook_port = std::env::var("TWILIO_WEBHOOK_PORT")
@@ -1278,11 +1274,8 @@ impl Config {
                         .and_then(|s| s.parse().ok())
                         .or(twilio_toml.webhook_port)
                         .unwrap_or(8090);
-                    let webhook_url = std::env::var("TWILIO_WEBHOOK_URL")
-                        .ok()
-                        .or_else(|| twilio_toml.webhook_url.clone())
-                        .map(|url| url.trim().to_string())
-                        .filter(|url| !url.is_empty());
+                    let webhook_url =
+                        env_or("TWILIO_WEBHOOK_URL", twilio_toml.webhook_url.as_ref());
                     Some(crate::channels::twilio::TwilioConfig {
                         account_sid: sid,
                         auth_token: token,
@@ -1299,15 +1292,12 @@ impl Config {
         // Feishu config (env > toml > None) — only Some if app_id AND app_secret AND verification_token are set
         let feishu = {
             let feishu_toml = &fc.channels.feishu;
-            let app_id = std::env::var("FEISHU_APP_ID")
-                .ok()
-                .or_else(|| feishu_toml.app_id.clone());
-            let app_secret = std::env::var("FEISHU_APP_SECRET")
-                .ok()
-                .or_else(|| feishu_toml.app_secret.clone());
-            let verification_token = std::env::var("FEISHU_VERIFICATION_TOKEN")
-                .ok()
-                .or_else(|| feishu_toml.verification_token.clone());
+            let app_id = env_or("FEISHU_APP_ID", feishu_toml.app_id.as_ref());
+            let app_secret = env_or("FEISHU_APP_SECRET", feishu_toml.app_secret.as_ref());
+            let verification_token = env_or(
+                "FEISHU_VERIFICATION_TOKEN",
+                feishu_toml.verification_token.as_ref(),
+            );
             match (app_id, app_secret, verification_token) {
                 (Some(app_id), Some(app_secret), Some(verification_token)) => {
                     let webhook_port = std::env::var("FEISHU_WEBHOOK_PORT")
@@ -1315,10 +1305,8 @@ impl Config {
                         .and_then(|s| s.parse().ok())
                         .or(feishu_toml.webhook_port)
                         .unwrap_or(8091);
-                    let encrypt_key = std::env::var("FEISHU_ENCRYPT_KEY")
-                        .ok()
-                        .or_else(|| feishu_toml.encrypt_key.clone())
-                        .and_then(|key| non_blank(&key));
+                    let encrypt_key =
+                        env_or("FEISHU_ENCRYPT_KEY", feishu_toml.encrypt_key.as_ref());
                     Some(crate::channels::feishu::FeishuConfig {
                         app_id,
                         app_secret,
@@ -1335,12 +1323,11 @@ impl Config {
         // Line config (env > toml > None) — only Some if channel_access_token AND channel_secret are set
         let line = {
             let line_toml = &fc.channels.line;
-            let channel_access_token = std::env::var("LINE_CHANNEL_ACCESS_TOKEN")
-                .ok()
-                .or_else(|| line_toml.channel_access_token.clone());
-            let channel_secret = std::env::var("LINE_CHANNEL_SECRET")
-                .ok()
-                .or_else(|| line_toml.channel_secret.clone());
+            let channel_access_token = env_or(
+                "LINE_CHANNEL_ACCESS_TOKEN",
+                line_toml.channel_access_token.as_ref(),
+            );
+            let channel_secret = env_or("LINE_CHANNEL_SECRET", line_toml.channel_secret.as_ref());
             match (channel_access_token, channel_secret) {
                 (Some(channel_access_token), Some(channel_secret)) => {
                     let webhook_port = std::env::var("LINE_WEBHOOK_PORT")
@@ -1862,7 +1849,7 @@ impl Config {
 
 #[cfg(test)]
 mod telegram_secret_tests {
-    use super::{non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
+    use super::{env_or_file, non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
 
     #[test]
     fn a_set_secret_is_kept_and_a_missing_one_is_made() {
@@ -1878,5 +1865,25 @@ mod telegram_secret_tests {
             set_telegram_webhook_secret(Some(" s3cret\n")).as_deref(),
             Some("s3cret")
         );
+    }
+
+    #[test]
+    fn a_blank_env_value_does_not_hide_the_config_file() {
+        let file = Some("file-key".to_string());
+        assert_eq!(
+            env_or_file(Some("  ".to_string()), file.as_ref()).as_deref(),
+            Some("file-key")
+        );
+        assert_eq!(
+            env_or_file(Some(" env-key ".to_string()), file.as_ref()).as_deref(),
+            Some("env-key")
+        );
+        assert_eq!(
+            env_or_file(None, file.as_ref()).as_deref(),
+            Some("file-key")
+        );
+        let blank = Some("\t".to_string());
+        assert_eq!(env_or_file(Some(String::new()), blank.as_ref()), None);
+        assert_eq!(env_or_file(None, None), None);
     }
 }
