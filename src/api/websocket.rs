@@ -23,6 +23,7 @@ use super::ApiState;
 use crate::agent::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
 use crate::api::feedback::{FeedbackAnswer, FeedbackManager};
 use crate::context::ContextBuilder;
+use crate::db::is_local_user;
 use crate::events::{build_conversation_ended_event, publish};
 
 /// Incoming WebSocket message from client
@@ -121,6 +122,43 @@ pub enum WsOutgoing {
     Pong,
     /// Connection established
     Connected { session_id: String },
+}
+
+/// Prefix of a signed-out socket's identity on a gateway that checks tokens.
+/// Gatekeeper user ids are UUIDs, so no signed-in user can own an id with it
+const SIGNED_OUT_PREFIX: &str = "anon-";
+
+/// Prefix for a signed-out socket whose path names a signed-in-shaped id on
+/// a gateway that checks no tokens
+const LOCAL_PREFIX: &str = "local-";
+
+/// The user a signed-out socket's turns run as. It never acts as an id a
+/// signed-in user could own, whatever its path names: where tokens are
+/// checked its id gets a namespace of its own, and elsewhere a UUID path id
+/// (the shape of a signed-in user's) does too. Otherwise `web-<n>` runs as
+/// `web-user-<n>` and any other id as itself
+pub(crate) fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> String {
+    if checks_tokens {
+        return format!("{SIGNED_OUT_PREFIX}{session_id}");
+    }
+    if !is_local_user(session_id) {
+        return format!("{LOCAL_PREFIX}{session_id}");
+    }
+    session_id.strip_prefix("web-").map_or_else(
+        || session_id.to_string(),
+        |suffix| format!("web-user-{suffix}"),
+    )
+}
+
+/// What a signed-out socket registers for pushes and reports as under: its
+/// path id, or its namespaced user id wherever [`signed_out_user_id`] gives
+/// it one
+fn signed_out_key(checks_tokens: bool, session_id: &str) -> String {
+    if checks_tokens || !is_local_user(session_id) {
+        signed_out_user_id(checks_tokens, session_id)
+    } else {
+        session_id.to_string()
+    }
 }
 
 /// Build WebSocket router
@@ -307,10 +345,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     let (tx, mut rx) = mpsc::channel::<WsOutgoing>(32);
 
     // Register sender for proactive ws_push delivery
-    // Key: Gatekeeper user_id when authenticated, otherwise session_id
+    // Key: Gatekeeper user_id when authenticated, otherwise the signed-out
+    // socket's own id
     let ws_push_key = gatekeeper_user_id
         .clone()
-        .unwrap_or_else(|| session_id.clone());
+        .unwrap_or_else(|| signed_out_key(state.jwt_cache.is_some(), &session_id));
     if let Some(ref senders) = state.ws_senders {
         senders
             .write()
@@ -402,9 +441,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     // Publish conversation ended event (best-effort)
     // Derive org_id from authenticated user ID, falling back to session_id for unauthenticated sessions
     let ended_org_id = gatekeeper_user_id
-        .as_deref()
-        .unwrap_or(&session_id)
-        .to_string();
+        .clone()
+        .unwrap_or_else(|| signed_out_key(state_for_cleanup.jwt_cache.is_some(), &session_id));
     publish(build_conversation_ended_event(
         &session_id,
         "web",
@@ -567,14 +605,9 @@ async fn handle_chat_message(
     gatekeeper_user_id: Option<&str>,
     _feedback: &Arc<FeedbackManager>,
 ) -> crate::Result<()> {
-    // Use Gatekeeper identity if available, otherwise derive from session_id
+    // Use Gatekeeper identity if available, otherwise the signed-out one
     let user_id = gatekeeper_user_id.map_or_else(
-        || {
-            session_id.strip_prefix("web-").map_or_else(
-                || session_id.to_string(),
-                |suffix| format!("web-user-{suffix}"),
-            )
-        },
+        || signed_out_user_id(state.jwt_cache.is_some(), session_id),
         std::string::ToString::to_string,
     );
 

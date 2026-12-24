@@ -351,6 +351,11 @@ fn build_guarded_router(state: Arc<beacon_gateway::api::ApiState>) -> axum::Rout
             "/api/skills",
             beacon_gateway::api::skills::router(state.clone()),
         )
+        .nest(
+            "/api/knowledge",
+            beacon_gateway::api::knowledge::router(state.clone()),
+        )
+        .nest("/api", beacon_gateway::api::usage::router(state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state,
             beacon_gateway::api::auth::cloud_route_guard,
@@ -428,7 +433,57 @@ async fn test_guard_leaves_self_hosted_gateways_alone() {
     let state = build_test_state_with(setup_test_db().await, false, None);
 
     assert_eq!(
-        guarded_status(state, "GET", "/api/admin/sessions", None).await,
+        guarded_status(state, "GET", "/api/skills", None).await,
         StatusCode::OK
     );
+}
+
+/// Operator routes, one per router
+const OPERATOR_ROUTES: &[&str] = &["/api/admin/sessions", "/api/knowledge/packs", "/api/usage"];
+
+#[tokio::test]
+async fn operator_routes_are_refused_without_a_configured_key_in_every_mode() {
+    for cloud_mode in [false, true] {
+        let state = build_test_state_with(setup_test_db().await, cloud_mode, None);
+        for uri in OPERATOR_ROUTES {
+            for bearer in [None, Some("anything")] {
+                let status = guarded_status(state.clone(), "GET", uri, bearer).await;
+                assert!(
+                    matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+                    "cloud {cloud_mode} {uri} {bearer:?}: {status}"
+                );
+            }
+        }
+        // Self-hosted, nothing else refuses first: the operator check does
+        if !cloud_mode {
+            for uri in OPERATOR_ROUTES {
+                assert_eq!(
+                    guarded_status(state.clone(), "GET", uri, None).await,
+                    StatusCode::FORBIDDEN,
+                    "{uri}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn operator_routes_need_the_configured_key_in_every_mode() {
+    for cloud_mode in [false, true] {
+        let state = build_test_state_with(setup_test_db().await, cloud_mode, Some("test-api-key"));
+        for uri in OPERATOR_ROUTES {
+            for bearer in [None, Some("wrong")] {
+                assert_eq!(
+                    guarded_status(state.clone(), "GET", uri, bearer).await,
+                    StatusCode::UNAUTHORIZED,
+                    "cloud {cloud_mode} {uri} {bearer:?}"
+                );
+            }
+            let status = guarded_status(state.clone(), "GET", uri, Some("test-api-key")).await;
+            assert!(
+                !matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+                "cloud {cloud_mode} {uri}: {status}"
+            );
+        }
+    }
 }

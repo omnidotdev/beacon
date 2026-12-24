@@ -10,13 +10,13 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::delete,
 };
 use serde::Serialize;
 
 use super::ApiState;
-use super::auth::{AuthIdentity, AuthMethod};
+use super::auth::{AuthIdentity, RequestScope, request_scope};
 
 /// How many conversations a delete removed
 #[derive(Debug, Serialize)]
@@ -32,16 +32,27 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .with_state(state)
 }
 
-/// The user whose conversations a request may delete: the signed-in user,
-/// or, on a self-hosted gateway with no signed-in user, every web
-/// conversation (its one operator's). A cloud gateway takes only a signed-in
-/// user, never the operator key, so one request never reaches everyone's
-fn scope(state: &ApiState, identity: Option<&AuthIdentity>) -> Result<Option<String>, StatusCode> {
-    match identity {
-        Some(identity) if identity.method == AuthMethod::Jwt => Ok(Some(identity.user_id.clone())),
-        _ if state.cloud_mode => Err(StatusCode::UNAUTHORIZED),
-        _ => Ok(None),
+/// Whose conversations a request may delete: the signed-in user's, or on a
+/// self-hosted gateway, the local person's (the operator key counts as
+/// theirs). A cloud gateway takes only a signed-in user, never the operator
+/// key. No request ever reaches everyone's
+async fn scope(
+    state: &ApiState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+) -> Result<Owner, StatusCode> {
+    match request_scope(state, identity, headers).await? {
+        RequestScope::User(user_id) => Ok(Owner::User(user_id)),
+        RequestScope::Operator if state.cloud_mode => Err(StatusCode::UNAUTHORIZED),
+        RequestScope::Operator | RequestScope::Local => Ok(Owner::Local),
     }
+}
+
+/// Who owns the conversations a request deletes
+enum Owner {
+    User(String),
+    /// The local person on a gateway with no signed-in users of its own
+    Local,
 }
 
 /// Conversation ids are the app's (UUIDs, or `web-` plus digits)
@@ -57,20 +68,33 @@ fn valid_id(id: &str) -> bool {
 async fn delete_one(
     State(state): State<Arc<ApiState>>,
     identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Deleted>, StatusCode> {
     if !valid_id(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let user = scope(&state, identity.as_deref())?;
-    let deleted = state
-        .session_repo
-        .delete_web_conversations(user.as_deref(), Some(&id))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "could not delete a conversation's history");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let deleted = match scope(&state, identity.as_deref(), &headers).await? {
+        Owner::User(user_id) => {
+            state
+                .session_repo
+                .delete_web_conversations(&user_id, Some(&id))
+                .await
+        }
+        // The local chat is the one a signed-out socket on it runs as, or a
+        // legacy one kept under its own id
+        Owner::Local => {
+            let user = super::websocket::signed_out_user_id(state.jwt_cache.is_some(), &id);
+            state
+                .session_repo
+                .delete_local_web_conversation(&user, &id)
+                .await
+        }
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, "could not delete a conversation's history");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(Json(Deleted { deleted }))
 }
 
@@ -78,16 +102,21 @@ async fn delete_one(
 async fn delete_all(
     State(state): State<Arc<ApiState>>,
     identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
 ) -> Result<Json<Deleted>, StatusCode> {
-    let user = scope(&state, identity.as_deref())?;
-    let deleted = state
-        .session_repo
-        .delete_web_conversations(user.as_deref(), None)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "could not delete conversation history");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let deleted = match scope(&state, identity.as_deref(), &headers).await? {
+        Owner::User(user_id) => {
+            state
+                .session_repo
+                .delete_web_conversations(&user_id, None)
+                .await
+        }
+        Owner::Local => state.session_repo.delete_local_web_conversations().await,
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, "could not delete conversation history");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(Json(Deleted { deleted }))
 }
 
