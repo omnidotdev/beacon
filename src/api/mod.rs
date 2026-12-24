@@ -66,8 +66,19 @@ pub struct ActivePersona {
     pub system_prompt: Option<String>,
 }
 
-/// Shared sender registry for active WebSocket connections
-pub type WsSenders = Arc<RwLock<HashMap<String, mpsc::Sender<websocket::WsOutgoing>>>>;
+/// A live web chat socket that scheduled results are pushed to
+#[derive(Debug, Clone)]
+pub struct PushTarget {
+    /// Sends frames to the socket
+    pub sender: mpsc::Sender<websocket::WsOutgoing>,
+    /// The user the socket's turns run as
+    pub user_id: String,
+    /// The conversation the socket has open: the app's id, from its path
+    pub conversation_id: String,
+}
+
+/// Shared registry of live web chat sockets, one per user (the latest)
+pub type WsSenders = Arc<RwLock<HashMap<String, PushTarget>>>;
 
 /// Shared state for API handlers
 #[derive(Clone)]

@@ -122,6 +122,22 @@ pub enum WsOutgoing {
     Pong,
     /// Connection established
     Connected { session_id: String },
+    /// A result the gateway delivered on its own (a scheduled run), never
+    /// part of a reply. `conversation_id` names the conversation whose
+    /// history holds it, absent when none does
+    Pushed {
+        conversation_id: Option<String>,
+        content: String,
+    },
+}
+
+/// The user a web chat socket's turns run as: the Gatekeeper identity when
+/// signed in, otherwise the signed-out one for this gateway
+fn chat_user_id(state: &ApiState, gatekeeper_user_id: Option<&str>, session_id: &str) -> String {
+    gatekeeper_user_id.map_or_else(
+        || signed_out_user_id(state.jwt_cache.is_some(), session_id),
+        std::string::ToString::to_string,
+    )
 }
 
 /// Prefix of a signed-out socket's identity on a gateway that checks tokens.
@@ -351,12 +367,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
         .clone()
         .unwrap_or_else(|| signed_out_key(state.jwt_cache.is_some(), &session_id));
     if let Some(ref senders) = state.ws_senders {
-        senders
-            .write()
-            .await
-            .insert(ws_push_key.clone(), tx.clone());
+        let target = super::PushTarget {
+            sender: tx.clone(),
+            user_id: chat_user_id(&state, gatekeeper_user_id.as_deref(), &session_id),
+            conversation_id: session_id.clone(),
+        };
+        senders.write().await.insert(ws_push_key.clone(), target);
         tracing::debug!(key = %ws_push_key, "ws_push: registered sender");
     }
+    let own_sender = tx.clone();
 
     // Spawn task to forward messages from channel to WebSocket
     let mut send_task = tokio::spawn(async move {
@@ -428,11 +447,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
 
     feedback.cancel_all();
 
-    // Deregister sender on disconnect
+    // Deregister on disconnect, unless a newer socket for the same user has
+    // taken the key since: its pushes must keep arriving
     if let Some(ref senders) = state_for_cleanup.ws_senders {
-        senders.write().await.remove(&ws_push_key);
-        tracing::debug!(key = %ws_push_key, "ws_push: deregistered sender");
+        let mut senders = senders.write().await;
+        let own = senders
+            .get(&ws_push_key)
+            .is_some_and(|target| target.sender.same_channel(&own_sender));
+        if own {
+            senders.remove(&ws_push_key);
+        }
+        drop(senders);
+        if own {
+            tracing::debug!(key = %ws_push_key, "ws_push: deregistered sender");
+        }
     }
+    drop(own_sender);
 
     // A close extracts no memories: turn by turn indexing already covered
     // every exchange, keyed by the conversation's session so deleting the
@@ -605,11 +635,7 @@ async fn handle_chat_message(
     gatekeeper_user_id: Option<&str>,
     _feedback: &Arc<FeedbackManager>,
 ) -> crate::Result<()> {
-    // Use Gatekeeper identity if available, otherwise the signed-out one
-    let user_id = gatekeeper_user_id.map_or_else(
-        || signed_out_user_id(state.jwt_cache.is_some(), session_id),
-        std::string::ToString::to_string,
-    );
+    let user_id = chat_user_id(state, gatekeeper_user_id, session_id);
 
     // Ensure user exists (creates if not found)
     let user = state
@@ -964,6 +990,8 @@ async fn handle_chat_message(
         max_iterations: 10,
         session_id: session.id.clone(),
         channel: "web".to_string(),
+        keep_turn: true,
+        saved_memories: None,
         user_id: user_id.clone(),
         notify: Some(notify_tx),
         synapse_override: Some(synapse),

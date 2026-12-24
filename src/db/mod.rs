@@ -47,7 +47,9 @@ pub use memory_ai::{MemoryAi, MemoryAiError};
 pub use persona::{InstalledPersona, PersonaRepo};
 pub use refund_budget::RefundBudgetRepo;
 pub use schema::SCHEMA_VERSION;
-pub use session::{Message, MessageRole, Pruned, Session, SessionRepo, is_local_user};
+pub use session::{
+    Message, MessageRole, Pruned, Session, SessionRepo, TurnMemories, is_local_user,
+};
 pub use skill::SkillRepo;
 pub use telegram::{TelegramGroupConfig, TelegramGroupConfigRepo};
 pub use usage::{UsageRecord, UsageRepo};
@@ -202,7 +204,9 @@ async fn open_test_schema(url: &str) -> Result<DbPool> {
         .await?;
     admin.pool().close().await;
 
-    open(url, Backend::Postgres, 2, Some(name)).await
+    // Enough for a race test's held transaction, the two statements racing
+    // it and a look at who waits on whom, so none of them waits on the pool
+    open(url, Backend::Postgres, 4, Some(name)).await
 }
 
 fn backend_for(url: &str) -> Result<Backend> {

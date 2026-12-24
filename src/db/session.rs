@@ -285,6 +285,117 @@ impl SessionRepo {
         })
     }
 
+    /// The user's web chat session for the app's `conversation_id`, if the
+    /// server holds one (a chat with no turns yet has none)
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn find_web_conversation(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<Session>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions
+             WHERE channel = 'web' AND channel_id = $1 AND agent_id = 'default' AND user_id = $2"
+        )))
+        .bind(conversation_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(self.pool.pool())
+        .await?;
+        row.as_ref().map(Session::from_row).transpose()
+    }
+
+    /// Add a finished turn, the user's message and the reply, together in
+    /// one transaction, and only while the session exists. The `memories`
+    /// the turn stored move with it: their source becomes this session, so
+    /// deleting it deletes them (only ones still in the session they were
+    /// stored in, and of this session's user). Returns whether it was
+    /// added: a session deleted meanwhile gets nothing, and the memories
+    /// stay where they were
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn add_turn(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        reply: &str,
+        memories: TurnMemories<'_>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.pool().begin().await?;
+
+        // Hold the session the way memory inserts do, so a delete (which
+        // locks its sessions first) either sees the turn or the turn sees
+        // the session gone. On SQLite the first write takes the database
+        if self.pool.backend() == super::Backend::Postgres
+            && sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR KEY SHARE")
+                .bind(session_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+        {
+            return Ok(false);
+        }
+
+        let asked_at = Utc::now();
+        // The reply sorts after the prompt even on a coarse clock
+        let replied_at = Utc::now().max(asked_at + chrono::Duration::microseconds(1));
+        for (role, content, at) in [
+            (MessageRole::User, prompt, asked_at),
+            (MessageRole::Assistant, reply, replied_at),
+        ] {
+            let added = sqlx::query(
+                "INSERT INTO messages (id, session_id, role, content, created_at)
+                 SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $6)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(session_id.to_string())
+            .bind(role.as_str())
+            .bind(content.to_string())
+            .bind(at.to_rfc3339())
+            .bind(session_id.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if added == 0 {
+                return Ok(false);
+            }
+        }
+
+        // Only memories still in the session they were stored in, and only
+        // the session's own user's: a turn never takes another's
+        for batch in memories.ids.chunks(ID_BATCH) {
+            let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
+            let list = (5..ids.len() + 5)
+                .map(|n| format!("${n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE memories SET source_session_id = $1, \
+                 source_channel = (SELECT channel FROM sessions WHERE id = $2) \
+                 WHERE source_session_id = $3 \
+                 AND user_id = (SELECT user_id FROM sessions WHERE id = $4) \
+                 AND id IN ({list})"
+            )))
+            .bind(session_id.to_string())
+            .bind(session_id.to_string())
+            .bind(memories.session_id.to_string())
+            .bind(session_id.to_string());
+            bind_all(query, &ids).execute(&mut *tx).await?;
+        }
+
+        sqlx::query("UPDATE sessions SET updated_at = $1 WHERE id = $2")
+            .bind(replied_at.to_rfc3339())
+            .bind(session_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Get recent messages for a session
     ///
     /// # Errors
@@ -728,6 +839,15 @@ impl SessionRepo {
     }
 }
 
+/// The memories a turn stored, and the session they are stored in now
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnMemories<'a> {
+    /// The session the memories were stored in
+    pub session_id: &'a str,
+    /// Their ids
+    pub ids: &'a [String],
+}
+
 /// What pruning old sessions deleted
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pruned {
@@ -993,6 +1113,66 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_turn_moves_only_its_own_users_memories_from_its_session() {
+        let repo = setup().await;
+        sqlx::query("INSERT INTO users (id) VALUES ('someone-else')")
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        let run = repo
+            .find_or_create("test-user", "ws_push", "test-user", "orin")
+            .await
+            .unwrap();
+        let other = repo
+            .find_or_create("test-user", "web", "conv-2", "orin")
+            .await
+            .unwrap();
+        let chat = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        seed_memories(
+            &repo,
+            &[
+                ("mine", "test-user", Some(&run.id), Some("ws_push")),
+                ("theirs", "someone-else", Some(&run.id), Some("ws_push")),
+                ("elsewhere", "test-user", Some(&other.id), Some("web")),
+            ],
+        )
+        .await;
+
+        let ids = ["mine", "theirs", "elsewhere"].map(str::to_string);
+        assert!(
+            repo.add_turn(
+                &chat.id,
+                "Hi",
+                "Hello",
+                TurnMemories {
+                    session_id: &run.id,
+                    ids: &ids,
+                },
+            )
+            .await
+            .unwrap()
+        );
+
+        let mut sources: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, source_session_id FROM memories")
+                .fetch_all(repo.pool.pool())
+                .await
+                .unwrap();
+        sources.sort();
+        assert_eq!(
+            sources,
+            [
+                ("elsewhere".to_string(), other.id.clone()),
+                ("mine".to_string(), chat.id.clone()),
+                ("theirs".to_string(), run.id.clone()),
+            ]
+        );
     }
 
     /// Assert exactly these memories are left, each still with its vector
