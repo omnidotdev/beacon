@@ -275,12 +275,13 @@ pub struct ServerFileConfig {
     pub port: Option<u16>,
 
     /// Address the API server listens on (`BEACON_API_HOST` wins). Unset,
-    /// it is loopback only unless the gateway checks an API key or sign-in
-    /// tokens, or runs in cloud mode
+    /// it is loopback only unless `BEACON_API_KEY` is set or the gateway
+    /// runs in cloud mode
     pub host: Option<String>,
 
-    /// Browser origins the API answers cross-origin requests from
-    /// (`BEACON_CORS_ORIGINS` wins). Unset, the Beacon app and localhost
+    /// Browser origins the gateway trusts (`BEACON_CORS_ORIGINS` wins): they
+    /// may read its answers, change things and open its sockets. Unset, the
+    /// Beacon app and localhost
     pub cors_origins: Option<Vec<String>>,
 
     /// Synapse AI router URL

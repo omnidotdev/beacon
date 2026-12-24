@@ -155,6 +155,7 @@ fn build_state(
         knowledge_cache_dir: std::path::PathBuf::from("/tmp/test-knowledge-cache"),
         cloud_mode,
         cors_origins: None,
+        allowed_hosts: Vec::new(),
         rate_limiter: None,
         ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
         billing_state: None,

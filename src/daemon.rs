@@ -688,6 +688,7 @@ impl Daemon {
         .static_dir(self.config.api_server.static_dir.clone())
         .host(self.config.api_server.host.clone())
         .cors_origins(self.config.api_server.cors_origins.clone())
+        .allowed_hosts(self.config.api_server.allowed_hosts.clone())
         .persona_knowledge(all_knowledge.clone())
         .max_context_tokens(self.config.persona.memory.max_context_tokens)
         .knowledge_cache_dir(self.config.knowledge_cache_dir.clone())

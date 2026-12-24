@@ -187,6 +187,12 @@ pub struct ApiServerConfig {
     /// comma-separated, > `server.cors_origins`); `None` is the default set
     pub cors_origins: Option<Vec<String>>,
 
+    /// Host names a loopback gateway also answers
+    ///
+    /// The host of `BEACON_PUBLIC_URL` and each `BEACON_ALLOWED_HOSTS` entry,
+    /// for a tunnel or proxy that forwards a public name to it
+    pub allowed_hosts: Vec<String>,
+
     /// Public URL for webhook registration (from `BEACON_PUBLIC_URL` env)
     /// When set, Telegram uses webhook mode; otherwise falls back to polling
     pub public_url: Option<String>,
@@ -698,6 +704,10 @@ impl Config {
             cors_origins: crate::api::exposure::configured_origins(
                 std::env::var("BEACON_CORS_ORIGINS").ok().as_deref(),
                 fc.server.cors_origins.as_deref(),
+            ),
+            allowed_hosts: crate::api::exposure::allowed_hosts(
+                std::env::var("BEACON_ALLOWED_HOSTS").ok().as_deref(),
+                std::env::var("BEACON_PUBLIC_URL").ok().as_deref(),
             ),
             public_url: std::env::var("BEACON_PUBLIC_URL").ok(),
             manifold_url: std::env::var("MANIFOLD_URL").ok(),

@@ -47,6 +47,8 @@ struct SocketState {
     registry: SharedNodeRegistry,
     /// Browser origins that may open the socket, `None` for the defaults
     origins: Option<Arc<[String]>>,
+    /// Host names a same-origin page may open it under
+    hosts: Arc<[String]>,
 }
 
 /// Query parameters for node WebSocket connection
@@ -151,13 +153,19 @@ pub fn router(registry: SharedNodeRegistry) -> Router {
 }
 
 /// Build node WebSocket router; browsers may open it only from `origins`
-/// (the defaults when `None`)
-pub fn ws_router(registry: SharedNodeRegistry, origins: Option<Vec<String>>) -> Router {
+/// (the defaults when `None`), or same-origin under one of `hosts`, an IP
+/// address or `localhost`
+pub fn ws_router(
+    registry: SharedNodeRegistry,
+    origins: Option<Vec<String>>,
+    hosts: Vec<String>,
+) -> Router {
     Router::new()
         .route("/node", get(ws_upgrade))
         .with_state(SocketState {
             registry,
             origins: origins.map(Into::into),
+            hosts: hosts.into(),
         })
 }
 
@@ -170,7 +178,7 @@ async fn ws_upgrade(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> axum::response::Response {
     // Checked before the upgrade itself, so a refused origin learns nothing
-    if !exposure::socket_origin_allowed(state.origins.as_deref(), &headers) {
+    if !exposure::socket_origin_allowed(state.origins.as_deref(), &state.hosts, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let ws = match ws {

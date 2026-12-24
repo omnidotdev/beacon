@@ -125,6 +125,9 @@ pub struct ApiState {
     /// Browser origins that may call the API and open its sockets, `None`
     /// for the defaults (see [`exposure`])
     pub cors_origins: Option<Vec<String>>,
+    /// Host names a loopback gateway answers besides its loopback names,
+    /// and under which a same-origin page is trusted (see [`exposure`])
+    pub allowed_hosts: Vec<String>,
     pub rate_limiter: Option<rate_limit::SharedLimiter>,
     /// Active WebSocket senders keyed by user ID, for proactive `ws_push` delivery
     pub ws_senders: Option<WsSenders>,
@@ -249,6 +252,7 @@ pub struct ApiServerBuilder {
     static_dir: Option<PathBuf>,
     host: Option<String>,
     cors_origins: Option<Vec<String>>,
+    allowed_hosts: Vec<String>,
     stt_model: String,
     tts_model: String,
     tts_voice: String,
@@ -312,6 +316,7 @@ impl ApiServerBuilder {
             static_dir: None,
             host: None,
             cors_origins: None,
+            allowed_hosts: Vec::new(),
             stt_model: "whisper-1".to_string(),
             tts_model: "tts-1".to_string(),
             tts_voice: "alloy".to_string(),
@@ -441,6 +446,14 @@ impl ApiServerBuilder {
     #[must_use]
     pub fn cors_origins(mut self, origins: Option<Vec<String>>) -> Self {
         self.cors_origins = origins;
+        self
+    }
+
+    /// Set the host names a loopback gateway answers besides its own
+    /// loopback names (see [`exposure::allowed_hosts`])
+    #[must_use]
+    pub fn allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_hosts = hosts;
         self
     }
 
@@ -720,6 +733,7 @@ impl ApiServerBuilder {
                 .unwrap_or_else(|| PathBuf::from(".cache/omni/knowledge")),
             cloud_mode: self.cloud_mode,
             cors_origins: self.cors_origins,
+            allowed_hosts: self.allowed_hosts,
             rate_limiter,
             ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
             billing_state,
@@ -838,6 +852,7 @@ impl ApiServer {
                 nodes::ws_router(
                     self.state.node_registry.clone(),
                     self.state.cors_origins.clone(),
+                    self.state.allowed_hosts.clone(),
                 ),
             )
             .nest(
@@ -903,9 +918,12 @@ impl ApiServer {
     fn browser_guards(&self, router: Router) -> Router {
         // A page on another site may not change anything, even with a
         // request CORS lets through unasked
-        let origins: Option<Arc<[String]>> = self.state.cors_origins.clone().map(Into::into);
+        let policy = exposure::OriginPolicy {
+            origins: self.state.cors_origins.clone(),
+            hosts: self.state.allowed_hosts.clone(),
+        };
         let router = router.layer(axum::middleware::from_fn_with_state(
-            origins,
+            Arc::new(policy),
             exposure::origin_guard,
         ));
 
@@ -914,7 +932,10 @@ impl ApiServer {
         let listen = self.listen_host();
         let router = if exposure::is_loopback(&listen) {
             router.layer(axum::middleware::from_fn_with_state(
-                Arc::<str>::from(listen),
+                Arc::new(exposure::HostWhitelist::new(
+                    &listen,
+                    &self.state.allowed_hosts,
+                )),
                 exposure::loopback_host_guard,
             ))
         } else {
@@ -1305,6 +1326,232 @@ mod tests {
         )
         .await;
         assert_ne!(read, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_cloud_gateway_takes_changes_from_the_app() {
+        let router = builder(Some("test-api-key"))
+            .await
+            .cloud_mode(true)
+            .jwt_cache(Arc::new(jwt::JwksCache::with_test_key(TEST_ISSUER)))
+            .build()
+            .router();
+        let status = status_with(
+            &router,
+            "POST",
+            "/api/personas/orin/activate",
+            &[
+                ("host", "gateway.beacon.omni.dev"),
+                ("origin", "https://beacon.omni.dev"),
+            ],
+        )
+        .await;
+        assert!(!refused(status), "{status}");
+    }
+
+    /// A loopback gateway that a tunnel reaches as `beacon.example.com`, its
+    /// `BEACON_PUBLIC_URL`
+    async fn tunneled_router() -> Router {
+        builder(None)
+            .await
+            .allowed_hosts(exposure::allowed_hosts(
+                None,
+                Some("https://beacon.example.com"),
+            ))
+            .build()
+            .router()
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_to_a_loopback_gateway_is_answered_under_its_public_name() {
+        let router = tunneled_router().await;
+        let tunneled = status_with(
+            &router,
+            "GET",
+            "/api/personas",
+            &[("host", "beacon.example.com")],
+        )
+        .await;
+        assert_ne!(tunneled, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status_with(
+                &router,
+                "GET",
+                "/api/personas",
+                &[("host", "other.example")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Its own web UI, served under that name, may change things
+        let same_origin = status_with(
+            &router,
+            "POST",
+            "/api/personas/orin/activate",
+            &[
+                ("host", "beacon.example.com"),
+                ("origin", "https://beacon.example.com"),
+            ],
+        )
+        .await;
+        assert_ne!(same_origin, StatusCode::FORBIDDEN);
+    }
+
+    /// The status of a socket upgrade to `path` with these extra `headers`
+    async fn upgrade_with(router: &Router, path: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_page_opens_the_sockets_only_under_a_fixed_name() {
+        // Under an allowed name
+        let tunneled = tunneled_router().await;
+        for path in ["/ws/chat/some-chat", "/ws/node"] {
+            let status = upgrade_with(
+                &tunneled,
+                path,
+                &[
+                    ("host", "beacon.example.com"),
+                    ("origin", "https://beacon.example.com"),
+                ],
+            )
+            .await;
+            assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+
+        // Under an IP address, on a gateway listening on every interface
+        let keyed = server_router(Some("test-api-key")).await;
+        let key = ("authorization", "Bearer test-api-key");
+        for path in ["/ws/chat/some-chat", "/ws/node"] {
+            let lan = upgrade_with(
+                &keyed,
+                path,
+                &[
+                    ("host", "192.0.2.10:18790"),
+                    ("origin", "http://192.0.2.10:18790"),
+                    key,
+                ],
+            )
+            .await;
+            assert_ne!(lan, StatusCode::FORBIDDEN, "{path}");
+
+            // A rebound name matches itself, so it never counts
+            let rebound = upgrade_with(
+                &keyed,
+                path,
+                &[
+                    ("host", "rebound.example:18790"),
+                    ("origin", "http://rebound.example:18790"),
+                    key,
+                ],
+            )
+            .await;
+            assert_eq!(rebound, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_webhook_passes_the_host_and_origin_checks() {
+        let router = tunneled_router().await;
+        let webhook = status_with(
+            &router,
+            "POST",
+            "/api/webhooks/vortex",
+            &[
+                ("host", "beacon.example.com"),
+                ("origin", "https://elsewhere.example"),
+            ],
+        )
+        .await;
+        assert_ne!(webhook, StatusCode::FORBIDDEN, "{webhook}");
+        // Anything else from that origin is still refused
+        assert_eq!(
+            status_with(
+                &router,
+                "POST",
+                "/api/personas/orin/activate",
+                &[
+                    ("host", "beacon.example.com"),
+                    ("origin", "https://elsewhere.example")
+                ],
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_registers_again_replaces_its_old_socket() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server_router(None).await;
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let register = serde_json::json!({
+            "type": "register",
+            "device_id": "phone",
+            "display_name": null,
+            "platform": "ios",
+            "device_family": null,
+            "caps": [],
+            "commands": [],
+        });
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/node"))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(register.to_string().into()))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(reply["type"], "registered");
+            sockets.push(socket);
+        }
+
+        // The first socket is closed once the second takes its place
+        let mut first = sockets.remove(0);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match first.next().await {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the replaced socket closes");
     }
 
     #[tokio::test]

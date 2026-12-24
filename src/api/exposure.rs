@@ -5,11 +5,12 @@
 //! unless told otherwise. What a page in the user's browser can do is
 //! limited by origin: CORS lets only the whitelisted origins (the Beacon app
 //! and localhost by default) read responses, a request that carries any
-//! other `Origin` is refused unless it is a `GET`, `HEAD` or `OPTIONS`, and
-//! so is a socket upgrade from one. A gateway on loopback also refuses any
-//! `Host` but its own loopback names, so a page cannot reach it through a
+//! other `Origin` (and is not same-origin) is refused unless it is a `GET`,
+//! `HEAD` or `OPTIONS` or goes to a webhook, and so is a socket upgrade from
+//! one. A gateway on loopback also refuses any `Host` but its own loopback
+//! names and the [`allowed_hosts`], so a page cannot reach it through a
 //! rebound domain name. Clients outside a browser send no `Origin` and are
-//! not limited by any of this
+//! not limited by the origin checks
 
 use std::net::IpAddr;
 
@@ -125,17 +126,23 @@ pub fn origin_allowed(configured: Option<&[String]>, origin: &str) -> bool {
     )
 }
 
-/// Whether a WebSocket upgrade with these `headers` may go ahead
+/// Whether a request with these `headers` comes from a trusted page
 ///
-/// Browsers do not apply CORS to sockets, so the upgrade checks the origin
-/// itself: a request with no `Origin` comes from a native client and goes
-/// ahead, one from a browser needs an allowed origin
+/// A request with no `Origin` comes from a native client and is trusted.
+/// One from a browser needs an allowed origin, or to be same-origin under a
+/// host name no page can rebind (see [`same_origin`]). Browsers do not
+/// apply CORS to sockets, so socket upgrades check this themselves
 #[must_use]
-pub fn socket_origin_allowed(configured: Option<&[String]>, headers: &HeaderMap) -> bool {
+pub fn socket_origin_allowed(
+    configured: Option<&[String]>,
+    hosts: &[String],
+    headers: &HeaderMap,
+) -> bool {
     headers.get(ORIGIN).is_none_or(|origin| {
-        origin
-            .to_str()
-            .is_ok_and(|origin| origin_allowed(configured, origin))
+        same_origin(headers, hosts)
+            || origin
+                .to_str()
+                .is_ok_and(|origin| origin_allowed(configured, origin))
     })
 }
 
@@ -150,16 +157,94 @@ pub fn socket_origin_allowed(configured: Option<&[String]>, headers: &HeaderMap)
 ///
 /// Returns `403 Forbidden` for such a request
 pub async fn origin_guard(
-    State(origins): State<Option<std::sync::Arc<[String]>>>,
+    State(policy): State<std::sync::Arc<OriginPolicy>>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if !reads && !socket_origin_allowed(origins.as_deref(), req.headers()) {
-        tracing::debug!(path = %req.uri().path(), "refused a request from a disallowed origin");
+    // Webhooks come from other services, which check their own secret or
+    // signature, whatever origin they claim
+    let webhook = req.uri().path().starts_with("/api/webhooks/");
+    if !reads
+        && !webhook
+        && !socket_origin_allowed(policy.origins.as_deref(), &policy.hosts, req.headers())
+    {
+        tracing::warn!(
+            path = %req.uri().path(),
+            origin = %shown(req.headers().get(ORIGIN)),
+            "refused a change from a disallowed origin"
+        );
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(req).await)
+}
+
+/// What [`origin_guard`] trusts
+#[derive(Debug, Clone, Default)]
+pub struct OriginPolicy {
+    /// Browser origins allowed, `None` for the defaults
+    pub origins: Option<Vec<String>>,
+    /// Host names a same-origin request may use (see [`allowed_hosts`])
+    pub hosts: Vec<String>,
+}
+
+/// Whether the request's `Origin` names the same host and port as its
+/// `Host`: a page the gateway itself served, such as its own web UI
+///
+/// Only for a `Host` no page can rebind: an IP address, `localhost`, or one
+/// of `hosts`. A page that rebinds its own domain name to the gateway sends
+/// a matching `Origin` and `Host` under that name, so a name not on the
+/// list never counts
+fn same_origin(headers: &HeaderMap, hosts: &[String]) -> bool {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let (Some(origin), Some(host)) = (header(ORIGIN), header(HOST)) else {
+        return false;
+    };
+    let name = host_name(host);
+    let fixed = name.parse::<IpAddr>().is_ok() || name == "localhost" || hosts.contains(&name);
+    fixed
+        && origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host.trim()))
+}
+
+/// A header value for a log line, cut short so a long one cannot flood logs
+fn shown(value: Option<&HeaderValue>) -> String {
+    const MAX: usize = 64;
+    let Some(value) = value else {
+        return "-".to_string();
+    };
+    let text = String::from_utf8_lossy(value.as_bytes());
+    if text.chars().count() > MAX {
+        format!("{}...", text.chars().take(MAX).collect::<String>())
+    } else {
+        text.into_owned()
+    }
+}
+
+/// The host names a loopback gateway answers besides its loopback names
+///
+/// Each entry of `BEACON_ALLOWED_HOSTS` (`env`, comma separated) and the
+/// host of `BEACON_PUBLIC_URL` (`public_url`), lowercase and without ports.
+/// A tunnel or proxy that forwards a public name to a gateway on 127.0.0.1
+/// needs that name here
+#[must_use]
+pub fn allowed_hosts(env: Option<&str>, public_url: Option<&str>) -> Vec<String> {
+    let public = public_url
+        .and_then(|url| url.trim().parse::<axum::http::Uri>().ok())
+        .and_then(|uri| uri.host().map(str::to_string));
+    let mut hosts: Vec<String> = env
+        .unwrap_or_default()
+        .split(',')
+        .map(str::to_string)
+        .chain(public)
+        .map(|host| host_name(&host))
+        .filter(|host| !host.is_empty())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
 }
 
 /// The host name in a `Host` value, without its port, lowercase
@@ -175,18 +260,41 @@ fn host_name(host: &str) -> String {
     host.split(':').next().unwrap_or_default().to_string()
 }
 
-/// Whether a request naming `host` may reach a gateway that listens on the
-/// loopback address `listen`: `localhost`, `127.0.0.1` and `::1` on any
-/// port, and `listen` itself
-#[must_use]
-pub fn loopback_host_allowed(listen: &str, host: &str) -> bool {
-    let name = host_name(host);
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1") || name == host_name(listen)
+/// The host names a gateway on loopback answers to
+#[derive(Debug, Clone)]
+pub struct HostWhitelist {
+    /// The loopback address it listens on
+    listen: String,
+    /// Further names (see [`allowed_hosts`]), normalized
+    extra: Vec<String>,
+}
+
+impl HostWhitelist {
+    /// The names for a gateway listening on `listen`, plus `extra`
+    #[must_use]
+    pub fn new(listen: &str, extra: &[String]) -> Self {
+        Self {
+            listen: host_name(listen),
+            extra: extra.iter().map(|host| host_name(host)).collect(),
+        }
+    }
+
+    /// Whether a request naming `host` may reach the gateway
+    ///
+    /// That is `localhost`, `127.0.0.1` and `::1` on any port, the listen
+    /// address, and the extra names
+    #[must_use]
+    pub fn allows(&self, host: &str) -> bool {
+        let name = host_name(host);
+        matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
+            || name == self.listen
+            || self.extra.contains(&name)
+    }
 }
 
 /// Refuse a request for any host name but the gateway's own loopback names
 ///
-/// See [`loopback_host_allowed`]. A page that rebinds its domain name to
+/// See [`HostWhitelist::allows`]. A page that rebinds its domain name to
 /// 127.0.0.1 reaches the gateway under that name, so this stops it. Only
 /// applied when the gateway listens on loopback; a request with no `Host`
 /// (which no browser sends) goes ahead
@@ -195,7 +303,7 @@ pub fn loopback_host_allowed(listen: &str, host: &str) -> bool {
 ///
 /// Returns `403 Forbidden` for such a request
 pub async fn loopback_host_guard(
-    State(listen): State<std::sync::Arc<str>>,
+    State(whitelist): State<std::sync::Arc<HostWhitelist>>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
@@ -209,8 +317,13 @@ pub async fn loopback_host_guard(
                 .authority()
                 .map(|authority| authority.as_str().to_string())
         });
-    if host.is_some_and(|host| !loopback_host_allowed(&listen, &host)) {
-        tracing::debug!(path = %req.uri().path(), "refused a request for another host name");
+    if let Some(host) = host.filter(|host| !whitelist.allows(host)) {
+        tracing::warn!(
+            path = %req.uri().path(),
+            host = %shown(HeaderValue::from_str(&host).ok().as_ref()),
+            "refused a request for a host name this gateway does not answer; \
+             add it to BEACON_ALLOWED_HOSTS if a tunnel or proxy forwards it here"
+        );
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(req).await)
@@ -312,6 +425,7 @@ mod tests {
 
     #[test]
     fn a_loopback_gateway_answers_only_its_own_names() {
+        let whitelist = HostWhitelist::new("127.0.0.1", &[]);
         for host in [
             "localhost",
             "localhost:18790",
@@ -320,7 +434,7 @@ mod tests {
             "[::1]",
             "LOCALHOST:3000",
         ] {
-            assert!(loopback_host_allowed("127.0.0.1", host), "{host}");
+            assert!(whitelist.allows(host), "{host}");
         }
         for host in [
             "evil.example",
@@ -328,9 +442,74 @@ mod tests {
             "127.0.0.1.evil.example",
             "192.0.2.10:18790",
         ] {
-            assert!(!loopback_host_allowed("127.0.0.1", host), "{host}");
+            assert!(!whitelist.allows(host), "{host}");
         }
-        assert!(loopback_host_allowed("127.0.0.2", "127.0.0.2:18790"));
+        assert!(HostWhitelist::new("127.0.0.2", &[]).allows("127.0.0.2:18790"));
+    }
+
+    #[test]
+    fn a_tunnel_name_can_be_whitelisted() {
+        let hosts = allowed_hosts(
+            Some(" Gateway.Example.com , other.example:8443,,"),
+            Some("https://beacon.example.com/hooks"),
+        );
+        assert_eq!(
+            hosts,
+            ["beacon.example.com", "gateway.example.com", "other.example"]
+        );
+        assert!(allowed_hosts(None, None).is_empty());
+        assert!(allowed_hosts(Some(""), Some("not a url")).is_empty());
+
+        let whitelist = HostWhitelist::new("127.0.0.1", &hosts);
+        assert!(whitelist.allows("beacon.example.com"));
+        assert!(whitelist.allows("BEACON.example.com:443"));
+        assert!(whitelist.allows("other.example:8443"));
+        assert!(!whitelist.allows("evil.example"));
+    }
+
+    #[test]
+    fn a_same_origin_request_matches_host_and_port() {
+        let headers = |origin: &str, host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+            headers.insert(HOST, HeaderValue::from_str(host).unwrap());
+            headers
+        };
+        let hosts = vec!["beacon.example.com".to_string()];
+        assert!(same_origin(
+            &headers("http://192.0.2.10:18790", "192.0.2.10:18790"),
+            &[]
+        ));
+        assert!(same_origin(
+            &headers("http://localhost:18790", "localhost:18790"),
+            &[]
+        ));
+        assert!(same_origin(
+            &headers("https://Beacon.Example.com", "beacon.example.com"),
+            &hosts
+        ));
+        assert!(!same_origin(
+            &headers("https://evil.example", "beacon.example.com"),
+            &hosts
+        ));
+        assert!(!same_origin(
+            &headers("http://192.0.2.10:3000", "192.0.2.10:18790"),
+            &[]
+        ));
+        assert!(!same_origin(&HeaderMap::new(), &hosts));
+        // A rebound name matches itself, so it never counts
+        assert!(!same_origin(
+            &headers("http://rebound.example:18790", "rebound.example:18790"),
+            &hosts
+        ));
+    }
+
+    #[test]
+    fn a_long_header_is_cut_short_in_logs() {
+        let long = HeaderValue::from_str(&"a".repeat(500)).unwrap();
+        assert_eq!(shown(Some(&long)).len(), 64 + 3);
+        assert_eq!(shown(Some(&HeaderValue::from_static("short"))), "short");
+        assert_eq!(shown(None), "-");
     }
 
     #[test]
@@ -379,14 +558,29 @@ mod tests {
             headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
             headers
         };
-        assert!(socket_origin_allowed(None, &HeaderMap::new()));
+        assert!(socket_origin_allowed(None, &[], &HeaderMap::new()));
         assert!(socket_origin_allowed(
             None,
+            &[],
             &with_origin("https://beacon.omni.dev")
         ));
         assert!(!socket_origin_allowed(
             None,
+            &[],
             &with_origin("https://evil.example")
+        ));
+
+        // Same-origin counts only under a name no page can rebind
+        let mut lan = with_origin("http://192.0.2.10:18790");
+        lan.insert(HOST, HeaderValue::from_static("192.0.2.10:18790"));
+        assert!(socket_origin_allowed(None, &[], &lan));
+        let mut rebound = with_origin("http://rebound.example:18790");
+        rebound.insert(HOST, HeaderValue::from_static("rebound.example:18790"));
+        assert!(!socket_origin_allowed(None, &[], &rebound));
+        assert!(socket_origin_allowed(
+            None,
+            &["rebound.example".to_string()],
+            &rebound
         ));
     }
 }

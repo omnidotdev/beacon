@@ -194,7 +194,11 @@ async fn ws_upgrade(
 ) -> axum::response::Response {
     // Browsers do not apply CORS to sockets, so a page on another site
     // could open this one unless the upgrade checks the origin
-    if !super::exposure::socket_origin_allowed(state.cors_origins.as_deref(), &headers) {
+    if !super::exposure::socket_origin_allowed(
+        state.cors_origins.as_deref(),
+        &state.allowed_hosts,
+        &headers,
+    ) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let ws = match ws {
