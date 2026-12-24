@@ -457,10 +457,48 @@ impl SessionRepo {
             .await
     }
 
+    /// Delete a self-hosted gateway's local chat `channel_id`: the one
+    /// `user_id` (the user a signed-out socket on it runs as) owns, and a
+    /// legacy local chat (`LEGACY_LOCAL_CHAT`) with that id along with its
+    /// owner's app memories
+    ///
+    /// Returns the number of conversations deleted
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn delete_local_web_conversation(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+    ) -> Result<u64> {
+        let mut deleted = self
+            .delete_web_conversations(user_id, Some(channel_id))
+            .await?;
+
+        let legacy =
+            format!("SELECT s.id FROM sessions s WHERE {LEGACY_LOCAL_CHAT} AND s.user_id = $1");
+        let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM ({legacy}) legacy"
+        )))
+        .bind(channel_id.to_string())
+        .fetch_one(self.pool.pool())
+        .await?;
+        // Checked first, so a chat id that names no legacy chat never sweeps
+        // the memories of a user by that id
+        if held > 0 {
+            deleted += self
+                .delete_conversations(&legacy, &[channel_id], &[channel_id], true)
+                .await?;
+        }
+        Ok(deleted)
+    }
+
     /// Delete every app conversation of a self-hosted gateway's local
     /// people: the web chats and `ws_push` sessions of every user
-    /// [`is_local_user`] counts as local. A signed-in user's are never among
-    /// them, so this never reaches everyone
+    /// [`is_local_user`] counts as local, and of every owner of only
+    /// legacy local chats (`LEGACY_LOCAL_CHAT`). A signed-in user's are never
+    /// among them, so this never reaches everyone
     ///
     /// Returns the number of conversations deleted
     ///
@@ -474,11 +512,19 @@ impl SessionRepo {
         )
         .fetch_all(self.pool.pool())
         .await?;
-        let local: Vec<&str> = owners
+        let legacy: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT s.user_id FROM sessions s WHERE {LEGACY_LOCAL_CHAT}"
+        )))
+        .fetch_all(self.pool.pool())
+        .await?;
+        let mut local: Vec<&str> = owners
             .iter()
             .map(String::as_str)
             .filter(|user| is_local_user(user))
+            .chain(legacy.iter().map(String::as_str))
             .collect();
+        local.sort_unstable();
+        local.dedup();
 
         let mut deleted = 0;
         for batch in local.chunks(ID_BATCH) {
@@ -693,13 +739,33 @@ pub struct Pruned {
 
 /// Whether `user_id` is a local person's rather than a signed-in user's
 ///
-/// Gatekeeper ids are UUIDs, so a signed-in user's id is exactly one shaped
-/// like a hyphenated UUID; signed-out (`anon-`, `web-user-`, `local-`) and
-/// other ids are local. The one check every local scope uses
+/// This assumes every signed-in id comes from Gatekeeper, whose user ids
+/// are hyphenated UUIDs (`crypto.randomUUID()`), and that a signed-out id
+/// never has that shape: signed-out sockets run as `anon-`, `local-` or
+/// `web-user-` ids, and other channels use their own prefixes. So an id is a
+/// signed-in user's exactly when it is shaped like a hyphenated UUID. The
+/// one check every local scope uses (conversation deletes, memory routes,
+/// `ws_push` sessions)
+///
+/// An identity provider whose user ids are not UUIDs breaks that
+/// assumption: its signed-in users would count as local, so a local
+/// gateway's local scope (no tokens or API key) and the operator's clear
+/// all would reach their chats and memories. Such a provider needs its own
+/// marker for signed-in ids before this check can trust it
 #[must_use]
 pub const fn is_local_user(user_id: &str) -> bool {
     user_id.len() != 36 || uuid::Uuid::try_parse(user_id).is_err()
 }
+
+/// Whether the web session `s` is a legacy local chat: one a signed-out
+/// socket kept on a gateway that checked no tokens before signed-out
+/// sockets were namespaced, so it ran as its chat's own id (`user_id =
+/// channel_id`), and whose owner has no other kind of web chat. A
+/// signed-in user's chats pair their Gatekeeper id with other conversation
+/// ids, so theirs never match
+const LEGACY_LOCAL_CHAT: &str = "s.channel = 'web' AND s.user_id = s.channel_id \
+     AND NOT EXISTS (SELECT 1 FROM sessions o \
+         WHERE o.channel = 'web' AND o.user_id = s.user_id AND o.channel_id <> o.user_id)";
 
 /// How many ids one statement lists, within every backend's placeholder limit
 pub(super) const ID_BATCH: usize = 500;

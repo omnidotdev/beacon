@@ -210,6 +210,18 @@ async fn gateway(checks: Checks) -> Gateway {
             "/api/memories",
             beacon_gateway::api::life_json::router(Arc::clone(&state)),
         )
+        .nest(
+            "/api/admin",
+            beacon_gateway::api::admin::router(Arc::clone(&state)),
+        )
+        .nest(
+            "/api/knowledge",
+            beacon_gateway::api::knowledge::router(Arc::clone(&state)),
+        )
+        .nest(
+            "/api",
+            beacon_gateway::api::usage::router(Arc::clone(&state)),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state,
             beacon_gateway::api::auth::cloud_route_guard,
@@ -306,6 +318,32 @@ impl Gateway {
         )
         .with_source(push.id, "ws_push".to_string());
         MemoryRepo::new(self.db.clone()).add(&memory).await.unwrap();
+    }
+
+    /// Keep a chat the way a signed-out socket did on a gateway that checked
+    /// no tokens before signed-out ids were namespaced: under the chat's own
+    /// id as its user, with a message and a memory from it
+    async fn seed_legacy(&self, conversation: &str) {
+        create_test_user(&self.db, conversation).await;
+        let chat = create_test_session(&self.db, conversation, "web", conversation, "orin").await;
+        SessionRepo::new(self.db.clone())
+            .add_message(&chat.id, MessageRole::User, "hello")
+            .await
+            .unwrap();
+        let memory = Memory::new(
+            conversation.to_string(),
+            MemoryCategory::Fact,
+            "legacy fact".to_string(),
+        )
+        .with_source(chat.id, "web".to_string());
+        MemoryRepo::new(self.db.clone()).add(&memory).await.unwrap();
+    }
+
+    async fn message_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
     }
 
     /// The users with a `ws_push` session left
@@ -494,6 +532,74 @@ async fn a_local_gateway_never_reaches_a_former_signed_in_user() {
     );
     assert_eq!(gateway.push_users().await, [CAROL]);
     assert_eq!(gateway.memory_count(CAROL).await, 1);
+}
+
+/// A chat kept under its own id by a signed-out socket before signed-out
+/// ids were namespaced
+const LEGACY: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+
+#[tokio::test]
+async fn deleting_a_legacy_local_chat_deletes_it_and_its_memories() {
+    let gateway = gateway(Checks::Nothing).await;
+    gateway.seed_legacy(LEGACY).await;
+    let messages = gateway.message_count().await;
+
+    assert_eq!(
+        gateway
+            .send(
+                As::Nobody,
+                "DELETE",
+                &format!("/api/conversations/{LEGACY}"),
+                None
+            )
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+    assert_eq!(gateway.memory_count(LEGACY).await, 0);
+    assert_eq!(gateway.message_count().await, messages - 1);
+
+    // A signed-in user's id as a chat id names no legacy chat: all of
+    // Alice's stays
+    assert_eq!(
+        gateway
+            .send(
+                As::Nobody,
+                "DELETE",
+                &format!("/api/conversations/{ALICE}"),
+                None
+            )
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+    assert_eq!(gateway.memory_count(ALICE).await, 1);
+}
+
+#[tokio::test]
+async fn clear_all_sweeps_legacy_local_chats_and_keeps_signed_in_users() {
+    for (checks, who) in [
+        (Checks::Nothing, As::Nobody),
+        (Checks::TokensAndApiKey, As::Operator),
+    ] {
+        let gateway = gateway(checks).await;
+        gateway.seed_legacy(LEGACY).await;
+        // Carol signed in and has no web chats left, only scheduled pushes
+        gateway.seed_push_only(CAROL).await;
+
+        assert_eq!(
+            gateway
+                .send(who, "DELETE", "/api/conversations", None)
+                .await,
+            StatusCode::OK
+        );
+        assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+        assert_eq!(gateway.memory_count(LEGACY).await, 0);
+        for user in [ALICE, BOB, CAROL] {
+            assert_eq!(gateway.memory_count(user).await, 1, "{user}");
+        }
+        assert_eq!(gateway.push_users().await, [CAROL]);
+    }
 }
 
 #[tokio::test]
@@ -687,4 +793,36 @@ async fn cloud_memories_take_only_the_operator_key() {
         StatusCode::NO_CONTENT,
     )
     .await;
+}
+
+// --- Operator routes ---
+
+const OPERATOR_ROUTES: &[&str] = &["/api/admin/sessions", "/api/knowledge/packs", "/api/usage"];
+
+#[tokio::test]
+async fn a_valid_token_never_opens_operator_routes_on_a_self_hosted_gateway() {
+    // No API key configured: refused outright
+    let gateway = gateway(Checks::Tokens).await;
+    for uri in OPERATOR_ROUTES {
+        assert_eq!(
+            gateway.send(As::User(ALICE), "GET", uri, None).await,
+            StatusCode::FORBIDDEN,
+            "{uri}"
+        );
+    }
+
+    // A key configured: a token is not it
+    let gateway = self::gateway(Checks::TokensAndApiKey).await;
+    for uri in OPERATOR_ROUTES {
+        assert_eq!(
+            gateway.send(As::User(ALICE), "GET", uri, None).await,
+            StatusCode::UNAUTHORIZED,
+            "{uri}"
+        );
+        let status = gateway.send(As::Operator, "GET", uri, None).await;
+        assert!(
+            !matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+            "{uri}: {status}"
+        );
+    }
 }

@@ -258,6 +258,15 @@ async fn authorize(
     }
 }
 
+/// A 500 with a generic `message`, logging the error itself server-side
+fn failed(error: &dyn std::fmt::Display, code: &str, message: &str) -> Refusal {
+    tracing::error!(error = %error, code, "{message}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        error_response(code, message),
+    )
+}
+
 // --- Handlers ---
 
 /// Export memories as life.json format
@@ -277,12 +286,7 @@ async fn export_memories(
         query.limit,
     )
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response("export_error", &e.to_string()),
-        )
-    })?;
+    .map_err(|e| failed(&e, "export_error", "Could not export memories"))?;
 
     Ok(Json(ExportResponse {
         life_json: result.life_json,
@@ -302,9 +306,10 @@ async fn import_memories(
     let content_str = match req.content {
         serde_json::Value::String(s) => s,
         other => serde_json::to_string(&other).map_err(|e| {
+            tracing::debug!(error = %e, "could not read life.json content");
             (
                 StatusCode::BAD_REQUEST,
-                error_response("invalid_content", &e.to_string()),
+                error_response("invalid_content", "The life.json content could not be read"),
             )
         })?,
     };
@@ -317,12 +322,16 @@ async fn import_memories(
     )
     .await
     .map_err(|e| {
-        let (status, code) = if e.to_string().contains("parse") || e.to_string().contains("JSON") {
-            (StatusCode::BAD_REQUEST, "parse_error")
+        let detail = e.to_string();
+        if detail.contains("parse") || detail.contains("JSON") {
+            tracing::debug!(error = %detail, "could not parse life.json");
+            (
+                StatusCode::BAD_REQUEST,
+                error_response("parse_error", "The life.json content could not be read"),
+            )
         } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, "import_error")
-        };
-        (status, error_response(code, &e.to_string()))
+            failed(&e, "import_error", "Could not import memories")
+        }
     })?;
 
     Ok((
@@ -350,12 +359,7 @@ async fn crud_list_memories(
         .memory_repo
         .list(&query.user_id, category)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response("db_error", &e.to_string()),
-            )
-        })?;
+        .map_err(|e| failed(&e, "db_error", "Could not list memories"))?;
 
     let mut dtos: Vec<MemoryDto> = memories.iter().map(MemoryDto::from).collect();
     if let Some(limit) = query.limit {
@@ -381,12 +385,7 @@ async fn search_memories(
         .memory_repo
         .search(&query.user_id, &query.q)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response("db_error", &e.to_string()),
-            )
-        })?;
+        .map_err(|e| failed(&e, "db_error", "Could not search memories"))?;
 
     let dtos: Vec<MemoryDto> = memories.iter().take(limit).map(MemoryDto::from).collect();
     let count = dtos.len();
@@ -415,12 +414,11 @@ async fn create_memory(
         memory = memory.with_tag(tag);
     }
 
-    state.memory_repo.add(&memory).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response("db_error", &e.to_string()),
-        )
-    })?;
+    state
+        .memory_repo
+        .add(&memory)
+        .await
+        .map_err(|e| failed(&e, "db_error", "Could not save the memory"))?;
 
     Ok((StatusCode::CREATED, Json(MemoryDto::from(&memory))))
 }
@@ -441,13 +439,7 @@ async fn delete_memory(
             error_response("not_found", &format!("memory {id} not found")),
         )
     };
-    let db_error = |e: crate::Error| {
-        tracing::error!(error = %e, "could not delete a memory");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response("db_error", "Could not delete the memory"),
-        )
-    };
+    let db_error = |e: crate::Error| failed(&e, "db_error", "Could not delete the memory");
     let memory = state
         .memory_repo
         .get_without_access_update(&id)

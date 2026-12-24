@@ -74,19 +74,27 @@ async fn delete_one(
     if !valid_id(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // The local person's chat is the one a signed-out socket on it runs as
-    let user = match scope(&state, identity.as_deref(), &headers).await? {
-        Owner::User(user_id) => user_id,
-        Owner::Local => super::websocket::signed_out_user_id(state.jwt_cache.is_some(), &id),
-    };
-    let deleted = state
-        .session_repo
-        .delete_web_conversations(&user, Some(&id))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "could not delete a conversation's history");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let deleted = match scope(&state, identity.as_deref(), &headers).await? {
+        Owner::User(user_id) => {
+            state
+                .session_repo
+                .delete_web_conversations(&user_id, Some(&id))
+                .await
+        }
+        // The local chat is the one a signed-out socket on it runs as, or a
+        // legacy one kept under its own id
+        Owner::Local => {
+            let user = super::websocket::signed_out_user_id(state.jwt_cache.is_some(), &id);
+            state
+                .session_repo
+                .delete_local_web_conversation(&user, &id)
+                .await
+        }
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, "could not delete a conversation's history");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(Json(Deleted { deleted }))
 }
 
