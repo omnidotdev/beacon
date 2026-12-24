@@ -70,7 +70,7 @@ impl std::fmt::Display for AuthMode {
 }
 
 /// Gateway authentication configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthConfig {
     /// Authentication mode
     pub mode: AuthMode,
@@ -84,6 +84,14 @@ pub struct AuthConfig {
     /// Allow unauthenticated access from local/LAN addresses
     pub allow_local_bypass: bool,
 }
+
+crate::config::redact::redacted_debug!(AuthConfig {
+    mode,
+    allow_local_bypass,
+} secret {
+    token,
+    password_hash,
+});
 
 impl Default for AuthConfig {
     fn default() -> Self {

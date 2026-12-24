@@ -1563,6 +1563,7 @@ mod tests {
                 ))),
                 google_chat: Some(Arc::new(webhooks::google_chat::ChatAuth::with_test_key(
                     "123456789",
+                    None,
                 ))),
             })
             .build()
@@ -1604,7 +1605,11 @@ mod tests {
                 }))
             )
         };
-        let activity = |service_url: &str| serde_json::json!({ "type": "conversationUpdate", "serviceUrl": service_url });
+        let activity = |service_url: &str| {
+            serde_json::json!({
+                "type": "conversationUpdate", "serviceUrl": service_url, "channelId": "msteams",
+            })
+        };
         let deliver = |auth: Option<String>, service_url: &'static str| {
             let router = router.clone();
             async move {
@@ -1649,6 +1654,35 @@ mod tests {
             .await,
             StatusCode::FORBIDDEN
         );
+
+        // A token that names no service URL
+        let unbound = format!(
+            "Bearer {}",
+            sign(&serde_json::json!({
+                "iss": webhooks::teams::ISSUER, "aud": "teams-app-id", "exp": at(600),
+            }))
+        );
+        assert_eq!(
+            deliver(Some(unbound), official).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // A channel the signing key is not endorsed for, or none
+        for channel in [serde_json::json!("skype"), serde_json::Value::Null] {
+            let mut other_channel = activity(official);
+            other_channel["channelId"] = channel;
+            let auth = token("teams-app-id", official);
+            assert_eq!(
+                post_json(
+                    &router,
+                    "/api/webhooks/teams",
+                    &[("authorization", &auth)],
+                    other_channel,
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
+        }
     }
 
     #[tokio::test]

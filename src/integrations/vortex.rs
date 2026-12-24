@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 /// Client for the Vortex scheduling service
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VortexClient {
     /// HTTP client
     client: Client,
@@ -19,6 +19,13 @@ pub struct VortexClient {
     /// Optional API key for authentication
     api_key: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(VortexClient {
+    client,
+    base_url,
+} secret {
+    api_key,
+});
 
 impl VortexClient {
     /// Create a new Vortex client

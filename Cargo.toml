@@ -97,6 +97,10 @@ croner = "2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hmac = "0.12"
 sha2 = "0.10"
+# Twilio signs webhooks with HMAC-SHA1
+sha1 = "0.10"
+# Feishu encrypts events with AES-256-CBC; already in the tree through rustls
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 rand = "0.8"
 hex = "0.4"
 base64 = "0.22"

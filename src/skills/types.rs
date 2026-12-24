@@ -148,7 +148,7 @@ pub struct SkillSnapshot {
 }
 
 /// A single skill entry within a snapshot
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotEntry {
     pub name: String,
     pub version: Option<String>,
@@ -159,6 +159,17 @@ pub struct SnapshotEntry {
     #[serde(default)]
     pub skill_env: HashMap<String, String>,
 }
+
+crate::config::redact::redacted_debug!(SnapshotEntry {
+    name,
+    version,
+    source,
+    enabled,
+    priority,
+} secret {
+    api_key,
+    skill_env,
+});
 
 /// Skill metadata from SKILL.md frontmatter
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,7 +302,7 @@ impl SkillPriority {
 }
 
 /// Skill installation status
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct InstalledSkill {
     pub skill: Skill,
     pub installed_at: chrono::DateTime<chrono::Utc>,
@@ -309,6 +320,19 @@ pub struct InstalledSkill {
     #[serde(default)]
     pub skill_env: HashMap<String, String>,
 }
+
+crate::config::redact::redacted_debug!(InstalledSkill {
+    skill,
+    installed_at,
+    enabled,
+    priority,
+    command_name,
+    user_id,
+    command_dispatch_tool,
+} secret {
+    api_key,
+    skill_env,
+});
 
 /// Merge nested skill metadata into flat Beacon fields
 ///

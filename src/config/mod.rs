@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod file;
+pub mod redact;
 pub mod reload;
 #[cfg(feature = "embedded-synapse")]
 pub mod synapse_bridge;
@@ -15,7 +16,7 @@ use crate::security::{AuthConfig, DmPolicy};
 use crate::{Error, Persona, Result};
 
 /// Beacon gateway configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Active persona
     pub persona: Persona,
@@ -136,6 +137,48 @@ pub struct Config {
     pub routing_rules: Vec<crate::routing::RoutingRule>,
 }
 
+crate::config::redact::redacted_debug!(Config {
+    persona,
+    persona_cache_dir,
+    data_dir,
+    extension_dir,
+    voice,
+    api_keys,
+    life_json_path,
+    api_server,
+    llm_provider,
+    imessage,
+    dm_policy,
+    relay,
+    auth,
+    hooks,
+    auth_base_url,
+    synapse_api_url,
+    synapse_url,
+    llm_model,
+    cloud_mode,
+    knowledge_cache_dir,
+    sync,
+    skills,
+    irc,
+    gmail,
+    twilio,
+    feishu,
+    line,
+    telegram,
+    gatekeeper_url,
+    ecosystem,
+    sandbox,
+    media,
+    agents,
+    routing_rules,
+} secret {
+    database_url,
+    synapse_gateway_secret,
+    gatekeeper_service_key,
+    mcp_servers,
+});
+
 /// Media processing configuration
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
@@ -171,7 +214,7 @@ pub struct EcosystemConfig {
 }
 
 /// HTTP API server configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiServerConfig {
     /// Port to listen on
     pub port: u16,
@@ -206,6 +249,19 @@ pub struct ApiServerConfig {
     /// Path to static files directory (web UI)
     pub static_dir: Option<PathBuf>,
 }
+
+crate::config::redact::redacted_debug!(ApiServerConfig {
+    port,
+    host,
+    cors_origins,
+    allowed_hosts,
+    public_url,
+    manifold_url,
+    vortex_url,
+    static_dir,
+} secret {
+    api_key,
+});
 
 /// Voice processing configuration
 #[derive(Debug, Clone, Default)]
@@ -246,7 +302,7 @@ pub struct IMessageConfig {
 }
 
 /// API keys for external services
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ApiKeys {
     /// `OpenAI` API key (for Whisper and TTS)
     pub openai: Option<String>,
@@ -312,7 +368,38 @@ pub struct ApiKeys {
     /// The audience Google Chat signs deliveries for: the project number, or
     /// the endpoint URL when the app's authentication audience is set to it
     pub google_chat_audience: Option<String>,
+
+    /// The project number whose Workspace add-on account may also sign
+    /// Google Chat deliveries, for a Chat app built as a Workspace add-on
+    /// with the endpoint URL as audience
+    pub google_chat_project_number: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(ApiKeys {
+    whatsapp_phone_id,
+    signal_api_url,
+    signal_phone,
+    matrix_homeserver,
+    matrix_user_id,
+    teams_tenant_id,
+    teams_client_id,
+    teams_bot_id,
+    google_chat_service_account,
+    google_chat_audience,
+    google_chat_project_number,
+} secret {
+    openai,
+    anthropic,
+    openrouter,
+    elevenlabs,
+    deepgram,
+    discord,
+    slack,
+    telegram,
+    whatsapp,
+    matrix_access_token,
+    teams_client_secret,
+});
 
 /// Skills system configuration
 #[derive(Debug, Clone)]
@@ -376,7 +463,7 @@ fn default_personal_dir() -> PathBuf {
 }
 
 /// Telegram channel configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TelegramConfig {
     /// Bot token (default account)
@@ -412,6 +499,26 @@ pub struct TelegramConfig {
     /// Additional bot accounts for multi-account mode
     pub accounts: std::collections::HashMap<String, TelegramAccountConfig>,
 }
+
+crate::config::redact::redacted_debug!(TelegramConfig {
+    bot_username,
+    require_mention_in_groups,
+    reaction_level,
+    ack_reaction,
+    done_reaction,
+    streaming_mode,
+    text_chunk_limit,
+    show_reasoning,
+    api_timeout_secs,
+    download_timeout_secs,
+    debug_updates,
+    debug_responses,
+    accounts,
+} secret {
+    bot_token,
+    webhook_secret,
+    proxy,
+});
 
 impl TelegramConfig {
     /// Create from a bot token with defaults
@@ -480,7 +587,7 @@ impl TelegramConfig {
 ///
 /// All fields except `bot_token` are optional and fall back to the global
 /// `TelegramConfig` defaults when not set.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelegramAccountConfig {
     /// Bot token (required per account)
     pub bot_token: String,
@@ -500,8 +607,20 @@ pub struct TelegramAccountConfig {
     pub text_chunk_limit: Option<usize>,
 }
 
+crate::config::redact::redacted_debug!(TelegramAccountConfig {
+    bot_username,
+    require_mention_in_groups,
+    reaction_level,
+    ack_reaction,
+    done_reaction,
+    streaming_mode,
+    text_chunk_limit,
+} secret {
+    bot_token,
+});
+
 /// Fully resolved per-account config (no Optional fields)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedTelegramAccountConfig {
     pub bot_token: String,
     pub bot_username: Option<String>,
@@ -512,6 +631,18 @@ pub struct ResolvedTelegramAccountConfig {
     pub streaming_mode: StreamingMode,
     pub text_chunk_limit: usize,
 }
+
+crate::config::redact::redacted_debug!(ResolvedTelegramAccountConfig {
+    bot_username,
+    require_mention_in_groups,
+    reaction_level,
+    ack_reaction,
+    done_reaction,
+    streaming_mode,
+    text_chunk_limit,
+} secret {
+    bot_token,
+});
 
 /// How the bot delivers streaming responses
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -584,6 +715,14 @@ pub struct SyncConfig {
     pub interval_secs: u64,
 }
 
+/// `value` trimmed, `None` when blank, for secrets where a blank value
+/// must count as unset rather than as an empty key
+#[must_use]
+pub fn non_blank(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// The Telegram webhook secret: `TELEGRAM_WEBHOOK_SECRET` (`env`) when set,
 /// else one made at boot
 ///
@@ -593,11 +732,21 @@ pub struct SyncConfig {
 #[must_use]
 pub fn telegram_webhook_secret(env: Option<&str>) -> String {
     use rand::Rng;
-    if let Some(secret) = env.map(str::trim).filter(|secret| !secret.is_empty()) {
-        return secret.to_string();
+    if let Some(secret) = set_telegram_webhook_secret(env) {
+        return secret;
     }
     let bytes: [u8; 32] = rand::thread_rng().r#gen();
     hex::encode(bytes)
+}
+
+/// A `TELEGRAM_WEBHOOK_SECRET` value (`env`) trimmed, `None` when blank.
+/// Every read of the variable goes through this, so all agree on whether
+/// it is set
+#[must_use]
+pub fn set_telegram_webhook_secret(env: Option<&str>) -> Option<String> {
+    env.map(str::trim)
+        .filter(|secret| !secret.is_empty())
+        .map(str::to_string)
 }
 
 /// Return the XDG cache directory for persona files, creating it if needed
@@ -706,6 +855,9 @@ impl Config {
             google_chat_audience: std::env::var("GOOGLE_CHAT_AUDIENCE")
                 .ok()
                 .filter(|audience| !audience.trim().is_empty()),
+            google_chat_project_number: std::env::var("GOOGLE_CHAT_PROJECT_NUMBER")
+                .ok()
+                .filter(|number| !number.trim().is_empty()),
         };
 
         // API server config (env > toml > default)
@@ -868,6 +1020,12 @@ impl Config {
             .map(|v| v == "true" || v == "1")
             .or(fc.server.cloud_mode)
             .unwrap_or(false);
+
+        // Channel webhook servers listen where the API does
+        let channel_listen = crate::api::exposure::Listen::new(
+            api_server.host.as_deref(),
+            cloud_mode || api_server.api_key.is_some(),
+        );
 
         // Knowledge pack cache directory
         let knowledge_cache_dir = std::env::var("BEACON_KNOWLEDGE_CACHE_DIR").map_or_else(
@@ -1105,9 +1263,11 @@ impl Config {
             let account_sid = std::env::var("TWILIO_ACCOUNT_SID")
                 .ok()
                 .or_else(|| twilio_toml.account_sid.clone());
+            // A blank auth token would sign every request with an empty key
             let auth_token = std::env::var("TWILIO_AUTH_TOKEN")
                 .ok()
-                .or_else(|| twilio_toml.auth_token.clone());
+                .or_else(|| twilio_toml.auth_token.clone())
+                .and_then(|token| non_blank(&token));
             let phone_number = std::env::var("TWILIO_PHONE_NUMBER")
                 .ok()
                 .or_else(|| twilio_toml.phone_number.clone());
@@ -1118,11 +1278,18 @@ impl Config {
                         .and_then(|s| s.parse().ok())
                         .or(twilio_toml.webhook_port)
                         .unwrap_or(8090);
+                    let webhook_url = std::env::var("TWILIO_WEBHOOK_URL")
+                        .ok()
+                        .or_else(|| twilio_toml.webhook_url.clone())
+                        .map(|url| url.trim().to_string())
+                        .filter(|url| !url.is_empty());
                     Some(crate::channels::twilio::TwilioConfig {
                         account_sid: sid,
                         auth_token: token,
                         phone_number: phone,
                         webhook_port,
+                        webhook_url,
+                        listen: channel_listen.clone(),
                     })
                 }
                 _ => None,
@@ -1148,11 +1315,17 @@ impl Config {
                         .and_then(|s| s.parse().ok())
                         .or(feishu_toml.webhook_port)
                         .unwrap_or(8091);
+                    let encrypt_key = std::env::var("FEISHU_ENCRYPT_KEY")
+                        .ok()
+                        .or_else(|| feishu_toml.encrypt_key.clone())
+                        .and_then(|key| non_blank(&key));
                     Some(crate::channels::feishu::FeishuConfig {
                         app_id,
                         app_secret,
                         verification_token,
+                        encrypt_key,
                         webhook_port,
+                        listen: channel_listen.clone(),
                     })
                 }
                 _ => None,
@@ -1179,6 +1352,7 @@ impl Config {
                         channel_access_token,
                         channel_secret,
                         webhook_port,
+                        listen: channel_listen,
                     })
                 }
                 _ => None,
@@ -1688,7 +1862,7 @@ impl Config {
 
 #[cfg(test)]
 mod telegram_secret_tests {
-    use super::telegram_webhook_secret;
+    use super::{non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
 
     #[test]
     fn a_set_secret_is_kept_and_a_missing_one_is_made() {
@@ -1696,5 +1870,13 @@ mod telegram_secret_tests {
         let made = telegram_webhook_secret(None);
         assert_eq!(made.len(), 64);
         assert_ne!(made, telegram_webhook_secret(Some("")));
+        assert_eq!(set_telegram_webhook_secret(Some("   ")), None);
+        // A blank Twilio auth token or Feishu encrypt key counts as unset
+        assert_eq!(non_blank(" \t"), None);
+        assert_eq!(non_blank(" key ").as_deref(), Some("key"));
+        assert_eq!(
+            set_telegram_webhook_secret(Some(" s3cret\n")).as_deref(),
+            Some("s3cret")
+        );
     }
 }

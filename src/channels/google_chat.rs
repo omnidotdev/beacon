@@ -33,13 +33,20 @@ struct TokenInfo {
 }
 
 /// Service account JSON structure
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ServiceAccount {
     client_email: String,
     private_key: String,
     #[allow(dead_code)]
     project_id: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(ServiceAccount {
+    client_email,
+    project_id,
+} secret {
+    private_key,
+});
 
 /// JWT header (used internally by jsonwebtoken crate)
 #[allow(dead_code)]
@@ -60,11 +67,17 @@ struct JwtClaims<'a> {
 }
 
 /// Token response from Google
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     expires_in: u64,
 }
+
+crate::config::redact::redacted_debug!(TokenResponse {
+    expires_in,
+} secret {
+    access_token,
+});
 
 /// Google Chat message (simple text)
 #[derive(Debug, Serialize)]

@@ -21,7 +21,7 @@ use crate::{Error, Result};
 type HmacSha256 = Hmac<Sha256>;
 
 /// Line connection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LineConfig {
     /// Line channel access token
     pub channel_access_token: String,
@@ -29,7 +29,17 @@ pub struct LineConfig {
     pub channel_secret: String,
     /// Port for the inbound webhook HTTP server
     pub webhook_port: u16,
+    /// Where the inbound webhook server listens: the API's host
+    pub listen: crate::api::exposure::Listen,
 }
+
+crate::config::redact::redacted_debug!(LineConfig {
+    webhook_port,
+    listen,
+} secret {
+    channel_access_token,
+    channel_secret,
+});
 
 /// Line messaging channel adapter
 pub struct LineChannel {
@@ -230,9 +240,10 @@ impl Channel for LineChannel {
                 .with_state(state);
 
             let port = self.config.webhook_port;
+            let listen = self.config.listen.clone();
             let connected = Arc::clone(&self.connected);
             tokio::spawn(async move {
-                let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                let listener = match listen.bind("Line", port).await {
                     Ok(l) => l,
                     Err(e) => {
                         tracing::error!(error = %e, port, "failed to bind Line webhook server");
@@ -240,7 +251,7 @@ impl Channel for LineChannel {
                     }
                 };
 
-                tracing::info!(port, "Line webhook server listening");
+                tracing::info!(host = %listen.host, port, "Line webhook server listening");
 
                 if let Err(e) = axum::serve(listener, app).await
                     && connected.load(Ordering::Relaxed)
@@ -306,6 +317,7 @@ mod tests {
             channel_access_token: "token_test".to_string(),
             channel_secret: "secret_test".to_string(),
             webhook_port: 8092,
+            listen: crate::api::exposure::Listen::default(),
         };
 
         let channel = LineChannel::new(config);

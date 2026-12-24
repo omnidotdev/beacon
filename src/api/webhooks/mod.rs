@@ -29,15 +29,25 @@ pub struct WebhookAuth {
 }
 
 impl WebhookAuth {
-    /// Checks for the Teams bot `teams_app_id` (`TEAMS_CLIENT_ID`) and the
-    /// Google Chat audience `google_chat_audience` (`GOOGLE_CHAT_AUDIENCE`),
-    /// a blank value counting as unset
+    /// Checks for the Teams bot `teams_app_id` (`TEAMS_CLIENT_ID`), the
+    /// Google Chat audience `google_chat_audience` (`GOOGLE_CHAT_AUDIENCE`)
+    /// and the project whose Workspace add-on may sign Google Chat
+    /// deliveries (`GOOGLE_CHAT_PROJECT_NUMBER`), a blank value counting as
+    /// unset
     #[must_use]
-    pub fn new(teams_app_id: Option<&str>, google_chat_audience: Option<&str>) -> Self {
+    pub fn new(
+        teams_app_id: Option<&str>,
+        google_chat_audience: Option<&str>,
+        google_chat_project: Option<&str>,
+    ) -> Self {
         Self {
             teams: set(teams_app_id).map(|app_id| Arc::new(teams::verifier(app_id))),
-            google_chat: set(google_chat_audience)
-                .map(|audience| Arc::new(google_chat::ChatAuth::new(audience))),
+            google_chat: set(google_chat_audience).map(|audience| {
+                Arc::new(google_chat::ChatAuth::new(
+                    audience,
+                    set(google_chat_project),
+                ))
+            }),
         }
     }
 }
@@ -69,7 +79,10 @@ pub fn router(state: Arc<ApiState>) -> Router {
         tracing::warn!("GOOGLE_CHAT_AUDIENCE not set, Google Chat deliveries refused");
     }
     if state.telegram_config.is_some()
-        && signature::secret_from_env("TELEGRAM_WEBHOOK_SECRET").is_none()
+        && crate::config::set_telegram_webhook_secret(
+            std::env::var("TELEGRAM_WEBHOOK_SECRET").ok().as_deref(),
+        )
+        .is_none()
     {
         tracing::info!(
             "TELEGRAM_WEBHOOK_SECRET not set, using a secret made at boot (gateways that share a bot must set it)"

@@ -16,7 +16,7 @@ pub enum Execution {
 }
 
 /// Configuration for a harness-backed agent
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct HarnessConfig {
     /// Adapter identifier (e.g. `claude_cli`, `codex_cli`)
     pub adapter: String,
@@ -39,6 +39,17 @@ pub struct HarnessConfig {
     #[serde(default)]
     pub model: Option<String>,
 }
+
+crate::config::redact::redacted_debug!(HarnessConfig {
+    adapter,
+    session_mode,
+    mcp_servers,
+    skip_permissions,
+    system_prompt,
+    model,
+} secret {
+    env,
+});
 
 /// Session persistence mode for harness invocations
 #[derive(Debug, Clone, Default, Deserialize)]
