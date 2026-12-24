@@ -52,20 +52,25 @@ async fn handle_update_for_account(
     update: TelegramUpdate,
     account_id: Option<String>,
 ) -> (StatusCode, Json<WebhookResponse>) {
-    // Validate webhook secret token if configured
-    if let Some(expected) = state
+    // Only Telegram knows the secret the gateway registered its webhook
+    // with. Without one (Telegram not configured) nothing is taken
+    let Some(expected) = state
         .telegram_config
         .as_ref()
         .and_then(|c| c.webhook_secret.as_deref())
-    {
-        let provided = headers
-            .get("x-telegram-bot-api-secret-token")
-            .and_then(|v| v.to_str().ok());
-
-        if !provided.is_some_and(|token| crate::security::secret_matches(token, expected)) {
-            tracing::warn!("Telegram webhook secret mismatch");
-            return (StatusCode::FORBIDDEN, Json(WebhookResponse { ok: false }));
-        }
+    else {
+        tracing::warn!("Telegram delivery refused: Telegram is not configured");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(WebhookResponse { ok: false }),
+        );
+    };
+    let provided = headers
+        .get("x-telegram-bot-api-secret-token")
+        .and_then(|v| v.to_str().ok());
+    if !provided.is_some_and(|token| crate::security::secret_matches(token, expected)) {
+        tracing::warn!("Telegram webhook secret mismatch");
+        return (StatusCode::FORBIDDEN, Json(WebhookResponse { ok: false }));
     }
 
     // Debug logging for raw updates (when TELEGRAM_DEBUG_UPDATES is enabled)

@@ -96,6 +96,8 @@ pub struct ApiState {
     pub system_prompt: String,
     pub telegram: Option<TelegramChannel>,
     pub teams: Option<TeamsChannel>,
+    /// How the Teams and Google Chat webhooks check their senders
+    pub webhook_auth: webhooks::WebhookAuth,
     pub session_repo: SessionRepo,
     pub user_repo: UserRepo,
     pub memory_repo: MemoryRepo,
@@ -249,6 +251,7 @@ pub struct ApiServerBuilder {
     system_prompt: String,
     telegram: Option<TelegramChannel>,
     teams: Option<TeamsChannel>,
+    webhook_auth: webhooks::WebhookAuth,
     tool_policy: Arc<ToolPolicy>,
     manifold_url: Option<String>,
     static_dir: Option<PathBuf>,
@@ -314,6 +317,7 @@ impl ApiServerBuilder {
             system_prompt: String::new(),
             telegram: None,
             teams: None,
+            webhook_auth: webhooks::WebhookAuth::default(),
             tool_policy,
             manifold_url: None,
             static_dir: None,
@@ -420,6 +424,13 @@ impl ApiServerBuilder {
     #[must_use]
     pub fn teams(mut self, channel: TeamsChannel) -> Self {
         self.teams = Some(channel);
+        self
+    }
+
+    /// Set how the Teams and Google Chat webhooks check their senders
+    #[must_use]
+    pub fn webhook_auth(mut self, auth: webhooks::WebhookAuth) -> Self {
+        self.webhook_auth = auth;
         self
     }
 
@@ -717,6 +728,7 @@ impl ApiServerBuilder {
             system_prompt: self.system_prompt,
             telegram: self.telegram,
             teams: self.teams,
+            webhook_auth: self.webhook_auth,
             session_repo,
             user_repo,
             memory_repo,
@@ -1348,23 +1360,27 @@ mod tests {
 
     #[tokio::test]
     async fn the_cloud_gateway_takes_changes_from_the_app() {
-        let router = builder(Some("test-api-key"))
+        // As in production: cloud mode, no operator key, sign-in tokens
+        let router = builder(None)
             .await
             .cloud_mode(true)
             .jwt_cache(Arc::new(jwt::JwksCache::with_test_key(TEST_ISSUER)))
             .build()
             .router();
-        let status = status_with(
-            &router,
-            "POST",
-            "/api/personas/orin/activate",
-            &[
-                ("host", "gateway.beacon.omni.dev"),
-                ("origin", "https://beacon.omni.dev"),
-            ],
-        )
-        .await;
-        assert!(!refused(status), "{status}");
+        let app = [
+            ("host", "gateway.beacon.omni.dev"),
+            ("origin", "https://beacon.omni.dev"),
+        ];
+        let public = status_with(&router, "POST", "/api/personas/orin/activate", &app).await;
+        assert!(!refused(public), "{public}");
+
+        // A route that needs a signed-in user
+        let bearer = format!("Bearer {}", signed_in_token("user-1"));
+        let signed_in = [app[0], app[1], ("authorization", bearer.as_str())];
+        let user = status_with(&router, "DELETE", "/api/conversations/some-id", &signed_in).await;
+        assert!(!refused(user), "{user}");
+        let anonymous = status_with(&router, "DELETE", "/api/conversations/some-id", &app).await;
+        assert_eq!(anonymous, StatusCode::UNAUTHORIZED);
     }
 
     /// A loopback gateway that a tunnel reaches as `beacon.example.com`, its
@@ -1510,6 +1526,190 @@ mod tests {
             )
             .await,
             StatusCode::FORBIDDEN
+        );
+    }
+
+    /// The status of a JSON `POST` of `body` to `path` with `headers`
+    async fn post_json(
+        router: &Router,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> StatusCode {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// A gateway whose Teams and Google Chat webhooks trust the test key
+    async fn webhook_router() -> Router {
+        use webhooks::bearer::Verifier;
+        builder(None)
+            .await
+            .webhook_auth(webhooks::WebhookAuth {
+                teams: Some(Arc::new(Verifier::with_test_key(
+                    &[webhooks::teams::ISSUER],
+                    "teams-app-id",
+                ))),
+                google_chat: Some(Arc::new(webhooks::google_chat::ChatAuth::with_test_key(
+                    "123456789",
+                ))),
+            })
+            .build()
+            .router()
+    }
+
+    #[tokio::test]
+    async fn teams_and_google_chat_refuse_everything_until_set_up() {
+        let router = server_router(None).await;
+        let teams = post_json(
+            &router,
+            "/api/webhooks/teams",
+            &[],
+            serde_json::json!({ "type": "message", "text": "hi" }),
+        )
+        .await;
+        assert_eq!(teams, StatusCode::SERVICE_UNAVAILABLE);
+        let chat = post_json(
+            &router,
+            "/api/webhooks/google-chat",
+            &[],
+            serde_json::json!({ "type": "MESSAGE" }),
+        )
+        .await;
+        assert_eq!(chat, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn teams_takes_only_signed_activities_that_reply_to_bot_framework() {
+        use webhooks::bearer::test_keys::{at, sign};
+        let router = webhook_router().await;
+        let official = "https://smba.trafficmanager.net/amer/";
+        let token = |aud: &str, service_url: &str| {
+            format!(
+                "Bearer {}",
+                sign(&serde_json::json!({
+                    "iss": webhooks::teams::ISSUER, "aud": aud, "exp": at(600),
+                    "serviceurl": service_url,
+                }))
+            )
+        };
+        let activity = |service_url: &str| serde_json::json!({ "type": "conversationUpdate", "serviceUrl": service_url });
+        let deliver = |auth: Option<String>, service_url: &'static str| {
+            let router = router.clone();
+            async move {
+                let headers: Vec<(&str, &str)> = auth
+                    .as_deref()
+                    .map(|auth| vec![("authorization", auth)])
+                    .unwrap_or_default();
+                post_json(
+                    &router,
+                    "/api/webhooks/teams",
+                    &headers,
+                    activity(service_url),
+                )
+                .await
+            }
+        };
+
+        assert_eq!(
+            deliver(Some(token("teams-app-id", official)), official).await,
+            StatusCode::OK
+        );
+        // No token, or one for another bot
+        assert_eq!(deliver(None, official).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            deliver(Some(token("another-bot", official)), official).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // A good token cannot send the reply, and its access token, elsewhere
+        assert_eq!(
+            deliver(
+                Some(token("teams-app-id", official)),
+                "https://evil.example/"
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            deliver(
+                Some(token("teams-app-id", "https://evil.example/")),
+                "https://evil.example/"
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn google_chat_takes_only_events_signed_for_its_project() {
+        use webhooks::bearer::test_keys::{at, sign};
+        let router = webhook_router().await;
+        let token = |aud: &str| {
+            format!(
+                "Bearer {}",
+                sign(&serde_json::json!({
+                    "iss": webhooks::google_chat::CHAT_ISSUER, "aud": aud, "exp": at(600),
+                }))
+            )
+        };
+        let event = || serde_json::json!({ "type": "PING" });
+        let good = token("123456789");
+        let other = token("987654321");
+        let path = "/api/webhooks/google-chat";
+
+        assert_eq!(
+            post_json(&router, path, &[("authorization", &good)], event()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_json(&router, path, &[], event()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_json(&router, path, &[("authorization", &other)], event()).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_takes_only_updates_with_its_secret() {
+        let path = "/api/webhooks/telegram";
+        let update = || serde_json::json!({ "update_id": 1 });
+        let header = "x-telegram-bot-api-secret-token";
+
+        // Not set up: no secret to check against
+        let router = server_router(None).await;
+        assert_eq!(
+            post_json(&router, path, &[(header, "guess")], update()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let mut config = crate::config::TelegramConfig::new("bot-token".to_string());
+        config.webhook_secret = Some(crate::config::telegram_webhook_secret(None));
+        let secret = config.webhook_secret.clone().unwrap();
+        let router = builder(None).await.telegram_config(config).build().router();
+        assert_eq!(
+            post_json(&router, path, &[], update()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_json(&router, path, &[(header, "guess")], update()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_json(&router, path, &[(header, &secret)], update()).await,
+            StatusCode::OK
         );
     }
 

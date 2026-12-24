@@ -130,6 +130,7 @@ fn build_state(
         system_prompt: "You are TestBot. Keep responses concise and conversational.".to_string(),
         telegram: None,
         teams: None,
+        webhook_auth: beacon_gateway::api::webhooks::WebhookAuth::default(),
         session_repo,
         user_repo,
         memory_repo,

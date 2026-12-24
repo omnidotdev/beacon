@@ -167,6 +167,8 @@ flate2 = "1"
 
 [dev-dependencies]
 cargo-husky = { version = "1", default-features = false, features = ["user-hooks"] }
+# Makes RSA keys for webhook token tests at run time, so none is checked in
+openssl = "0.10"
 tokio-test = "0.4"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 
