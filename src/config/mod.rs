@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use crate::hooks::HooksConfig;
 use crate::relay::RelayConfig;
-use crate::security::{AuthConfig, DmPolicy};
+use crate::security::DmPolicy;
 use crate::{Error, Persona, Result};
 
 /// Beacon gateway configuration
@@ -58,9 +58,6 @@ pub struct Config {
 
     /// Cloud relay configuration
     pub relay: RelayConfig,
-
-    /// Gateway authentication configuration
-    pub auth: AuthConfig,
 
     /// Hooks configuration
     pub hooks: HooksConfig,
@@ -150,7 +147,6 @@ crate::config::redact::redacted_debug!(Config {
     imessage,
     dm_policy,
     relay,
-    auth,
     hooks,
     auth_base_url,
     synapse_api_url,
@@ -732,6 +728,46 @@ fn env_or_file(env: Option<String>, file: Option<&String>) -> Option<String> {
         .or_else(|| file.and_then(|value| non_blank(value)))
 }
 
+/// Environment variables of the retired gateway auth modes
+const RETIRED_AUTH_ENV: [&str; 4] = [
+    "BEACON_AUTH_MODE",
+    "BEACON_AUTH_TOKEN",
+    "BEACON_AUTH_PASSWORD_HASH",
+    "BEACON_AUTH_ALLOW_LOCAL_BYPASS",
+];
+
+/// The retired auth settings still present: the `[auth]` table in
+/// config.toml and any non-blank `BEACON_AUTH_*` variable
+fn retired_auth_settings(
+    file_has_auth: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    if file_has_auth {
+        found.push("[auth] in config.toml");
+    }
+    found.extend(
+        RETIRED_AUTH_ENV
+            .into_iter()
+            .filter(|name| env(name).is_some_and(|value| !value.trim().is_empty())),
+    );
+    found
+}
+
+/// Warn at boot when a config still sets the retired auth modes. They were
+/// never enforced, so a gateway that relied on them was open; say what does
+/// protect it instead
+fn warn_retired_auth_settings(file_has_auth: bool) {
+    let found = retired_auth_settings(file_has_auth, |name| std::env::var(name).ok());
+    if !found.is_empty() {
+        tracing::warn!(
+            settings = %found.join(", "),
+            "these gateway auth settings were never enforced and are no longer read; \
+             set BEACON_API_KEY to require a key, or keep the gateway on a loopback address"
+        );
+    }
+}
+
 /// [`env_or_file`] for the env var `name`
 fn env_or(name: &str, file: Option<&String>) -> Option<String> {
     env_or_file(std::env::var(name).ok(), file)
@@ -983,8 +1019,8 @@ impl Config {
         // Cloud relay configuration
         let relay = RelayConfig::from_env();
 
-        // Gateway authentication configuration
-        let auth = AuthConfig::from_env();
+        // `[auth]` and BEACON_AUTH_* were never enforced and are no longer read
+        warn_retired_auth_settings(fc.retired_auth.is_some());
 
         // Hooks configuration (from hooks.toml in data dir or defaults)
         let hooks = Self::load_hooks_config(&data_dir);
@@ -1433,7 +1469,6 @@ impl Config {
             imessage,
             dm_policy,
             relay,
-            auth,
             hooks,
             auth_base_url,
             synapse_api_url,
@@ -1845,7 +1880,33 @@ impl Config {
 
 #[cfg(test)]
 mod secret_value_tests {
-    use super::{env_or_file, non_blank, set_telegram_webhook_secret, telegram_webhook_secret};
+    use super::{
+        env_or_file, file, non_blank, retired_auth_settings, set_telegram_webhook_secret,
+        telegram_webhook_secret,
+    };
+
+    #[test]
+    fn retired_auth_settings_are_named_when_still_set() {
+        let env = |name: &str| match name {
+            "BEACON_AUTH_MODE" => Some("token".to_string()),
+            "BEACON_AUTH_TOKEN" => Some("  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            retired_auth_settings(true, env),
+            vec!["[auth] in config.toml", "BEACON_AUTH_MODE"]
+        );
+        assert!(retired_auth_settings(false, |_| None).is_empty());
+    }
+
+    #[test]
+    fn a_config_file_auth_table_is_recognized_not_rejected() {
+        let parsed: file::BeaconConfigFile =
+            toml::from_str("[auth]\nmode = \"device_only\"\n").unwrap();
+        assert!(parsed.retired_auth.is_some());
+        let parsed: file::BeaconConfigFile = toml::from_str("").unwrap();
+        assert!(parsed.retired_auth.is_none());
+    }
 
     #[test]
     fn a_set_secret_is_kept_and_a_missing_one_is_made() {

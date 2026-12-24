@@ -229,6 +229,8 @@ pub fn run_setup() -> anyhow::Result<()> {
         media: existing.media,
         agents: existing.agents,
         routing: existing.routing,
+        // The retired `[auth]` table did nothing, so setup drops it
+        retired_auth: None,
     };
 
     write_config(&config_path, &config_file)?;
