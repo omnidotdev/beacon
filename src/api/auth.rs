@@ -252,10 +252,10 @@ fn open_on_a_keyed_gateway(method: &Method, path: &str) -> bool {
 /// require the key on every route but [`open_on_a_keyed_gateway`] ones
 ///
 /// Routes default to deny, so one added later is locked too. A matching key
-/// marks the request as the operator's. The chat socket may instead send the
-/// key as its first frame's token, so a browser can open it; its handler
-/// checks that. No-op in cloud mode (see [`cloud_route_guard`]) and on a
-/// gateway with no key
+/// marks the request as the operator's. The chat and node sockets may
+/// instead send the key as their first frame's token, so a browser can open
+/// them; their handlers check that. No-op in cloud mode (see
+/// [`cloud_route_guard`]) and on a gateway with no key
 ///
 /// # Errors
 ///
@@ -278,7 +278,7 @@ pub async fn keyed_gateway_guard(
         });
         return Ok(next.run(req).await);
     }
-    if under(req.uri().path(), "/ws/chat") {
+    if under(req.uri().path(), "/ws/chat") || under(req.uri().path(), "/ws/node") {
         return Ok(next.run(req).await);
     }
     tracing::debug!(path = %req.uri().path(), "keyed gateway refused a request without the key");

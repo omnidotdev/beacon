@@ -888,14 +888,19 @@ impl ApiServer {
             .nest("/api/billing", billing::router(self.state.clone()))
             .nest("/api", usage::router(self.state.clone()))
             .nest("/ws", websocket::router(self.state.clone()))
-            // Open: the app connects as a node from a browser socket, which
-            // cannot send the key in a header
+            // The app connects as a node from a browser socket, which cannot
+            // send the key in a header, so a keyed gateway takes it in the
+            // first frame instead
             .nest(
                 "/ws",
                 nodes::ws_router(
                     self.state.node_registry.clone(),
                     self.state.cors_origins.clone(),
                     self.state.allowed_hosts.clone(),
+                    self.state
+                        .api_key
+                        .clone()
+                        .filter(|_| !self.state.cloud_mode),
                 ),
             )
             .nest(
@@ -1201,7 +1206,6 @@ mod tests {
         ("GET", "/api/skills"),
         ("GET", "/api/personas/marketplace"),
         ("GET", "/api/not-a-route"),
-        ("GET", "/ws/node"),
     ];
 
     #[tokio::test]
@@ -1228,12 +1232,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_keyed_gateway_lets_the_chat_socket_send_its_key_first() {
+    async fn a_keyed_gateway_lets_the_sockets_send_their_key_first() {
         // The upgrade goes ahead without a header; the socket then wants the
         // key in its first frame (see `the_chat_socket_needs_the_key`)
         let router = server_router(Some("test-api-key")).await;
-        let upgrade = status(&router, "GET", "/ws/chat/some-chat", None).await;
-        assert_ne!(upgrade, StatusCode::UNAUTHORIZED);
+        for path in ["/ws/chat/some-chat", "/ws/node"] {
+            let upgrade = status(&router, "GET", path, None).await;
+            assert_ne!(upgrade, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    /// The type of the first frame a keyed gateway's node socket sends back
+    /// after `frames`, opened with `header` as its bearer
+    async fn node_socket_reply(
+        addr: std::net::SocketAddr,
+        header: Option<&str>,
+        frames: &[serde_json::Value],
+    ) -> String {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let mut request = format!("ws://{addr}/ws/node")
+            .into_client_request()
+            .unwrap();
+        if let Some(key) = header {
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        for frame in frames {
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .expect("the socket answers")
+                .expect("the socket stays open")
+                .unwrap();
+            if let Message::Text(text) = frame {
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let kind = frame["type"].as_str().unwrap().to_string();
+                return if kind == "error" {
+                    format!("error:{}", frame["code"].as_str().unwrap())
+                } else {
+                    kind
+                };
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_node_socket_needs_the_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = server_router(Some("test-api-key")).await;
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let auth = |token: &str| serde_json::json!({ "type": "auth", "token": token });
+        let register = |device: &str| {
+            serde_json::json!({
+                "type": "register",
+                "device_id": device,
+                "display_name": null,
+                "platform": "ios",
+                "device_family": null,
+                "caps": [],
+                "commands": [],
+            })
+        };
+        assert_eq!(
+            node_socket_reply(addr, None, &[register("a")]).await,
+            "error:auth_required"
+        );
+        assert_eq!(
+            node_socket_reply(addr, None, &[auth("wrong"), register("b")]).await,
+            "error:auth_required"
+        );
+        assert_eq!(
+            node_socket_reply(addr, None, &[auth("test-api-key"), register("c")]).await,
+            "registered"
+        );
+        assert_eq!(
+            node_socket_reply(addr, Some("test-api-key"), &[register("d")]).await,
+            "registered"
+        );
+        // A client that always sends the key first still works with a header
+        assert_eq!(
+            node_socket_reply(
+                addr,
+                Some("test-api-key"),
+                &[auth("test-api-key"), register("e")]
+            )
+            .await,
+            "registered"
+        );
     }
 
     /// The type of the first frame a keyed gateway's chat socket sends back
@@ -1908,6 +2011,59 @@ mod tests {
             );
         }
         assert_eq!(preflight(&router, "https://evil.example").await, None);
+    }
+
+    /// The request headers a preflight from `origin` is told it may send
+    async fn preflight_headers(router: &Router, origin: &str, headers: &str) -> Option<String> {
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/skills")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", headers)
+            .body(Body::empty())
+            .unwrap();
+        router
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_ascii_lowercase)
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_client_may_send_the_api_key() {
+        let router = server_router(Some("test-api-key")).await;
+        for origin in ["https://beacon.omni.dev", "http://localhost:3000"] {
+            let allowed = preflight_headers(&router, origin, "authorization, content-type")
+                .await
+                .unwrap_or_default();
+            // Browsers never let `*` stand in for Authorization
+            assert_ne!(allowed, "*", "{origin}");
+            let names: Vec<&str> = allowed.split(',').map(str::trim).collect();
+            assert!(names.contains(&"authorization"), "{origin}: {allowed}");
+            assert!(names.contains(&"content-type"), "{origin}: {allowed}");
+        }
+
+        // A page the gateway does not trust learns nothing from asking
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/skills")
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
     }
 
     #[tokio::test]

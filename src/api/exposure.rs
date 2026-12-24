@@ -21,7 +21,7 @@ use axum::http::{
 };
 use axum::middleware::Next;
 use axum::response::Response;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
 /// Loopback, where an unguarded gateway listens by default
 pub const LOOPBACK: &str = "127.0.0.1";
@@ -452,8 +452,15 @@ pub async fn loopback_host_guard(
 }
 
 /// The CORS layer for `configured` origins; `*` among them allows any
+///
+/// A preflight is answered with the headers it asks for rather than `*`,
+/// because browsers never let `*` cover `Authorization`, which a client
+/// sends the gateway's API key in. The origin check is what gates access,
+/// so echoing the requested headers back opens nothing further
 pub fn cors_layer(configured: Option<Vec<String>>) -> CorsLayer {
-    let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    let layer = CorsLayer::new()
+        .allow_methods(Any)
+        .allow_headers(AllowHeaders::mirror_request());
     if configured
         .as_ref()
         .is_some_and(|origins| origins.iter().any(|origin| origin == "*"))
