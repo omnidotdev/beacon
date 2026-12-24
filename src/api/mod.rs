@@ -122,6 +122,9 @@ pub struct ApiState {
     pub max_context_tokens: usize,
     pub knowledge_cache_dir: PathBuf,
     pub cloud_mode: bool,
+    /// Browser origins that may call the API and open its sockets, `None`
+    /// for the defaults (see [`exposure`])
+    pub cors_origins: Option<Vec<String>>,
     pub rate_limiter: Option<rate_limit::SharedLimiter>,
     /// Active WebSocket senders keyed by user ID, for proactive `ws_push` delivery
     pub ws_senders: Option<WsSenders>,
@@ -715,6 +718,7 @@ impl ApiServerBuilder {
                 .knowledge_cache_dir
                 .unwrap_or_else(|| PathBuf::from(".cache/omni/knowledge")),
             cloud_mode: self.cloud_mode,
+            cors_origins: self.cors_origins,
             rate_limiter,
             ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
             billing_state,
@@ -748,7 +752,6 @@ impl ApiServerBuilder {
             port: self.port,
             static_dir: self.static_dir,
             host: self.host,
-            cors_origins: self.cors_origins,
         }
     }
 }
@@ -759,7 +762,6 @@ pub struct ApiServer {
     port: u16,
     static_dir: Option<PathBuf>,
     host: Option<String>,
-    cors_origins: Option<Vec<String>>,
 }
 
 impl ApiServer {
@@ -830,7 +832,13 @@ impl ApiServer {
             .nest("/ws", websocket::router(self.state.clone()))
             // Open: the app connects as a node from a browser socket, which
             // cannot send the key in a header
-            .nest("/ws", nodes::ws_router(self.state.node_registry.clone()))
+            .nest(
+                "/ws",
+                nodes::ws_router(
+                    self.state.node_registry.clone(),
+                    self.state.cors_origins.clone(),
+                ),
+            )
             .nest(
                 "/ws/canvas",
                 self.operator_only(canvas::router(self.state.canvas.clone())),
@@ -877,9 +885,10 @@ impl ApiServer {
             rate_limit::rate_limit_middleware,
         ));
 
-        // Cross-origin requests only from the app's origins, so a page the
-        // user visits cannot drive the gateway
-        let cors = exposure::cors_layer(self.cors_origins.clone());
+        // Cross-origin requests only from the app's origins, so a page on
+        // another site cannot call the API (the sockets check the origin
+        // on upgrade)
+        let cors = exposure::cors_layer(self.state.cors_origins.clone());
 
         router.layer(cors).layer(TraceLayer::new_for_http())
     }
@@ -899,15 +908,15 @@ impl ApiServer {
             }
         }
 
-        // Guarded: something checks who is calling
-        let guarded =
-            self.state.cloud_mode || self.state.api_key.is_some() || self.state.jwt_cache.is_some();
+        // Guarded: the gateway checks who is calling. Sign-in tokens are
+        // only required in cloud mode, so a JWKS cache alone guards nothing
+        let guarded = self.state.cloud_mode || self.state.api_key.is_some();
         let host = exposure::listen_host(self.host.as_deref(), guarded);
         if exposure::exposed_unguarded(&host, guarded) {
             tracing::warn!(
                 host = %host,
-                "API listens beyond this machine with no BEACON_API_KEY and no sign-in check: \
-                 anyone who can reach it can use this gateway. Set BEACON_API_KEY"
+                "API listens beyond this machine with no API key: anyone who can reach it \
+                 can use this gateway. Only do this on a network you trust"
             );
         }
         let addr = if host.contains(':') && !host.starts_with('[') {
@@ -921,7 +930,11 @@ impl ApiServer {
 
         tracing::info!(%addr, "API server listening");
 
-        axum::serve(listener, self.router())
+        // The node socket caps connections per remote address
+        let app = self
+            .router()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, app)
             .await
             .map_err(|e| crate::Error::Config(format!("API server error: {e}")))?;
 
@@ -963,6 +976,11 @@ mod tests {
 
     /// The server's own router, self-hosted, with the operator key `api_key`
     async fn server_router(api_key: Option<&str>) -> Router {
+        builder(api_key).await.build().router()
+    }
+
+    /// A builder for the server, with the operator key `api_key`
+    async fn builder(api_key: Option<&str>) -> ApiServerBuilder {
         let db = crate::db::init_memory().await.unwrap();
         let tool_policy = Arc::new(ToolPolicy::new(&crate::tools::ToolPolicyConfig::default()));
         ApiServerBuilder::new(
@@ -976,8 +994,29 @@ mod tests {
         )
         .api_key(api_key.map(str::to_string))
         .plugin_manager(Arc::new(Mutex::new(crate::plugins::PluginManager::new())))
-        .build()
-        .router()
+    }
+
+    /// The issuer the test sign-in tokens come from
+    const TEST_ISSUER: &str = "https://identity.example.com";
+
+    /// A sign-in token for `sub` that [`jwt::JwksCache::with_test_key`] accepts
+    fn signed_in_token(sub: &str) -> String {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({
+                "sub": sub,
+                "exp": exp,
+                "iss": TEST_ISSUER,
+                "aud": jwt::DEFAULT_JWT_AUDIENCE,
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(jwt::TEST_SECRET),
+        )
+        .unwrap()
     }
 
     async fn status(router: &Router, method: &str, path: &str, key: Option<&str>) -> StatusCode {
@@ -1096,6 +1135,88 @@ mod tests {
             );
         }
         assert_eq!(preflight(&router, "https://evil.example").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_user_cannot_export_skill_secrets_in_cloud_mode() {
+        let router = builder(Some("test-api-key"))
+            .await
+            .cloud_mode(true)
+            .jwt_cache(Arc::new(jwt::JwksCache::with_test_key(TEST_ISSUER)))
+            .build()
+            .router();
+        let token = signed_in_token("user-1");
+
+        // The token is good: the user can list skills
+        let list = status(&router, "GET", "/api/skills", Some(&token)).await;
+        assert_eq!(list, StatusCode::OK);
+
+        for (method, path) in [
+            ("GET", "/api/skills/snapshot"),
+            ("POST", "/api/skills/snapshot"),
+        ] {
+            assert_eq!(
+                status(&router, method, path, Some(&token)).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+        let operator = status(&router, "GET", "/api/skills/snapshot", Some("test-api-key")).await;
+        assert_eq!(operator, StatusCode::OK);
+    }
+
+    /// The status of a socket upgrade to `path` from `origin`, if any
+    async fn upgrade(router: &Router, path: &str, origin: Option<&str>) -> StatusCode {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_page_on_another_site_cannot_open_the_sockets() {
+        let router = server_router(None).await;
+        for path in ["/ws/chat/some-chat", "/ws/node"] {
+            assert_eq!(
+                upgrade(&router, path, Some("https://evil.example")).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+            for origin in [
+                None,
+                Some("https://beacon.omni.dev"),
+                Some("http://localhost:3000"),
+            ] {
+                let status = upgrade(&router, path, origin).await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{path} {origin:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_origins_apply_to_the_sockets() {
+        let router = builder(None)
+            .await
+            .cors_origins(Some(vec!["https://gateway.home.example".to_string()]))
+            .build()
+            .router();
+        let home = upgrade(&router, "/ws/node", Some("https://gateway.home.example")).await;
+        assert_ne!(home, StatusCode::FORBIDDEN);
+        assert_eq!(
+            upgrade(&router, "/ws/node", Some("https://beacon.omni.dev")).await,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

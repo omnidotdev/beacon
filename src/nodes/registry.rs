@@ -1,6 +1,7 @@
 //! Node registry for tracking connected devices
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -8,13 +9,47 @@ use uuid::Uuid;
 use super::types::{InvokeResult, NodeRegistration, NodeSession};
 
 /// Most nodes connected at once. The node socket takes connections before
-/// any credential, so this bounds what one client can hold open
+/// any credential, so this bounds what clients can hold open
 pub const MAX_NODES: usize = 32;
+
+/// Most nodes connected at once from one address, so one client cannot
+/// take every slot
+pub const MAX_NODES_PER_ADDRESS: usize = 8;
+
+/// Why a registration was refused
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// [`MAX_NODES`] are connected
+    Full,
+    /// [`MAX_NODES_PER_ADDRESS`] are connected from the same address
+    AddressFull,
+}
+
+/// An accepted registration
+#[derive(Debug)]
+pub struct Registered {
+    /// The node ID assigned to the new session
+    pub node_id: String,
+    /// The node ID of the session this one replaced, if the device was
+    /// already connected
+    pub replaced: Option<String>,
+    /// Fires when a later registration from the same device replaces this
+    /// session, so its socket can close
+    pub superseded: oneshot::Receiver<()>,
+}
+
+/// The connection behind a registered node
+#[derive(Debug)]
+struct Connection {
+    remote_ip: Option<IpAddr>,
+    supersede: oneshot::Sender<()>,
+}
 
 /// Registry of connected nodes
 #[derive(Debug)]
 pub struct NodeRegistry {
     nodes: HashMap<String, NodeSession>,
+    connections: HashMap<String, Connection>,
     /// Pending invocation responses keyed by correlation ID
     pending: HashMap<String, oneshot::Sender<InvokeResult>>,
 }
@@ -31,21 +66,71 @@ impl NodeRegistry {
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
+            connections: HashMap::new(),
             pending: HashMap::new(),
         }
     }
 
-    /// Register a node and return its assigned node ID, or `None` when
-    /// [`MAX_NODES`] are already connected
-    pub fn try_register(&mut self, registration: NodeRegistration) -> Option<String> {
-        if self.nodes.len() >= MAX_NODES {
-            return None;
+    /// Register a node connected from `remote_ip`. A device that is already
+    /// connected replaces its old session, which frees that slot and fires
+    /// the old session's `superseded`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when [`MAX_NODES`] are connected, or
+    /// [`MAX_NODES_PER_ADDRESS`] from `remote_ip`, not counting the session
+    /// this one would replace
+    pub fn try_register(
+        &mut self,
+        registration: NodeRegistration,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<Registered, Refused> {
+        let replaced = self
+            .nodes
+            .values()
+            .find(|node| node.device_id == registration.device_id)
+            .map(|node| node.node_id.clone());
+        let others = |id: &String| replaced.as_ref() != Some(id);
+
+        if self.nodes.keys().filter(|id| others(id)).count() >= MAX_NODES {
+            return Err(Refused::Full);
         }
-        Some(self.register(registration))
+        if let Some(ip) = remote_ip {
+            let from_address = self
+                .connections
+                .iter()
+                .filter(|(id, connection)| others(id) && connection.remote_ip == Some(ip))
+                .count();
+            if from_address >= MAX_NODES_PER_ADDRESS {
+                return Err(Refused::AddressFull);
+            }
+        }
+
+        if let Some(old) = &replaced
+            && let Some(connection) = self.connections.remove(old)
+        {
+            self.nodes.remove(old);
+            let _ = connection.supersede.send(());
+        }
+
+        let (supersede, superseded) = oneshot::channel();
+        let node_id = self.register(registration);
+        self.connections.insert(
+            node_id.clone(),
+            Connection {
+                remote_ip,
+                supersede,
+            },
+        );
+        Ok(Registered {
+            node_id,
+            replaced,
+            superseded,
+        })
     }
 
-    /// Register a node and return its assigned node ID
-    pub fn register(&mut self, registration: NodeRegistration) -> String {
+    /// Register a node with no connection behind it and return its node ID
+    fn register(&mut self, registration: NodeRegistration) -> String {
         let node_id = format!("node_{}", Uuid::new_v4());
         let session = NodeSession {
             node_id: node_id.clone(),
@@ -63,6 +148,7 @@ impl NodeRegistry {
 
     /// Unregister a node, cleaning up any pending invocations
     pub fn unregister(&mut self, node_id: &str) -> Option<NodeSession> {
+        self.connections.remove(node_id);
         self.nodes.remove(node_id)
     }
 
@@ -153,13 +239,98 @@ mod tests {
         }
     }
 
+    fn from_device(device_id: &str) -> NodeRegistration {
+        NodeRegistration {
+            device_id: device_id.to_string(),
+            ..sample_registration()
+        }
+    }
+
+    fn address(last: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, last])
+    }
+
     #[test]
     fn registration_stops_at_the_cap() {
         let mut registry = NodeRegistry::new();
-        for _ in 0..MAX_NODES {
-            assert!(registry.try_register(sample_registration()).is_some());
+        for n in 0..MAX_NODES {
+            let ip = Some(address(u8::try_from(n / MAX_NODES_PER_ADDRESS).unwrap()));
+            assert!(
+                registry
+                    .try_register(from_device(&format!("d{n}")), ip)
+                    .is_ok()
+            );
         }
-        assert_eq!(registry.try_register(sample_registration()), None);
+        assert_eq!(
+            registry
+                .try_register(from_device("one-more"), Some(address(200)))
+                .err(),
+            Some(Refused::Full)
+        );
+        assert_eq!(registry.len(), MAX_NODES);
+    }
+
+    #[test]
+    fn one_address_holds_a_few_nodes_at_most() {
+        let mut registry = NodeRegistry::new();
+        for n in 0..MAX_NODES_PER_ADDRESS {
+            assert!(
+                registry
+                    .try_register(from_device(&format!("d{n}")), Some(address(1)))
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            registry
+                .try_register(from_device("one-more"), Some(address(1)))
+                .err(),
+            Some(Refused::AddressFull)
+        );
+        assert!(
+            registry
+                .try_register(from_device("elsewhere"), Some(address(2)))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reregistering_a_device_replaces_its_old_session() {
+        let mut registry = NodeRegistry::new();
+        let mut first = registry
+            .try_register(from_device("phone"), Some(address(1)))
+            .unwrap();
+        let second = registry
+            .try_register(from_device("phone"), Some(address(1)))
+            .unwrap();
+
+        assert_eq!(second.replaced.as_deref(), Some(first.node_id.as_str()));
+        assert!(
+            first.superseded.try_recv().is_ok(),
+            "the old socket is told to close"
+        );
+        assert!(registry.get(&first.node_id).is_none());
+        assert!(registry.get(&second.node_id).is_some());
+        assert_eq!(registry.len(), 1);
+
+        // The old socket's cleanup leaves the new session alone
+        registry.unregister(&first.node_id);
+        assert!(registry.get(&second.node_id).is_some());
+    }
+
+    #[test]
+    fn a_device_reconnecting_to_a_full_gateway_takes_its_own_slot() {
+        let mut registry = NodeRegistry::new();
+        for n in 0..MAX_NODES {
+            let ip = Some(address(u8::try_from(n / MAX_NODES_PER_ADDRESS).unwrap()));
+            registry
+                .try_register(from_device(&format!("d{n}")), ip)
+                .unwrap();
+        }
+        assert!(
+            registry
+                .try_register(from_device("d0"), Some(address(0)))
+                .is_ok()
+        );
         assert_eq!(registry.len(), MAX_NODES);
     }
 

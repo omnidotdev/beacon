@@ -688,19 +688,14 @@ impl Config {
                 .or(fc.server.port)
                 .unwrap_or(18790),
             api_key: std::env::var("BEACON_API_KEY").ok(),
-            host: std::env::var("BEACON_API_HOST")
-                .ok()
-                .filter(|host| !host.trim().is_empty())
-                .or_else(|| fc.server.host.clone()),
-            cors_origins: std::env::var("BEACON_CORS_ORIGINS")
-                .ok()
-                .map(|list| {
-                    list.split(',')
-                        .map(|origin| origin.trim().to_string())
-                        .filter(|origin| !origin.is_empty())
-                        .collect()
-                })
-                .or_else(|| fc.server.cors_origins.clone()),
+            host: crate::api::exposure::configured_host(
+                std::env::var("BEACON_API_HOST").ok(),
+                fc.server.host.as_deref(),
+            ),
+            cors_origins: crate::api::exposure::configured_origins(
+                std::env::var("BEACON_CORS_ORIGINS").ok().as_deref(),
+                fc.server.cors_origins.as_deref(),
+            ),
             public_url: std::env::var("BEACON_PUBLIC_URL").ok(),
             manifold_url: std::env::var("MANIFOLD_URL").ok(),
             vortex_url: std::env::var("VORTEX_URL").ok(),

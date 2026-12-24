@@ -188,8 +188,18 @@ pub fn router(state: Arc<ApiState>) -> Router {
 async fn ws_upgrade(
     State(state): State<Arc<ApiState>>,
     Path(session_id): Path<String>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+    headers: axum::http::HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> axum::response::Response {
+    // Browsers do not apply CORS to sockets, so a page on another site
+    // could open this one unless the upgrade checks the origin
+    if !super::exposure::socket_origin_allowed(state.cors_origins.as_deref(), &headers) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
     // The token comes in the first frame, never the URL (URLs land in proxy
     // and server logs), so a query string is ignored
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_id))

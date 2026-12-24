@@ -80,6 +80,7 @@ fn build_test_state_with(
         max_context_tokens: 8000,
         knowledge_cache_dir: std::path::PathBuf::from("/tmp/test-knowledge-cache"),
         cloud_mode,
+        cors_origins: None,
         rate_limiter: None,
         ws_senders: None,
         billing_state: None,

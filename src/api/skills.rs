@@ -786,29 +786,29 @@ async fn get_snapshot(
         )
     })?;
 
-    let entries: Vec<SnapshotEntry> = skills
-        .iter()
-        .map(|s| SnapshotEntry {
-            name: s.skill.metadata.name.clone(),
-            version: s.skill.metadata.version.clone(),
-            source: s.skill.source.clone(),
-            enabled: s.enabled,
-            priority: s.priority.as_db().to_string(),
-            // A snapshot says which secrets are set, never what they are
-            api_key: s.api_key.as_ref().map(|_| MASKED_SECRET.to_string()),
-            skill_env: s
-                .skill_env
-                .keys()
-                .map(|name| (name.clone(), MASKED_SECRET.to_string()))
-                .collect(),
-        })
-        .collect();
-
     Ok(Json(SkillSnapshot {
         version: "1".to_string(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        skills: entries,
+        skills: skills.iter().map(snapshot_entry).collect(),
     }))
+}
+
+/// The snapshot entry for an installed skill. It says which secrets are
+/// set, never what they are
+fn snapshot_entry(s: &crate::skills::InstalledSkill) -> SnapshotEntry {
+    SnapshotEntry {
+        name: s.skill.metadata.name.clone(),
+        version: s.skill.metadata.version.clone(),
+        source: s.skill.source.clone(),
+        enabled: s.enabled,
+        priority: s.priority.as_db().to_string(),
+        api_key: s.api_key.as_ref().map(|_| MASKED_SECRET.to_string()),
+        skill_env: s
+            .skill_env
+            .keys()
+            .map(|name| (name.clone(), MASKED_SECRET.to_string()))
+            .collect(),
+    }
 }
 
 /// What an exported snapshot holds in place of each secret
@@ -955,6 +955,72 @@ pub fn router(state: Arc<ApiState>) -> Router {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    use crate::skills::{InstalledSkill, Skill, SkillMetadata, SkillPriority};
+
+    fn installed(api_key: Option<&str>, skill_env: &[(&str, &str)]) -> InstalledSkill {
+        InstalledSkill {
+            skill: Skill {
+                id: "weather".to_string(),
+                metadata: SkillMetadata {
+                    name: "weather".to_string(),
+                    description: "weather skill".to_string(),
+                    version: Some("1.0.0".to_string()),
+                    author: None,
+                    tags: vec![],
+                    permissions: vec![],
+                    always: false,
+                    user_invocable: true,
+                    disable_model_invocation: false,
+                    emoji: None,
+                    requires_env: vec![],
+                    os: vec![],
+                    requires_bins: vec![],
+                    requires_any_bins: vec![],
+                    primary_env: None,
+                    command_dispatch: None,
+                    command_tool: None,
+                    install: vec![],
+                    requires_config: vec![],
+                },
+                content: String::new(),
+                source: SkillSource::Bundled,
+                location: None,
+            },
+            installed_at: chrono::Utc::now(),
+            enabled: true,
+            priority: SkillPriority::default(),
+            command_name: None,
+            user_id: None,
+            command_dispatch_tool: None,
+            api_key: api_key.map(str::to_string),
+            skill_env: skill_env
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_export_masks_every_secret_value() {
+        let entry = snapshot_entry(&installed(
+            Some("sk-real-key"),
+            &[("TOKEN", "real-token"), ("REGION", "eu")],
+        ));
+        assert_eq!(entry.api_key.as_deref(), Some(MASKED_SECRET));
+        assert_eq!(
+            entry.skill_env,
+            HashMap::from([
+                ("TOKEN".to_string(), MASKED_SECRET.to_string()),
+                ("REGION".to_string(), MASKED_SECRET.to_string()),
+            ])
+        );
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(!json.contains("sk-real-key") && !json.contains("real-token"));
+
+        let entry = snapshot_entry(&installed(None, &[]));
+        assert_eq!(entry.api_key, None);
+        assert!(entry.skill_env.is_empty());
+    }
 
     #[test]
     fn an_import_ignores_masked_values() {
