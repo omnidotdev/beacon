@@ -754,13 +754,22 @@ impl ApiServer {
         }
     }
 
+    /// Put `router` behind the operator API key in every mode: these routes
+    /// control the host or see every user's data
+    fn operator_only(&self, router: Router) -> Router {
+        router.route_layer(axum::middleware::from_fn_with_state(
+            self.state.clone(),
+            auth::require_operator_key,
+        ))
+    }
+
     /// Build the router with all routes
     fn router(&self) -> Router {
         let mut router = Router::new()
             .nest("/api/admin", admin::router(self.state.clone()))
             .nest(
                 "/api/canvas",
-                canvas::api::router(self.state.canvas.clone()),
+                self.operator_only(canvas::api::router(self.state.canvas.clone())),
             )
             .nest("/api/providers", providers::router(self.state.clone()))
             .nest("/api/knowledge", knowledge::router(self.state.clone()))
@@ -771,26 +780,37 @@ impl ApiServer {
                 personas::router(self.state.clone()),
             )
             .nest("/api/voice", voice::router(self.state.clone()))
-            .nest("/api/hooks", hooks::router(self.state.clone()))
+            .nest(
+                "/api/hooks",
+                self.operator_only(hooks::router(self.state.clone())),
+            )
             .nest("/api/webhooks", webhooks::router(self.state.clone()))
             .nest(
                 "/api/conversations",
                 conversations::router(self.state.clone()),
             )
-            .nest("/api/browser", browser::router(self.state.browser.clone()))
+            .nest(
+                "/api/browser",
+                self.operator_only(browser::router(self.state.browser.clone())),
+            )
             .nest(
                 "/api/nodes",
-                nodes::router(self.state.node_registry.clone()),
+                self.operator_only(nodes::router(self.state.node_registry.clone())),
             )
             .nest(
                 "/api/plugins",
-                plugins::router(self.state.plugin_manager.clone()),
+                self.operator_only(plugins::router(self.state.plugin_manager.clone())),
             )
             .nest("/api/billing", billing::router(self.state.clone()))
             .nest("/api", usage::router(self.state.clone()))
             .nest("/ws", websocket::router(self.state.clone()))
+            // Open: the app connects as a node from a browser socket, which
+            // cannot send the key in a header
             .nest("/ws", nodes::ws_router(self.state.node_registry.clone()))
-            .nest("/ws/canvas", canvas::router(self.state.canvas.clone()))
+            .nest(
+                "/ws/canvas",
+                self.operator_only(canvas::router(self.state.canvas.clone())),
+            )
             .merge(health::router())
             .merge(health::ready_router(self.state.clone()));
 
@@ -880,6 +900,102 @@ impl ApiServer {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Operator routes, as `(method, path)`, one per router
+    const OPERATOR_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/api/admin/sessions"),
+        ("GET", "/api/knowledge/packs"),
+        ("GET", "/api/usage"),
+        ("GET", "/api/plugins"),
+        ("POST", "/api/hooks/emit"),
+        ("GET", "/api/canvas"),
+        ("POST", "/api/canvas/clear"),
+        ("GET", "/api/browser/status"),
+        ("GET", "/api/nodes"),
+        ("GET", "/ws/canvas"),
+    ];
+
+    /// The server's own router, self-hosted, with the operator key `api_key`
+    async fn server_router(api_key: Option<&str>) -> Router {
+        let db = crate::db::init_memory().await.unwrap();
+        let tool_policy = Arc::new(ToolPolicy::new(&crate::tools::ToolPolicyConfig::default()));
+        ApiServerBuilder::new(
+            db,
+            "orin".to_string(),
+            "Orin".to_string(),
+            None,
+            std::env::temp_dir().join("beacon-operator-route-test"),
+            0,
+            tool_policy,
+        )
+        .api_key(api_key.map(str::to_string))
+        .plugin_manager(Arc::new(Mutex::new(crate::plugins::PluginManager::new())))
+        .build()
+        .router()
+    }
+
+    async fn status(router: &Router, method: &str, path: &str, key: Option<&str>) -> StatusCode {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn refused(status: StatusCode) -> bool {
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+    }
+
+    #[tokio::test]
+    async fn operator_routes_are_refused_without_a_configured_key() {
+        let router = server_router(None).await;
+        for (method, path) in OPERATOR_ROUTES {
+            assert_eq!(
+                status(&router, method, path, None).await,
+                StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_routes_need_the_configured_key() {
+        let router = server_router(Some("test-api-key")).await;
+        for (method, path) in OPERATOR_ROUTES {
+            for key in [None, Some("wrong")] {
+                assert_eq!(
+                    status(&router, method, path, key).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} {key:?}"
+                );
+            }
+            let with_key = status(&router, method, path, Some("test-api-key")).await;
+            assert!(!refused(with_key), "{method} {path}: {with_key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_and_the_node_socket_stay_open() {
+        let router = server_router(Some("test-api-key")).await;
+        for (method, path) in [("GET", "/api/pair/gateway"), ("GET", "/ws/node")] {
+            let open = status(&router, method, path, None).await;
+            assert!(!refused(open), "{method} {path}: {open}");
+        }
+    }
+
     #[test]
     fn api_state_has_indexer_field() {
         // Compile-time assertion: this field must exist on ApiState

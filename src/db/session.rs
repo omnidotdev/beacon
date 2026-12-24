@@ -564,8 +564,13 @@ impl SessionRepo {
              AND (($2 = '' AND channel IN ('web', 'ws_push')) \
                   OR (channel = 'web' AND channel_id = $2))";
         let channel = channel_id.unwrap_or_default();
-        self.delete_conversations(scope, &[user_id, channel], &[user_id], channel.is_empty())
-            .await
+        self.delete_conversations(
+            scope,
+            &[user_id, channel],
+            Sweep::Always(&[user_id]),
+            channel.is_empty(),
+        )
+        .await
     }
 
     /// Delete a self-hosted gateway's local chat `channel_id`: the one
@@ -587,29 +592,22 @@ impl SessionRepo {
             .delete_web_conversations(user_id, Some(channel_id))
             .await?;
 
+        // Its owner's memories go only once the delete holds a legacy chat,
+        // so a chat id that names none never sweeps the memories of a user
+        // by that id
         let legacy =
             format!("SELECT s.id FROM sessions s WHERE {LEGACY_LOCAL_CHAT} AND s.user_id = $1");
-        let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM ({legacy}) legacy"
-        )))
-        .bind(channel_id.to_string())
-        .fetch_one(self.pool.pool())
-        .await?;
-        // Checked first, so a chat id that names no legacy chat never sweeps
-        // the memories of a user by that id
-        if held > 0 {
-            deleted += self
-                .delete_conversations(&legacy, &[channel_id], &[channel_id], true)
-                .await?;
-        }
+        deleted += self
+            .delete_conversations(&legacy, &[channel_id], Sweep::IfLocked(&[channel_id]), true)
+            .await?;
         Ok(deleted)
     }
 
     /// Delete every app conversation of a self-hosted gateway's local
     /// people: the web chats and `ws_push` sessions of every user
     /// [`is_local_user`] counts as local, and of every owner of only
-    /// legacy local chats (`LEGACY_LOCAL_CHAT`). A signed-in user's are never
-    /// among them, so this never reaches everyone
+    /// legacy local chats (`LEGACY_LOCAL_CHAT`). It never reaches a user
+    /// who has a signed-in chat, so it never reaches everyone
     ///
     /// Returns the number of conversations deleted
     ///
@@ -645,20 +643,21 @@ impl SessionRepo {
                 placeholders(batch.len())
             );
             deleted += self
-                .delete_conversations(&scope, batch, batch, true)
+                .delete_conversations(&scope, batch, Sweep::Always(batch), true)
                 .await?;
         }
         Ok(deleted)
     }
 
     /// Delete the sessions `scope` selects with everything kept from them,
-    /// then sweep the app memories no session holds of `users`. `all` also
-    /// sweeps the ones stored without a session (clear all)
+    /// then sweep the app memories no session holds of the users `sweep`
+    /// names. `all` also sweeps the ones stored without a session (clear
+    /// all)
     async fn delete_conversations(
         &self,
         scope: &str,
         binds: &[&str],
-        users: &[&str],
+        sweep: Sweep<'_>,
         all: bool,
     ) -> Result<u64> {
         let mut tx = self.pool.pool().begin().await?;
@@ -667,6 +666,11 @@ impl SessionRepo {
         // selecting again: a chat started meanwhile is not one of them, so
         // its messages are never left pointing at a deleted session
         let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, binds).await?;
+        let users = match sweep {
+            Sweep::Always(users) => users,
+            Sweep::IfLocked(users) if !sessions.is_empty() => users,
+            Sweep::IfLocked(_) => &[],
+        };
         let mut deleted = 0;
         for batch in sessions.chunks(ID_BATCH) {
             let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
@@ -848,6 +852,15 @@ pub struct TurnMemories<'a> {
     pub ids: &'a [String],
 }
 
+/// Whose app memories a conversation delete sweeps afterwards
+#[derive(Debug, Clone, Copy)]
+enum Sweep<'a> {
+    /// These users', whatever the delete found
+    Always(&'a [&'a str]),
+    /// These users', only when the delete locked a session
+    IfLocked(&'a [&'a str]),
+}
+
 /// What pruning old sessions deleted
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pruned {
@@ -863,9 +876,11 @@ pub struct Pruned {
 /// are hyphenated UUIDs (`crypto.randomUUID()`), and that a signed-out id
 /// never has that shape: signed-out sockets run as `anon-`, `local-` or
 /// `web-user-` ids, and other channels use their own prefixes. So an id is a
-/// signed-in user's exactly when it is shaped like a hyphenated UUID. The
-/// one check every local scope uses (conversation deletes, memory routes,
-/// `ws_push` sessions)
+/// signed-in user's exactly when it is shaped like a hyphenated UUID. Every
+/// local scope (conversation deletes, memory routes, `ws_push` sessions)
+/// starts from this check, with one exception: a legacy local chat
+/// (`LEGACY_LOCAL_CHAT`) is owned by a UUID, its own chat id, yet
+/// conversation deletes in the local and operator scopes treat it as local
 ///
 /// An identity provider whose user ids are not UUIDs breaks that
 /// assumption: its signed-in users would count as local, so a local
