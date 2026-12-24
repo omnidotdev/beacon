@@ -708,8 +708,11 @@ impl SessionRepo {
         for user in users {
             MemoryRepo::delete_where(
                 &mut tx,
+                // Only this device's memories: one synced from another device
+                // names a session there, which never exists here
                 &format!(
                     "source_channel IN ('web', 'ws_push') AND user_id = $1 \
+                     AND (origin_device_id IS NULL OR origin_device_id = '') \
                      AND ({unsourced}(source_session_id <> '' \
                           AND source_session_id NOT IN (SELECT id FROM sessions)))"
                 ),
@@ -1413,6 +1416,96 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn clearing_chats_with_sync_leaves_tombstones_and_other_devices_memories() {
+        let repo = setup().await;
+        let chat = repo
+            .find_or_create("test-user", "web", "conv-1", "orin")
+            .await
+            .unwrap();
+        seed_memories(
+            &repo,
+            &[
+                (
+                    "never-synced",
+                    "test-user",
+                    Some(chat.id.as_str()),
+                    Some("web"),
+                ),
+                ("pushed", "test-user", Some(chat.id.as_str()), Some("web")),
+                (
+                    "pulled-back",
+                    "test-user",
+                    Some(chat.id.as_str()),
+                    Some("web"),
+                ),
+                // Synced from another device's web chat: its session is there
+                (
+                    "other-device",
+                    "test-user",
+                    Some("their-session"),
+                    Some("web"),
+                ),
+            ],
+        )
+        .await;
+        for (id, synced, cloud, origin) in [
+            ("pushed", true, false, None),
+            ("pulled-back", true, true, None),
+            ("other-device", true, true, Some("device-b")),
+        ] {
+            sqlx::query(
+                "UPDATE memories SET synced_at = CASE WHEN $1 = 1 THEN '2026-01-01 00:00:00' END, \
+                 cloud_id = CASE WHEN $2 = 1 THEN 'cloud-' || id END, origin_device_id = $3 \
+                 WHERE id = $4",
+            )
+            .bind(i64::from(synced))
+            .bind(i64::from(cloud))
+            .bind(origin.map(str::to_string))
+            .bind(id.to_string())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        }
+
+        repo.delete_web_conversations("test-user", None)
+            .await
+            .unwrap();
+
+        // The never-synced memory is gone; the synced ones stay as tombstones
+        // the next push sends; the other device's memory is untouched
+        let rows: Vec<(String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, deleted_at, synced_at FROM memories ORDER BY id")
+                .fetch_all(repo.pool.pool())
+                .await
+                .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(ids, ["other-device", "pulled-back", "pushed"]);
+        for (id, deleted_at, synced_at) in &rows {
+            if id == "other-device" {
+                assert!(deleted_at.is_none(), "{id} kept");
+            } else {
+                assert!(deleted_at.is_some(), "{id} is a tombstone");
+                assert!(synced_at.is_none(), "{id} waits for the next push");
+            }
+        }
+        let vectors: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memories_vec")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(vectors, ["other-device"]);
+
+        let pending: Vec<String> = MemoryRepo::new(repo.pool.clone())
+            .unsynced()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|memory| memory.id)
+            .collect();
+        assert!(pending.contains(&"pushed".to_string()));
+        assert!(pending.contains(&"pulled-back".to_string()));
     }
 
     #[tokio::test]

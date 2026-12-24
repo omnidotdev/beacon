@@ -186,6 +186,13 @@ impl SyncClient {
         // Mark pushed memories as synced
         let ids: Vec<&str> = unsynced.iter().map(|m| m.id.as_str()).collect();
         repo.mark_synced(&ids).await?;
+        // The sync API has these deletes now, so their content can go
+        let tombstones: Vec<&str> = unsynced
+            .iter()
+            .filter(|m| m.deleted_at.is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        repo.clear_pushed_tombstones(&tombstones).await?;
 
         let total = result.pushed + result.merged;
         tracing::info!(
@@ -199,8 +206,9 @@ impl SyncClient {
 
     /// Pull changes from the cloud API
     ///
-    /// Calls the API's `memoriesSince` query, upserts locally with LWW merge,
-    /// and marks pulled memories for re-embedding.
+    /// Calls the API's `memoriesSince` query from where the last pull ended
+    /// (kept per sync API and device), upserts locally with LWW merge, and
+    /// marks pulled memories for re-embedding.
     ///
     /// # Errors
     ///
@@ -208,15 +216,14 @@ impl SyncClient {
     pub async fn pull_changes(&self, db: &DbPool) -> Result<usize> {
         let repo = MemoryRepo::new(db.clone());
         let mut total_pulled = 0;
-        let mut cursor = String::new();
+        let scope = self.cursor_scope();
+        let mut cursor = repo
+            .pull_cursor(&scope)
+            .await?
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
 
         loop {
-            let since = if cursor.is_empty() {
-                // Use the most recent synced_at as the starting point
-                "1970-01-01T00:00:00Z".to_string()
-            } else {
-                cursor.clone()
-            };
+            let since = cursor.clone();
 
             let query = format!(
                 r#"query {{ memoriesSince(since: "{since}", deviceId: "{}") {{ memories {{ id gatewayMemoryId category content contentHash tags pinned accessCount sourceSessionId sourceChannel originDeviceId createdAt updatedAt deletedAt }} cursor hasMore }} }}"#,
@@ -240,12 +247,28 @@ impl SyncClient {
                 .memories_since;
 
             for remote in &result.memories {
-                let memory = remote_to_memory(remote, &self.device_id);
+                let mut memory = remote_to_memory(remote, &self.device_id);
+                // A deleted memory is never stored with its content again
+                if memory.deleted_at.is_some() {
+                    memory.content.clear();
+                    memory.tags.clear();
+                }
 
                 // Check if we already have this memory locally
                 if let Some(local) = repo.get_without_access_update(&memory.id).await? {
                     let merged = merge_memory(&local, &memory);
-                    repo.upsert_from_remote(&merged).await?;
+                    match (&local.deleted_at, &merged.deleted_at) {
+                        // Deleted on another device: delete it here too,
+                        // whichever side changed last
+                        (None, Some(deleted_at)) => {
+                            repo.apply_remote_delete(&local.id, deleted_at).await?;
+                        }
+                        // Already deleted here: a pull never brings it back
+                        (Some(_), _) => {}
+                        (None, None) => {
+                            repo.upsert_from_remote(&merged).await?;
+                        }
+                    }
                 } else {
                     repo.upsert_from_remote(&memory).await?;
                 }
@@ -254,6 +277,7 @@ impl SyncClient {
             }
 
             cursor = result.cursor;
+            repo.set_pull_cursor(&scope, &cursor).await?;
 
             if !result.has_more {
                 break;
@@ -283,6 +307,13 @@ impl SyncClient {
         Ok(())
     }
 
+    /// The key the pull cursor is kept under: one per sync API and device,
+    /// so pointing the gateway at another API starts that one from the
+    /// beginning
+    fn cursor_scope(&self) -> String {
+        format!("{}#{}", self.api_url, self.device_id)
+    }
+
     /// Send a GraphQL request to the API
     async fn graphql_request(&self, query: &str) -> Result<reqwest::Response> {
         let url = format!("{}/graphql", self.api_url);
@@ -310,7 +341,7 @@ impl SyncClient {
 }
 
 /// Convert a remote memory from the API into a local Memory struct
-fn remote_to_memory(remote: &RemoteMemory, _device_id: &str) -> Memory {
+fn remote_to_memory(remote: &RemoteMemory, device_id: &str) -> Memory {
     use chrono::{DateTime, Utc};
 
     let category = match remote.category.as_str() {
@@ -348,10 +379,69 @@ fn remote_to_memory(remote: &RemoteMemory, _device_id: &str) -> Memory {
         source_session_id: remote.source_session_id.clone(),
         source_channel: remote.source_channel.clone(),
         content_hash: remote.content_hash.clone(),
-        origin_device_id: remote.origin_device_id.clone(),
+        // This device's own memories coming back are local ones (no origin),
+        // so the orphan sweep can tell them from another device's
+        origin_device_id: remote
+            .origin_device_id
+            .clone()
+            .filter(|origin| !origin.is_empty() && origin != device_id),
         updated_at: remote.updated_at.clone(),
         deleted_at: remote.deleted_at.clone(),
         synced_at: None,
         cloud_id: Some(remote.id.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(origin: Option<&str>) -> RemoteMemory {
+        RemoteMemory {
+            id: "cloud-1".to_string(),
+            gateway_memory_id: "mem-1".to_string(),
+            category: "fact".to_string(),
+            content: "remembered".to_string(),
+            content_hash: None,
+            tags: serde_json::json!([]),
+            pinned: false,
+            access_count: 0,
+            source_session_id: Some("session-1".to_string()),
+            source_channel: Some("web".to_string()),
+            origin_device_id: origin.map(str::to_string),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn this_devices_own_memories_come_back_as_local_ones() {
+        assert_eq!(
+            remote_to_memory(&remote(Some("device-a")), "device-a").origin_device_id,
+            None
+        );
+        assert_eq!(
+            remote_to_memory(&remote(Some("")), "device-a").origin_device_id,
+            None
+        );
+        assert_eq!(
+            remote_to_memory(&remote(None), "device-a").origin_device_id,
+            None
+        );
+        assert_eq!(
+            remote_to_memory(&remote(Some("device-b")), "device-a")
+                .origin_device_id
+                .as_deref(),
+            Some("device-b")
+        );
+    }
+
+    #[test]
+    fn the_cursor_is_kept_per_api_and_device() {
+        let a = SyncClient::new("https://api.example.com/", "device-a");
+        let b = SyncClient::new("https://api.example.com", "device-b");
+        assert_eq!(a.cursor_scope(), "https://api.example.com#device-a");
+        assert_ne!(a.cursor_scope(), b.cursor_scope());
     }
 }

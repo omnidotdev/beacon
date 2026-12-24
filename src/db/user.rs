@@ -138,9 +138,9 @@ impl UserRepo {
             &[id],
         )
         .await?;
-        // Every memory of the account, whatever it came from, with exactly
-        // its vector
-        super::MemoryRepo::delete_where(&mut tx, "user_id = $1", &[id]).await?;
+        // Every memory of the account, whatever it came from and tombstones
+        // too (they reference the account), with exactly its vector
+        super::MemoryRepo::purge_where(&mut tx, "user_id = $1", &[id]).await?;
         for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM usage_records WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
