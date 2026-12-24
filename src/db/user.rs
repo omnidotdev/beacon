@@ -333,6 +333,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_account_removes_its_synced_memories_and_tombstones() {
+        let repo = setup().await;
+        repo.find_or_create("user-1").await.unwrap();
+        // A memory the sync API holds, and the tombstone of a deleted one
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, synced_at, cloud_id, deleted_at) \
+             VALUES ('synced', 'user-1', 'fact', 'likes tea', '2026-01-01 00:00:00', 'c1', NULL), \
+                    ('tombstone', 'user-1', 'fact', '', NULL, 'c2', '2026-01-02 00:00:00')",
+        )
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+
+        repo.delete("user-1").await.unwrap();
+
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(repo.find("user-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_set_life_json_path() {
         let repo = setup().await;
 

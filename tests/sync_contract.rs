@@ -107,6 +107,17 @@ async fn graphql(
             let pushed = variables["input"].as_array().map_or(0, Vec::len);
             json!({ "pushMemories": { "pushed": pushed, "updated": 0, "duplicates": 0 } })
         }
+        "DeleteMemories" => {
+            let answers: serde_json::Map<String, Value> = variables
+                .as_object()
+                .map(|vars| {
+                    vars.keys()
+                        .map(|name| (name.replacen("id", "d", 1), Value::Bool(true)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Value::Object(answers)
+        }
         "MemoriesSince" if api.signed_out => json!({ "observer": null }),
         "MemoriesSince" => {
             let page = api.pages.lock().unwrap().pop_front().unwrap_or_else(
@@ -438,10 +449,12 @@ async fn a_deleted_memory_goes_out_without_its_content() {
 
     client(addr).push_changes(&db).await.unwrap();
     assert_eq!(refused(&api), Vec::<String>::new());
-    let input = &received(&api)[0].variables["input"][0];
-    assert_eq!(input["content"], "");
-    assert_eq!(input["tags"], "[]");
-    assert_eq!(input["deletedAt"], "2026-12-01T10:00:00.000Z");
+    assert_eq!(deletes(&api), std::slice::from_ref(&memory.id));
+    assert!(
+        received(&api)
+            .iter()
+            .all(|r| r.operation != "PushMemories" && !r.variables.to_string().contains("Private"))
+    );
 }
 
 #[tokio::test]
@@ -493,4 +506,236 @@ async fn a_page_that_does_not_move_the_cursor_ends_the_pull() {
         .unwrap();
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
     assert_eq!(received(&api).len(), 1);
+}
+
+/// `remote`, as the API sends a memory deleted elsewhere: no content left
+fn deleted_remote(n: u8, gateway_id: &str, deleted_at: &str) -> Value {
+    let mut memory = remote(n, gateway_id, "", deleted_at);
+    memory["deletedAt"] = json!(deleted_at);
+    memory["contentHash"] = json!(format!("deleted:{n}"));
+    memory["tags"] = json!("[]");
+    memory
+}
+
+/// The stored row for `id`, tombstones included
+async fn row(db: &DbPool, id: &str) -> Option<Memory> {
+    MemoryRepo::new(db.clone())
+        .get_without_access_update(id)
+        .await
+        .unwrap()
+}
+
+/// The ids the stand-in was asked to delete, in order
+fn deletes(api: &Api) -> Vec<String> {
+    received(api)
+        .into_iter()
+        .filter(|r| r.operation == "DeleteMemories")
+        .flat_map(|r| {
+            r.variables
+                .as_object()
+                .map(|vars| {
+                    vars.values()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_delete_goes_out_by_id_and_a_pull_never_brings_it_back() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Private detail").await;
+    assert!(
+        MemoryRepo::new(db.clone())
+            .delete(&memory.id)
+            .await
+            .unwrap()
+    );
+
+    // The API has not heard about the delete yet and sends its live copy
+    let stale = remote(1, &memory.id, "Private detail", "2026-12-09T00:00:00.000Z");
+    let (api, addr) = serve(vec![last_page(&[stale])], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    let kept = row(&db, &memory.id).await.unwrap();
+    assert!(kept.deleted_at.is_some(), "still deleted");
+    assert_eq!(kept.content, "");
+
+    // The next push sends the delete by id, and none of the content
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(refused(&api), Vec::<String>::new());
+    assert_eq!(deletes(&api), std::slice::from_ref(&memory.id));
+    assert!(
+        received(&api)
+            .iter()
+            .all(|r| !r.variables.to_string().contains("Private detail"))
+    );
+    let repo = MemoryRepo::new(db.clone());
+    assert!(repo.unsynced_for(OWNER).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_delete_made_elsewhere_is_applied_here() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Shared detail").await;
+    let page = last_page(&[deleted_remote(1, &memory.id, "2999-01-01T00:00:00.000Z")]);
+    let (_, addr) = serve(vec![page], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+
+    let tombstone = row(&db, &memory.id).await.unwrap();
+    assert!(tombstone.deleted_at.is_some());
+    assert_eq!(tombstone.content, "");
+    let repo = MemoryRepo::new(db.clone());
+    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
+    assert!(
+        repo.unsynced_for(OWNER).await.unwrap().is_empty(),
+        "nothing to send back"
+    );
+}
+
+#[tokio::test]
+async fn a_memory_learned_again_survives_the_old_delete() {
+    let db = database().await;
+    let old = pushed_memory(&db, "Learned again").await;
+    let repo = MemoryRepo::new(db.clone());
+    assert!(repo.delete(&old.id).await.unwrap());
+    // The same content learned again is a new memory with a new id
+    let again = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Learned again".to_string(),
+    );
+    repo.add(&again).await.unwrap();
+
+    let page = last_page(&[deleted_remote(1, &old.id, "2999-01-01T00:00:00.000Z")]);
+    let (_, addr) = serve(vec![page], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    assert!(row(&db, &old.id).await.unwrap().deleted_at.is_some());
+    assert!(row(&db, &again.id).await.unwrap().deleted_at.is_none());
+}
+
+#[tokio::test]
+async fn a_delete_of_a_memory_two_devices_share_is_applied_here() {
+    // Learned here too, so the API merged this copy into another device's
+    let db = database().await;
+    let mine = pushed_memory(&db, "Shared fact").await;
+    let theirs = remote(
+        1,
+        "mem_other_device",
+        "Shared fact",
+        "2026-12-02T10:00:00.000Z",
+    );
+    let mut theirs_hash = theirs.clone();
+    theirs_hash["contentHash"] = json!(mine.content_hash.clone().unwrap());
+    let (_, addr) = serve(vec![last_page(&[theirs_hash])], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    let repo = MemoryRepo::new(db.clone());
+    assert_eq!(repo.list(OWNER, None).await.unwrap().len(), 1, "one copy");
+
+    // The other device deletes it; the delete names its id, not this one's
+    let page = last_page(&[deleted_remote(
+        1,
+        "mem_other_device",
+        "2999-01-01T00:00:00.000Z",
+    )]);
+    let (_, addr) = serve(vec![page], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    let row = row(&db, &mine.id).await.unwrap();
+    assert!(row.deleted_at.is_some());
+    assert_eq!(row.content, "");
+    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_delete_during_the_first_push_still_reaches_the_api() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let memory = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Brand new".to_string(),
+    );
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+
+    let (api, addr) = serve_holding(Vec::new(), false, Some("PushMemories")).await;
+    let push = tokio::spawn({
+        let (client, db) = (client(addr), db.clone());
+        async move { client.push_changes(&db).await }
+    });
+    api.arrived.notified().await;
+    // Deleted while the API is taking in its first copy
+    assert!(
+        MemoryRepo::new(db.clone())
+            .delete(&memory.id)
+            .await
+            .unwrap()
+    );
+    api.release.notify_one();
+    push.await.unwrap().unwrap();
+
+    let tombstone = row(&db, &memory.id).await.expect("a tombstone, not gone");
+    assert!(tombstone.deleted_at.is_some());
+    // Not marked synced by the push that sent the live copy
+    let pending = MemoryRepo::new(db.clone())
+        .unsynced_for(OWNER)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(deletes(&api), std::slice::from_ref(&memory.id));
+}
+
+#[tokio::test]
+async fn a_pull_racing_a_delete_never_brings_the_memory_back() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Racing").await;
+    let stale = remote(1, &memory.id, "Racing", "2999-01-01T00:00:00.000Z");
+    let (api, addr) = serve_holding(vec![last_page(&[stale])], false, Some("MemoriesSince")).await;
+    let pull = tokio::spawn({
+        let (client, db) = (client(addr), db.clone());
+        async move { client.pull_changes(&db).await }
+    });
+    api.arrived.notified().await;
+    assert!(
+        MemoryRepo::new(db.clone())
+            .delete(&memory.id)
+            .await
+            .unwrap()
+    );
+    api.release.notify_one();
+    pull.await.unwrap().unwrap();
+
+    let kept = row(&db, &memory.id).await.unwrap();
+    assert!(kept.deleted_at.is_some());
+    assert_eq!(kept.content, "");
+}
+
+#[tokio::test]
+async fn the_next_pull_starts_where_the_last_one_stopped() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let first = json!({
+        "memories": [remote(1, "mem_one", "Lives in Oslo", "2026-12-02T10:00:00.000Z")],
+        "cursor": format!("2026-12-02T10:00:00.000Z|{}", cloud_id(1)),
+        "hasMore": false,
+    });
+    let (api, addr) = serve(vec![first], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    client(addr).pull_changes(&db).await.unwrap();
+
+    let requests = received(&api);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].variables["since"], "1970-01-01T00:00:00Z");
+    assert_eq!(
+        requests[1].variables["since"],
+        format!("2026-12-02T10:00:00.000Z|{}", cloud_id(1))
+    );
 }

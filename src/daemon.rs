@@ -37,6 +37,16 @@ pub(crate) const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
 /// Max tokens for responses
 const MAX_TOKENS: u32 = 1024;
 
+/// How often memory tombstones past their window are removed
+const TOMBSTONE_PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Days a pushed tombstone is kept: the sync API has its delete
+const TOMBSTONE_PUSHED_DAYS: u32 = 7;
+
+/// Days any tombstone is kept, pushed or not, so one on a gateway whose
+/// sync is off or failing does not stay forever (it holds no content)
+const TOMBSTONE_MAX_DAYS: u32 = 30;
+
 /// The Beacon daemon - orchestrates voice and messaging
 pub struct Daemon {
     config: Config,
@@ -479,6 +489,22 @@ impl Daemon {
                 }
             });
         }
+
+        // Remove memory tombstones once their window passes, sync or not
+        let purge_db = self.db.clone();
+        tokio::spawn(async move {
+            let memories = db::MemoryRepo::new(purge_db);
+            let mut interval = tokio::time::interval(TOMBSTONE_PURGE_INTERVAL);
+            loop {
+                interval.tick().await;
+                if let Err(e) = memories
+                    .purge_tombstones(TOMBSTONE_PUSHED_DAYS, TOMBSTONE_MAX_DAYS)
+                    .await
+                {
+                    tracing::warn!(error = %e, "purging memory tombstones failed");
+                }
+            }
+        });
 
         // Set up shutdown signal
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);

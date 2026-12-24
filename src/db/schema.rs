@@ -794,7 +794,7 @@ async fn migrate_v23(conn: &mut AnyConnection) -> Result<()> {
 async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
     sqlx::raw_sql(
         r"
-        -- Where memory sync last pulled to, per sync API and device, so each
+        -- Where memory sync last pulled to, per sync API and user, so each
         -- sync pulls only what changed instead of every memory again
         CREATE TABLE IF NOT EXISTS memory_sync_cursors (
             scope TEXT PRIMARY KEY,
@@ -802,13 +802,17 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
+        -- When a push last sent the memory, so a delete while the push is
+        -- still out leaves a tombstone instead of losing the delete
+        ALTER TABLE memories ADD COLUMN push_attempted_at TEXT;
+
         PRAGMA user_version = 24;
         ",
     )
     .execute(&mut *conn)
     .await?;
 
-    tracing::info!("migrated to schema v24 (memory sync cursors)");
+    tracing::info!("migrated to schema v24 (memory sync cursors and push marks)");
     Ok(())
 }
 
@@ -879,6 +883,8 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             cursor TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD HH24:MI:SS')
         );
+
+        ALTER TABLE memories ADD COLUMN IF NOT EXISTS push_attempted_at TEXT;
         ",
     )
     .execute(&mut *conn)
@@ -890,7 +896,7 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         .execute(&mut *conn)
         .await?;
 
-    tracing::info!("migrated postgres schema to v24 (memory sync cursors)");
+    tracing::info!("migrated postgres schema to v24 (memory sync cursors and push marks)");
     Ok(())
 }
 

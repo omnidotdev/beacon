@@ -2,4 +2,4 @@
 "beacon-gateway": patch
 ---
 
-With memory sync on, deleting a chat, clearing all chats or pruning old sessions now sends the deletion of their memories to the sync server, and later syncs no longer bring those memories back. Each sync also sends and pulls only what changed since the last one.
+With memory sync on, deleting a chat, clearing all chats or pruning old sessions now deletes their memories on the sync server too, and later syncs no longer bring them back. A deleted memory's content is removed right away, a delete made on another device reaches this one even when both learned the same memory, and each sync sends and pulls only what changed since the last one.
