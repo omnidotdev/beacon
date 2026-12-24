@@ -436,8 +436,12 @@ impl Daemon {
 
         // Spawn periodic memory sync if configured
         if let Some(ref sync_config) = self.config.sync {
-            let sync_client =
-                crate::sync::SyncClient::new(&sync_config.api_url, &sync_config.device_id);
+            let sync_client = crate::sync::SyncClient::new(
+                &sync_config.api_url,
+                &sync_config.device_id,
+                &sync_config.user_id,
+            )
+            .with_auth_token(sync_config.token.clone());
             let sync_db = self.db.clone();
             let sync_interval = sync_config.interval_secs;
 

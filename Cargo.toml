@@ -170,6 +170,8 @@ tar = "0.4"
 flate2 = "1"
 
 [dev-dependencies]
+# Checks the sync client's requests against beacon-api's GraphQL schema
+apollo-compiler = "1"
 cargo-husky = { version = "1", default-features = false, features = ["user-hooks"] }
 # Makes RSA keys for webhook token tests at run time, so none is checked in
 openssl = "0.10"

@@ -102,6 +102,12 @@ fn mmr_rerank(candidates: Vec<MmrCandidate>, limit: usize, lambda: f64) -> Vec<M
     selected.into_iter().map(|(m, _)| m).collect()
 }
 
+/// `updated_at` in the stored timestamp format (`YYYY-MM-DD HH:MM:SS`),
+/// for comparing with `synced_at`. A memory made here or pulled keeps an
+/// RFC 3339 `updated_at` (`...T...+00:00`), which as text sorts after the
+/// same second in the stored format, so it would never count as synced
+const UPDATED_AT_STORED: &str = "substr(replace(updated_at, 'T', ' '), 1, 19)";
+
 /// Column list for all memory SELECT queries
 const MEMORY_COLUMNS: &str = "id, user_id, category, content, tags, pinned, access_count, created_at, accessed_at, embedding, source_session_id, source_channel, content_hash, origin_device_id, updated_at, deleted_at, synced_at, cloud_id";
 
@@ -862,17 +868,18 @@ impl MemoryRepo {
         Ok(rows_affected > 0)
     }
 
-    /// Query memories that need syncing (`updated_at` > `synced_at` or never synced)
+    /// `user_id`'s memories that need syncing (`updated_at` > `synced_at` or never synced)
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn unsynced(&self) -> Result<Vec<Memory>> {
+    pub async fn unsynced_for(&self, user_id: &str) -> Result<Vec<Memory>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories
-             WHERE synced_at IS NULL OR updated_at > synced_at
+             WHERE user_id = $1 AND (synced_at IS NULL OR {UPDATED_AT_STORED} > synced_at)
              ORDER BY updated_at ASC"
         )))
+        .bind(user_id.to_string())
         .fetch_all(self.pool.pool())
         .await?;
 
