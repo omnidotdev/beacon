@@ -179,6 +179,14 @@ pub struct ApiServerConfig {
     /// API key for admin endpoints (from `BEACON_API_KEY` env)
     pub api_key: Option<String>,
 
+    /// Address to listen on (`BEACON_API_HOST` env > `server.host`); `None`
+    /// picks one from how the gateway is secured
+    pub host: Option<String>,
+
+    /// Browser origins allowed cross-origin (`BEACON_CORS_ORIGINS` env,
+    /// comma-separated, > `server.cors_origins`); `None` is the default set
+    pub cors_origins: Option<Vec<String>>,
+
     /// Public URL for webhook registration (from `BEACON_PUBLIC_URL` env)
     /// When set, Telegram uses webhook mode; otherwise falls back to polling
     pub public_url: Option<String>,
@@ -680,6 +688,19 @@ impl Config {
                 .or(fc.server.port)
                 .unwrap_or(18790),
             api_key: std::env::var("BEACON_API_KEY").ok(),
+            host: std::env::var("BEACON_API_HOST")
+                .ok()
+                .filter(|host| !host.trim().is_empty())
+                .or_else(|| fc.server.host.clone()),
+            cors_origins: std::env::var("BEACON_CORS_ORIGINS")
+                .ok()
+                .map(|list| {
+                    list.split(',')
+                        .map(|origin| origin.trim().to_string())
+                        .filter(|origin| !origin.is_empty())
+                        .collect()
+                })
+                .or_else(|| fc.server.cors_origins.clone()),
             public_url: std::env::var("BEACON_PUBLIC_URL").ok(),
             manifold_url: std::env::var("MANIFOLD_URL").ok(),
             vortex_url: std::env::var("VORTEX_URL").ok(),

@@ -44,6 +44,8 @@ COPY personas /etc/beacon/personas
 ENV RUST_LOG=info
 ENV BEACON_PERSONAS_DIR=/etc/beacon/personas
 ENV BEACON_DISABLE_VOICE=true
+# Listen on every interface: publishing the port is the choice to expose it
+ENV BEACON_API_HOST=0.0.0.0
 
 EXPOSE 18789 18790
 

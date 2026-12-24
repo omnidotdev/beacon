@@ -8,6 +8,7 @@ pub mod auth;
 pub mod browser;
 pub mod canvas;
 pub mod conversations;
+pub mod exposure;
 pub mod health;
 pub mod hooks;
 pub mod jwt;
@@ -34,7 +35,6 @@ use axum::Router;
 use synapse_client::SynapseClient;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, mpsc}; // Mutex still used for Canvas
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -244,6 +244,8 @@ pub struct ApiServerBuilder {
     tool_policy: Arc<ToolPolicy>,
     manifold_url: Option<String>,
     static_dir: Option<PathBuf>,
+    host: Option<String>,
+    cors_origins: Option<Vec<String>>,
     stt_model: String,
     tts_model: String,
     tts_voice: String,
@@ -305,6 +307,8 @@ impl ApiServerBuilder {
             tool_policy,
             manifold_url: None,
             static_dir: None,
+            host: None,
+            cors_origins: None,
             stt_model: "whisper-1".to_string(),
             tts_model: "tts-1".to_string(),
             tts_voice: "alloy".to_string(),
@@ -417,6 +421,22 @@ impl ApiServerBuilder {
     #[must_use]
     pub fn static_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.static_dir = dir;
+        self
+    }
+
+    /// Set the address to listen on; `None` picks one from how the gateway
+    /// is secured ([`exposure::listen_host`])
+    #[must_use]
+    pub fn host(mut self, host: Option<String>) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Set the browser origins allowed cross-origin; `None` is the default
+    /// set ([`exposure::DEFAULT_ORIGINS`] and localhost)
+    #[must_use]
+    pub fn cors_origins(mut self, origins: Option<Vec<String>>) -> Self {
+        self.cors_origins = origins;
         self
     }
 
@@ -727,6 +747,8 @@ impl ApiServerBuilder {
             state,
             port: self.port,
             static_dir: self.static_dir,
+            host: self.host,
+            cors_origins: self.cors_origins,
         }
     }
 }
@@ -736,6 +758,8 @@ pub struct ApiServer {
     state: Arc<ApiState>,
     port: u16,
     static_dir: Option<PathBuf>,
+    host: Option<String>,
+    cors_origins: Option<Vec<String>>,
 }
 
 impl ApiServer {
@@ -853,11 +877,9 @@ impl ApiServer {
             rate_limit::rate_limit_middleware,
         ));
 
-        // CORS layer for cross-origin requests from frontend
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any);
+        // Cross-origin requests only from the app's origins, so a page the
+        // user visits cannot drive the gateway
+        let cors = exposure::cors_layer(self.cors_origins.clone());
 
         router.layer(cors).layer(TraceLayer::new_for_http())
     }
@@ -877,12 +899,27 @@ impl ApiServer {
             }
         }
 
-        let addr = format!("0.0.0.0:{}", self.port);
+        // Guarded: something checks who is calling
+        let guarded =
+            self.state.cloud_mode || self.state.api_key.is_some() || self.state.jwt_cache.is_some();
+        let host = exposure::listen_host(self.host.as_deref(), guarded);
+        if exposure::exposed_unguarded(&host, guarded) {
+            tracing::warn!(
+                host = %host,
+                "API listens beyond this machine with no BEACON_API_KEY and no sign-in check: \
+                 anyone who can reach it can use this gateway. Set BEACON_API_KEY"
+            );
+        }
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        };
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(|e| crate::Error::Config(format!("failed to bind API server: {e}")))?;
 
-        tracing::info!(port = self.port, "API server listening");
+        tracing::info!(%addr, "API server listening");
 
         axum::serve(listener, self.router())
             .await
@@ -918,6 +955,10 @@ mod tests {
         ("GET", "/api/browser/status"),
         ("GET", "/api/nodes"),
         ("GET", "/ws/canvas"),
+        ("GET", "/api/skills/snapshot"),
+        ("POST", "/api/skills/snapshot"),
+        ("POST", "/api/skills/install/local"),
+        ("POST", "/api/skills/some-skill/install-deps"),
     ];
 
     /// The server's own router, self-hosted, with the operator key `api_key`
@@ -994,6 +1035,67 @@ mod tests {
             let open = status(&router, method, path, None).await;
             assert!(!refused(open), "{method} {path}: {open}");
         }
+    }
+
+    #[tokio::test]
+    async fn persona_installs_need_the_key_only_when_one_is_set() {
+        let changes = [
+            ("POST", "/api/personas/marketplace/install"),
+            ("DELETE", "/api/personas/marketplace/some-persona"),
+        ];
+
+        let keyless = server_router(None).await;
+        for (method, path) in changes {
+            let open = status(&keyless, method, path, None).await;
+            assert!(!refused(open), "{method} {path}: {open}");
+        }
+
+        let keyed = server_router(Some("test-api-key")).await;
+        for (method, path) in changes {
+            assert_eq!(
+                status(&keyed, method, path, None).await,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+            let with_key = status(&keyed, method, path, Some("test-api-key")).await;
+            assert!(!refused(with_key), "{method} {path}: {with_key}");
+        }
+        // Browsing the marketplace stays open
+        let list = status(&keyed, "GET", "/api/personas/marketplace", None).await;
+        assert!(!refused(list), "list: {list}");
+    }
+
+    /// The origin a preflight from `origin` is told it may use, if any
+    async fn preflight(router: &Router, origin: &str) -> Option<String> {
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/skills")
+            .header("origin", origin)
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .unwrap();
+        router
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn only_the_app_and_localhost_may_call_cross_origin() {
+        let router = server_router(None).await;
+        for allowed in ["https://beacon.omni.dev", "http://localhost:3000"] {
+            assert_eq!(
+                preflight(&router, allowed).await.as_deref(),
+                Some(allowed),
+                "{allowed}"
+            );
+        }
+        assert_eq!(preflight(&router, "https://evil.example").await, None);
     }
 
     #[test]

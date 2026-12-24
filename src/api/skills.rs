@@ -12,7 +12,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiState, auth::require_api_key};
+use super::{
+    ApiState,
+    auth::{require_api_key, require_operator_key},
+};
 use crate::skills::{
     ManifoldClient, Skill, SkillPriority, SkillSnapshot, SkillSource, SnapshotEntry,
 };
@@ -791,8 +794,13 @@ async fn get_snapshot(
             source: s.skill.source.clone(),
             enabled: s.enabled,
             priority: s.priority.as_db().to_string(),
-            api_key: s.api_key.clone(),
-            skill_env: s.skill_env.clone(),
+            // A snapshot says which secrets are set, never what they are
+            api_key: s.api_key.as_ref().map(|_| MASKED_SECRET.to_string()),
+            skill_env: s
+                .skill_env
+                .keys()
+                .map(|name| (name.clone(), MASKED_SECRET.to_string()))
+                .collect(),
         })
         .collect();
 
@@ -801,6 +809,21 @@ async fn get_snapshot(
         created_at: chrono::Utc::now().to_rfc3339(),
         skills: entries,
     }))
+}
+
+/// What an exported snapshot holds in place of each secret
+pub const MASKED_SECRET: &str = "<hidden>";
+
+/// A snapshot entry's API key and env, without the values an export masked
+fn unmasked(entry: &SnapshotEntry) -> (Option<&str>, HashMap<String, String>) {
+    let api_key = entry.api_key.as_deref().filter(|key| *key != MASKED_SECRET);
+    let env = entry
+        .skill_env
+        .iter()
+        .filter(|(_, value)| value.as_str() != MASKED_SECRET)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    (api_key, env)
 }
 
 /// Import a snapshot, installing missing skills
@@ -857,17 +880,17 @@ async fn import_snapshot(
             .await
         {
             Ok(installed) => {
-                // Apply api_key and env from snapshot
-                let has_config = entry.api_key.is_some() || !entry.skill_env.is_empty();
-                if has_config {
-                    let env = if entry.skill_env.is_empty() {
+                // Apply api_key and env from snapshot, never a masked value
+                let (api_key, skill_env) = unmasked(entry);
+                if api_key.is_some() || !skill_env.is_empty() {
+                    let env = if skill_env.is_empty() {
                         None
                     } else {
-                        Some(&entry.skill_env)
+                        Some(&skill_env)
                     };
                     let _ = state
                         .skill_repo
-                        .update_skill_config(&installed.skill.id, entry.api_key.as_deref(), env)
+                        .update_skill_config(&installed.skill.id, api_key, env)
                         .await;
                 }
 
@@ -898,24 +921,60 @@ async fn import_snapshot(
 
 /// Build the skills router
 pub fn router(state: Arc<ApiState>) -> Router {
+    // Host-level work (exporting or importing every skill's settings,
+    // installing from a host path, running installers) always needs the
+    // operator key
+    let operator = Router::new()
+        .route("/install/local", post(install_local))
+        .route("/snapshot", get(get_snapshot).post(import_snapshot))
+        .route("/{skill_id}/install-deps", post(install_deps))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_operator_key,
+        ));
     Router::new()
         .route("/", get(list_installed))
         .route("/commands", get(list_commands))
         .route("/status", get(skill_status))
         .route("/search", get(search_skills))
         .route("/install", post(install_skill))
-        .route("/install/local", post(install_local))
-        .route("/snapshot", get(get_snapshot).post(import_snapshot))
         .route(
             "/{skill_id}",
             get(get_skill).patch(update_skill).delete(uninstall_skill),
         )
         .route("/{skill_id}/enabled", patch(set_enabled))
         .route("/{skill_id}/priority", patch(set_priority))
-        .route("/{skill_id}/install-deps", post(install_deps))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
         ))
+        .merge(operator)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn an_import_ignores_masked_values() {
+        let entry = SnapshotEntry {
+            name: "weather".to_string(),
+            version: None,
+            source: SkillSource::Bundled,
+            enabled: true,
+            priority: "standard".to_string(),
+            api_key: Some(MASKED_SECRET.to_string()),
+            skill_env: HashMap::from([
+                ("TOKEN".to_string(), MASKED_SECRET.to_string()),
+                ("REGION".to_string(), "eu".to_string()),
+            ]),
+        };
+        let (api_key, env) = unmasked(&entry);
+        assert_eq!(api_key, None);
+        assert_eq!(
+            env,
+            HashMap::from([("REGION".to_string(), "eu".to_string())])
+        );
+    }
 }

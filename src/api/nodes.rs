@@ -174,7 +174,17 @@ async fn handle_node_socket(
 
         match incoming {
             NodeToGateway::Register(registration) => {
-                let id = registry.lock().await.register(registration);
+                let Some(id) = registry.lock().await.try_register(registration) else {
+                    tracing::warn!("node registration refused: too many nodes connected");
+                    let err = GatewayToNode::Error {
+                        code: "too_many_nodes".to_string(),
+                        message: "this gateway has as many nodes as it takes".to_string(),
+                    };
+                    if let Ok(json) = serde_json::to_string(&err) {
+                        let _ = sender.send(Message::Text(json.into())).await;
+                    }
+                    return;
+                };
                 node_id = Some(id.clone());
 
                 let ack = GatewayToNode::Registered {

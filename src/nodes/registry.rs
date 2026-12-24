@@ -7,6 +7,10 @@ use uuid::Uuid;
 
 use super::types::{InvokeResult, NodeRegistration, NodeSession};
 
+/// Most nodes connected at once. The node socket takes connections before
+/// any credential, so this bounds what one client can hold open
+pub const MAX_NODES: usize = 32;
+
 /// Registry of connected nodes
 #[derive(Debug)]
 pub struct NodeRegistry {
@@ -29,6 +33,15 @@ impl NodeRegistry {
             nodes: HashMap::new(),
             pending: HashMap::new(),
         }
+    }
+
+    /// Register a node and return its assigned node ID, or `None` when
+    /// [`MAX_NODES`] are already connected
+    pub fn try_register(&mut self, registration: NodeRegistration) -> Option<String> {
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        Some(self.register(registration))
     }
 
     /// Register a node and return its assigned node ID
@@ -138,6 +151,16 @@ mod tests {
             caps: vec!["audio".to_string(), "display".to_string()],
             commands: vec!["system.run".to_string(), "device.info".to_string()],
         }
+    }
+
+    #[test]
+    fn registration_stops_at_the_cap() {
+        let mut registry = NodeRegistry::new();
+        for _ in 0..MAX_NODES {
+            assert!(registry.try_register(sample_registration()).is_some());
+        }
+        assert_eq!(registry.try_register(sample_registration()), None);
+        assert_eq!(registry.len(), MAX_NODES);
     }
 
     #[test]
