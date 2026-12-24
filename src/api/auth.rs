@@ -254,8 +254,8 @@ fn open_on_a_keyed_gateway(method: &Method, path: &str) -> bool {
 /// Routes default to deny, so one added later is locked too. A matching key
 /// marks the request as the operator's. The chat and node sockets may
 /// instead send the key as their first frame's token, so a browser can open
-/// them; their handlers check that. No-op in cloud mode (see [`cloud_route_guard`]) and on a
-/// gateway with no key
+/// them; their handlers check that. No-op in cloud mode (see
+/// [`cloud_route_guard`]) and on a gateway with no key
 ///
 /// # Errors
 ///

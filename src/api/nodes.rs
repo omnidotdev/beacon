@@ -214,6 +214,18 @@ async fn ws_upgrade(
     })
 }
 
+/// Whether the next frame from `frames`, within `wait`, is an `auth` frame
+/// carrying `key`
+async fn sent_the_key<S, E>(frames: &mut S, key: &str, wait: Duration) -> bool
+where
+    S: futures::Stream<Item = Result<Message, E>> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(wait, frames.next()).await,
+        Ok(Some(Ok(Message::Text(text)))) if auth_frame_holds(&text, key)
+    )
+}
+
 /// Whether the frame `text` is an `auth` frame carrying `key`
 fn auth_frame_holds(text: &str, key: &str) -> bool {
     matches!(
@@ -260,23 +272,18 @@ async fn handle_node_socket(
 
     // A keyed gateway's socket opened without the key in its header must
     // send it first, before anything reaches the registry
-    if let Some(key) = required_key {
-        let first = tokio::time::timeout(REGISTER_TIMEOUT, receiver.next()).await;
-        let sent_key = matches!(
-            &first,
-            Ok(Some(Ok(Message::Text(text)))) if auth_frame_holds(text, &key)
-        );
-        if !sent_key {
-            tracing::warn!(device_id = ?device_id, "keyed gateway: rejecting a node socket without the key");
-            send_error(
-                &mut sender,
-                "auth_required",
-                "This gateway needs its API key.",
-            )
-            .await;
-            let _ = sender.send(Message::Close(None)).await;
-            return;
-        }
+    if let Some(key) = required_key
+        && !sent_the_key(&mut receiver, &key, REGISTER_TIMEOUT).await
+    {
+        tracing::warn!(device_id = ?device_id, "keyed gateway: rejecting a node socket without the key");
+        send_error(
+            &mut sender,
+            "auth_required",
+            "This gateway needs its API key.",
+        )
+        .await;
+        let _ = sender.send(Message::Close(None)).await;
+        return;
     }
 
     tracing::info!(device_id = ?device_id, "node WebSocket connected, awaiting registration");
@@ -501,7 +508,37 @@ async fn invoke_node(
 
 #[cfg(test)]
 mod auth_frame_tests {
-    use super::auth_frame_holds;
+    use std::time::Duration;
+
+    use axum::extract::ws::Message;
+    use futures::stream;
+
+    use super::{auth_frame_holds, sent_the_key};
+
+    /// A stream of `frames` the way a socket yields them
+    fn frames(frames: &[&str]) -> impl futures::Stream<Item = Result<Message, ()>> + Unpin {
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|text| Ok(Message::Text((*text).into())))
+            .collect();
+        stream::iter(frames)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_sends_nothing_in_time_is_refused() {
+        let mut silent = stream::pending::<Result<Message, ()>>();
+        assert!(!sent_the_key(&mut silent, "key", Duration::from_secs(10)).await);
+    }
+
+    #[tokio::test]
+    async fn the_first_frame_has_to_carry_the_key() {
+        let wait = Duration::from_secs(10);
+        let auth = r#"{"type":"auth","token":"key"}"#;
+        let register = r#"{"type":"register"}"#;
+        assert!(sent_the_key(&mut frames(&[auth]), "key", wait).await);
+        assert!(!sent_the_key(&mut frames(&[register, auth]), "key", wait).await);
+        assert!(!sent_the_key(&mut frames(&[]), "key", wait).await);
+    }
 
     #[test]
     fn only_an_auth_frame_with_the_key_counts() {

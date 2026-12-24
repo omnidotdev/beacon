@@ -1232,7 +1232,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_keyed_gateway_lets_the_chat_socket_send_its_key_first() {
+    async fn a_keyed_gateway_lets_the_sockets_send_their_key_first() {
         // The upgrade goes ahead without a header; the socket then wants the
         // key in its first frame (see `the_chat_socket_needs_the_key`)
         let router = server_router(Some("test-api-key")).await;
@@ -2047,6 +2047,23 @@ mod tests {
             assert!(names.contains(&"authorization"), "{origin}: {allowed}");
             assert!(names.contains(&"content-type"), "{origin}: {allowed}");
         }
+
+        // A page the gateway does not trust learns nothing from asking
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/skills")
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
     }
 
     #[tokio::test]
