@@ -1296,11 +1296,29 @@ impl Config {
                 .into_iter()
                 .map(|a| {
                     let agent_data_dir = data_dir.join("agents").join(&a.id);
-                    crate::agent::AgentConfig {
+                    // An agent's own persona is loaded now, so a missing one
+                    // stops the boot instead of quietly running the agent as
+                    // the default persona
+                    let persona = a
+                        .persona_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| {
+                            Self::load_persona_with_priority(id).map_err(|e| {
+                                Error::Config(format!(
+                                    "agent '{}': persona '{id}' could not be loaded: {e}",
+                                    a.id
+                                ))
+                            })
+                        })
+                        .transpose()?;
+                    Ok(crate::agent::AgentConfig {
                         id: crate::agent::AgentId::new(&a.id),
+                        persona,
                         persona_id: a.persona_id,
                         model_override: a.model_override,
                         skill_filter: a.skill_filter,
+                        mcp_servers: a.mcp_servers,
                         workspace_dir: agent_data_dir,
                         dm_policy_override: a.dm_policy_override.map(|s| DmPolicy::from_str(&s)),
                         enabled_channels: a.enabled_channels,
@@ -1308,9 +1326,9 @@ impl Config {
                             crate::agent::Execution::default,
                             crate::agent::Execution::Harness,
                         ),
-                    }
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>>>()?,
             routing_rules: fc.routing,
         })
     }

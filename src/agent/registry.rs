@@ -44,10 +44,14 @@ pub struct AgentConfig {
     pub id: AgentId,
     /// Optional persona override
     pub persona_id: Option<String>,
+    /// The agent's own persona, loaded from `persona_id` at startup
+    pub persona: Option<crate::persona::Persona>,
     /// Optional model override
     pub model_override: Option<String>,
     /// Optional skill filter (allowlist)
     pub skill_filter: Option<Vec<String>>,
+    /// MCP servers whose tools this agent may use, by name (`None`: all)
+    pub mcp_servers: Option<Vec<String>>,
     /// Per-agent workspace directory
     pub workspace_dir: PathBuf,
     /// Optional DM policy override
@@ -86,8 +90,10 @@ impl AgentRegistry {
         let default_config = AgentConfig {
             id: AgentId::default_id(),
             persona_id: None,
+            persona: None,
             model_override: None,
             skill_filter: None,
+            mcp_servers: None,
             workspace_dir: data_dir.join("agents").join("default"),
             dm_policy_override: None,
             enabled_channels: None,
@@ -164,8 +170,10 @@ mod tests {
             AgentConfig {
                 id: AgentId::new("alpha"),
                 persona_id: Some("orin".to_string()),
+                persona: None,
                 model_override: None,
                 skill_filter: None,
+                mcp_servers: None,
                 workspace_dir: PathBuf::from("/tmp/alpha"),
                 dm_policy_override: None,
                 enabled_channels: None,
@@ -174,8 +182,10 @@ mod tests {
             AgentConfig {
                 id: AgentId::new("beta"),
                 persona_id: Some("assistant".to_string()),
+                persona: None,
                 model_override: Some("gpt-4o".to_string()),
                 skill_filter: None,
+                mcp_servers: None,
                 workspace_dir: PathBuf::from("/tmp/beta"),
                 dm_policy_override: None,
                 enabled_channels: Some(vec!["discord".to_string()]),

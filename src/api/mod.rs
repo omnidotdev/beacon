@@ -157,6 +157,8 @@ pub struct ApiState {
     pub reranker: Option<Arc<dyn agent_core::knowledge::Reranker>>,
     /// Direct MCP server manager
     pub mcp_manager: Option<Arc<crate::mcp::McpServerManager>>,
+    /// Each configured agent's persona, skills and MCP servers
+    pub agent_scopes: Arc<crate::agent::AgentScopes>,
     /// Container sandbox configuration for shell execution isolation
     pub sandbox_config: Option<crate::tools::SandboxConfig>,
     /// Local usage tracking repository
@@ -271,6 +273,7 @@ pub struct ApiServerBuilder {
     condenser: Option<Arc<dyn agent_core::knowledge::QueryCondenser>>,
     reranker: Option<Arc<dyn agent_core::knowledge::Reranker>>,
     mcp_manager: Option<Arc<crate::mcp::McpServerManager>>,
+    agent_scopes: Option<Arc<crate::agent::AgentScopes>>,
     sandbox_config: Option<crate::tools::SandboxConfig>,
     adapter_registry: Arc<crate::agent::AdapterRegistry>,
     harness_session_repo: Option<crate::agent::HarnessSessionRepo>,
@@ -332,6 +335,7 @@ impl ApiServerBuilder {
             condenser: None,
             reranker: None,
             mcp_manager: None,
+            agent_scopes: None,
             sandbox_config: None,
             adapter_registry: Arc::new(crate::agent::AdapterRegistry::new()),
             harness_session_repo: None,
@@ -585,6 +589,13 @@ impl ApiServerBuilder {
         self
     }
 
+    /// Set each configured agent's scopes, for scheduled agent runs
+    #[must_use]
+    pub fn agent_scopes(mut self, scopes: Arc<crate::agent::AgentScopes>) -> Self {
+        self.agent_scopes = Some(scopes);
+        self
+    }
+
     /// Build the API server
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -715,6 +726,7 @@ impl ApiServerBuilder {
             condenser,
             reranker: self.reranker,
             mcp_manager: self.mcp_manager,
+            agent_scopes: self.agent_scopes.unwrap_or_default(),
             sandbox_config: self.sandbox_config,
             usage_repo: Some(usage_repo),
             adapter_registry: self.adapter_registry,
@@ -739,6 +751,12 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
+    /// The shared state the server runs on
+    #[must_use]
+    pub fn state(&self) -> Arc<ApiState> {
+        Arc::clone(&self.state)
+    }
+
     /// Build context configuration
     #[must_use]
     pub fn context_config(

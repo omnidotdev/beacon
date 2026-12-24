@@ -114,6 +114,7 @@ fn build_state(db: DbPool, base_url: &str) -> Arc<beacon_gateway::api::ApiState>
         condenser: None,
         reranker: None,
         mcp_manager: None,
+        agent_scopes: Arc::default(),
         sandbox_config: None,
         usage_repo: None,
         adapter_registry: Arc::new(beacon_gateway::agent::AdapterRegistry::new()),

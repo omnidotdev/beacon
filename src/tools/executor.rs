@@ -1,5 +1,6 @@
 //! Tool executor — dispatches tool calls to Synapse MCP or plugin subprocess
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,28 @@ use crate::{Error, Result};
 
 /// Shared plugin manager type
 type SharedPluginManager = Arc<Mutex<PluginManager>>;
+
+/// Longest function name model providers accept
+const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// A direct MCP tool's name as model providers accept it
+/// (`^[a-zA-Z0-9_-]{1,64}$`)
+///
+/// The MCP manager scopes tools as `mcp_<server>/<tool>`, and `/` is refused
+/// by providers, so the separator becomes `__` and any other character
+/// outside the set becomes `_`
+#[must_use]
+pub fn provider_safe_mcp_name(scoped: &str) -> String {
+    let mut safe = String::with_capacity(scoped.len() + 1);
+    for c in scoped.chars() {
+        match c {
+            '/' => safe.push_str("__"),
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => safe.push(c),
+            _ => safe.push('_'),
+        }
+    }
+    safe.chars().take(MAX_TOOL_NAME_LEN).collect()
+}
 
 /// Classify a tool by name for execution strategy
 ///
@@ -48,6 +71,11 @@ pub struct ToolExecutor {
     exec_tool: Option<Arc<crate::tools::BuiltinExecTool>>,
     browser_tools: Option<Arc<crate::tools::BuiltinBrowserTools>>,
     mcp_manager: Option<Arc<McpServerManager>>,
+    /// MCP servers whose tools this executor offers and runs (`None`: all)
+    mcp_server_whitelist: Option<Vec<String>>,
+    /// The only tool names `execute` runs (`None`: any), so a model cannot
+    /// call a tool the turn never offered it
+    offered_tools: Option<HashSet<String>>,
     cron_caller: Option<crate::tools::CronCaller>,
     host_access: HostAccess,
 }
@@ -64,6 +92,8 @@ impl ToolExecutor {
             exec_tool: None,
             browser_tools: None,
             mcp_manager: None,
+            mcp_server_whitelist: None,
+            offered_tools: None,
             cron_caller: None,
             host_access: HostAccess::current(),
         }
@@ -142,6 +172,77 @@ impl ToolExecutor {
             self.mcp_manager = Some(manager);
         }
         self
+    }
+
+    /// Attach an optional MCP manager (a gateway with no MCP servers has none)
+    #[must_use]
+    pub fn with_optional_mcp_manager(self, manager: Option<&Arc<McpServerManager>>) -> Self {
+        match manager {
+            Some(manager) => self.with_mcp_manager(Arc::clone(manager)),
+            None => self,
+        }
+    }
+
+    /// Offer and run only these MCP servers' tools (an agent's
+    /// `mcp_servers` whitelist). `None` keeps every server
+    #[must_use]
+    pub fn with_mcp_server_whitelist(mut self, servers: Option<Vec<String>>) -> Self {
+        self.mcp_server_whitelist = servers;
+        self
+    }
+
+    /// Whether this executor may use the MCP server's tools
+    /// Run only tools with these names, the ones the turn offered the model.
+    /// A call to any other tool is refused
+    #[must_use]
+    pub fn with_offered_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.offered_tools = Some(names.into_iter().collect());
+        self
+    }
+
+    /// The names the model sees for the direct MCP tools this executor offers
+    pub async fn mcp_tool_names(&self) -> HashSet<String> {
+        let Some(ref mcp) = self.mcp_manager else {
+            return HashSet::new();
+        };
+        mcp.all_tools()
+            .await
+            .into_iter()
+            .filter(|tool| self.mcp_server_allowed(&tool.server_name))
+            .map(|tool| provider_safe_mcp_name(&tool.name))
+            .collect()
+    }
+
+    fn mcp_server_allowed(&self, server: &str) -> bool {
+        self.mcp_server_whitelist
+            .as_ref()
+            .is_none_or(|servers| servers.iter().any(|s| s == server))
+    }
+
+    /// Find the direct MCP tool a model named, by its provider-safe name or
+    /// its scoped `mcp_<server>/<tool>` name, among the servers this executor
+    /// may use. Resolves the scoped name to call
+    async fn resolve_mcp_tool(&self, mcp: &McpServerManager, name: &str) -> Result<String> {
+        let found = mcp
+            .all_tools()
+            .await
+            .into_iter()
+            .find(|tool| tool.name == name || provider_safe_mcp_name(&tool.name) == name);
+
+        match found {
+            Some(tool) if self.mcp_server_allowed(&tool.server_name) => Ok(tool.name),
+            Some(tool) => {
+                tracing::warn!(
+                    tool = %name,
+                    server = %tool.server_name,
+                    "refused MCP tool from a server outside the agent's whitelist"
+                );
+                Err(Error::Tool(format!(
+                    "tool not available to this agent: {name}"
+                )))
+            }
+            None => Err(Error::Tool(format!("no MCP server for tool: {name}"))),
+        }
     }
 
     /// Fetch available tools from both Synapse MCP and loaded plugins
@@ -224,10 +325,13 @@ impl ToolExecutor {
         // Include tools from direct MCP servers
         if let Some(ref mcp) = self.mcp_manager {
             for tool in mcp.all_tools().await {
+                if !self.mcp_server_allowed(&tool.server_name) {
+                    continue;
+                }
                 definitions.push(synapse_client::ToolDefinition {
                     tool_type: "function".to_owned(),
                     function: synapse_client::FunctionDefinition {
-                        name: tool.name,
+                        name: provider_safe_mcp_name(&tool.name),
                         description: tool.description,
                         parameters: Some(tool.input_schema),
                     },
@@ -244,6 +348,12 @@ impl ToolExecutor {
     ///
     /// Returns error if tool execution fails
     pub async fn execute(&self, name: &str, arguments: &str) -> Result<String> {
+        if let Some(ref offered) = self.offered_tools
+            && !offered.contains(name)
+        {
+            tracing::warn!(tool = %name, "refused a tool call the turn never offered");
+            return Err(Error::Tool(format!("tool not available here: {name}")));
+        }
         self.check_host_access(name)?;
 
         // Route built-in memory tools
@@ -259,8 +369,10 @@ impl ToolExecutor {
             && let Some(ref ct) = self.cron_tools
         {
             return match (&self.cron_caller, self.host_access.allows_host_tools()) {
-                // A self-hosted gateway is its owner's: keep its schedules whole
-                (_, true) => ct.execute(name, arguments).await,
+                // A self-hosted gateway is its owner's: keep its schedules
+                // whole, but a new one still records who asked for it
+                (Some(caller), true) => ct.execute_owned(caller, name, arguments).await,
+                (None, true) => ct.execute(name, arguments).await,
                 (Some(caller), false) => ct.execute_as(caller, name, arguments).await,
                 (None, false) => Err(Error::Tool(format!(
                     "tool not available on this gateway: {name}"
@@ -286,9 +398,10 @@ impl ToolExecutor {
         if name.starts_with("mcp_")
             && let Some(ref mcp) = self.mcp_manager
         {
+            let scoped = self.resolve_mcp_tool(mcp, name).await?;
             let args: serde_json::Value = serde_json::from_str(arguments)
                 .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::default()));
-            let result = mcp.call_tool(name, args).await.map_err(Error::Tool)?;
+            let result = mcp.call_tool(&scoped, args).await.map_err(Error::Tool)?;
             if result.is_error {
                 return Err(Error::Tool(result.text));
             }
@@ -489,6 +602,145 @@ mod tests {
             .into_iter()
             .map(|d| d.function.name)
             .collect()
+    }
+
+    #[test]
+    fn mcp_names_are_provider_safe() {
+        assert_eq!(
+            provider_safe_mcp_name("mcp_heimdall/list_review_queue"),
+            "mcp_heimdall__list_review_queue"
+        );
+        assert_eq!(
+            provider_safe_mcp_name("mcp_my server/do.it"),
+            "mcp_my_server__do_it"
+        );
+        let long = format!("mcp_s/{}", "x".repeat(100));
+        assert_eq!(provider_safe_mcp_name(&long).len(), MAX_TOOL_NAME_LEN);
+        let valid = |name: &str| {
+            !name.is_empty()
+                && name.len() <= MAX_TOOL_NAME_LEN
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        assert!(valid(&provider_safe_mcp_name("mcp_a/b:c/d")));
+    }
+
+    /// A minimal stdio MCP server with one `echo` tool, in POSIX sh so the
+    /// test needs no other runtime
+    const FAKE_MCP_SERVER: &str = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echoed"}]}}\n' "$id" ;;
+  esac
+done"#;
+
+    async fn mcp_manager_with(servers: &[&str]) -> Arc<McpServerManager> {
+        let manager = McpServerManager::new();
+        for name in servers {
+            manager
+                .start_server(crate::mcp::McpServerConfig {
+                    name: (*name).to_string(),
+                    command: "sh".to_string(),
+                    args: vec!["-c".to_string(), FAKE_MCP_SERVER.to_string()],
+                    env: std::collections::HashMap::new(),
+                })
+                .await
+                .unwrap();
+        }
+        Arc::new(manager)
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_reach_the_model_under_provider_safe_names() {
+        let mcp = mcp_manager_with(&["heimdall"]).await;
+        let executor = executor(HostAccess::Host).with_mcp_manager(Arc::clone(&mcp));
+
+        let names = tool_names(&executor).await;
+        assert!(
+            names.contains(&"mcp_heimdall__echo".to_string()),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains('/')), "{names:?}");
+
+        // Both the safe name and the scoped name run the tool
+        assert_eq!(
+            executor.execute("mcp_heimdall__echo", "{}").await.unwrap(),
+            "echoed"
+        );
+        assert_eq!(
+            executor.execute("mcp_heimdall/echo", "{}").await.unwrap(),
+            "echoed"
+        );
+        mcp.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_whitelist_limits_mcp_servers() {
+        let mcp = mcp_manager_with(&["heimdall", "files"]).await;
+        let executor = executor(HostAccess::Host)
+            .with_mcp_manager(Arc::clone(&mcp))
+            .with_mcp_server_whitelist(Some(vec!["heimdall".to_string()]));
+
+        let names = tool_names(&executor).await;
+        assert!(
+            names.contains(&"mcp_heimdall__echo".to_string()),
+            "{names:?}"
+        );
+        assert!(!names.contains(&"mcp_files__echo".to_string()), "{names:?}");
+
+        let err = executor.execute("mcp_files__echo", "{}").await.unwrap_err();
+        assert!(
+            err.to_string().contains("not available to this agent"),
+            "{err}"
+        );
+        assert!(executor.execute("mcp_heimdall__echo", "{}").await.is_ok());
+        mcp.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_mcp_tool_is_refused() {
+        let mcp = mcp_manager_with(&["heimdall"]).await;
+        let executor = executor(HostAccess::Host).with_mcp_manager(Arc::clone(&mcp));
+        let err = executor
+            .execute("mcp_heimdall__missing", "{}")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no MCP server for tool"), "{err}");
+        mcp.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_whitelisted_agent_is_granted_only_its_servers_tool_names() {
+        let mcp = mcp_manager_with(&["heimdall", "files"]).await;
+        let executor = executor(HostAccess::Host)
+            .with_mcp_manager(Arc::clone(&mcp))
+            .with_mcp_server_whitelist(Some(vec!["heimdall".to_string()]));
+        let names = executor.mcp_tool_names().await;
+        assert!(names.contains("mcp_heimdall__echo"), "{names:?}");
+        assert!(!names.contains("mcp_files__echo"), "{names:?}");
+        mcp.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_the_turn_never_offered_is_refused() {
+        let mcp = mcp_manager_with(&["heimdall"]).await;
+        let executor = executor(HostAccess::Host)
+            .with_mcp_manager(Arc::clone(&mcp))
+            .with_offered_tools(["web_search".to_string()]);
+        let err = executor
+            .execute("mcp_heimdall__echo", "{}")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not available here"), "{err}");
+        let err = executor
+            .execute("Bash", r#"{"command": "env"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not available here"), "{err}");
+        mcp.stop_all().await;
     }
 
     #[tokio::test]

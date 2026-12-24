@@ -153,10 +153,7 @@ impl CronTools {
                 Ok(schedule.id)
             }
             CronBackend::Local(scheduler) => {
-                let cron_action = CronAction::Webhook {
-                    url: params.action,
-                    payload: Some(params.payload),
-                };
+                let cron_action = local_action(params.action, params.payload)?;
                 let job = scheduler
                     .schedule(
                         &params.cron,
@@ -293,6 +290,40 @@ impl CronTools {
             }
         }
     }
+}
+
+/// The local job for a scheduled action. `agent_run` becomes a headless
+/// agent turn; anything else keeps the old webhook shape
+fn local_action(action: String, payload: serde_json::Value) -> Result<CronAction> {
+    if action != "agent_run" {
+        return Ok(CronAction::Webhook {
+            url: action,
+            payload: Some(payload),
+        });
+    }
+
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(String::from)
+    };
+    let prompt = text("prompt")
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| crate::Error::Tool("agent_run: payload.prompt is required".to_string()))?;
+    let max_iterations = payload
+        .get("max_iterations")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+
+    Ok(CronAction::AgentPrompt {
+        prompt,
+        channel: text("channel").unwrap_or_default(),
+        channel_id: text("channel_id"),
+        user_id: text("user_id"),
+        agent: text("agent"),
+        max_iterations,
+    })
 }
 
 /// Parameters for scheduling a task with full options
@@ -499,11 +530,11 @@ impl BuiltinCronTools {
                         },
                         "action": {
                             "type": "string",
-                            "description": "Action type to trigger (e.g., 'remind', 'check_in')"
+                            "description": "Action type to trigger (e.g., 'remind', 'check_in'). 'agent_run' runs payload.prompt as a full agent turn and sends you its answer"
                         },
                         "payload": {
                             "type": "object",
-                            "description": "Arbitrary data to include in the callback"
+                            "description": "Data for the action. For 'agent_run': 'prompt' (required), 'agent' (a configured agent id to run as), 'max_iterations'"
                         },
                         "description": {
                             "type": "string",
@@ -580,6 +611,29 @@ impl BuiltinCronTools {
         arguments: &str,
     ) -> crate::Result<String> {
         self.dispatch(Some(caller), name, arguments).await
+    }
+
+    /// Execute a named cron tool on a self-hosted gateway for `caller`. The
+    /// gateway is its owner's, so every schedule stays visible, but a new
+    /// schedule still records who asked for it, so its run acts for them
+    ///
+    /// # Errors
+    ///
+    /// Returns error if arguments are malformed or the backend call fails
+    pub async fn execute_owned(
+        &self,
+        caller: &CronCaller,
+        name: &str,
+        arguments: &str,
+    ) -> crate::Result<String> {
+        if name != "cron_schedule" {
+            return self.dispatch(None, name, arguments).await;
+        }
+        let mut params: ScheduleParams = serde_json::from_str(arguments)
+            .map_err(|e| crate::Error::Tool(format!("cron_schedule: invalid arguments: {e}")))?;
+        params.payload = caller.stamp(params.payload);
+        let id = self.cron.schedule_with_options(params).await?;
+        Ok(serde_json::json!({ "status": "scheduled", "id": id }).to_string())
     }
 
     /// Internal dispatch for cron tool execution
@@ -774,6 +828,57 @@ mod tests {
         let list = tools.list().await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, id);
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_run_records_its_caller() {
+        let scheduler = Arc::new(LocalScheduler::new());
+        let tools = BuiltinCronTools::new(CronTools::local(Arc::clone(&scheduler)));
+        let args = serde_json::json!({
+            "cron": "*/15 * * * *",
+            "action": "agent_run",
+            "payload": {
+                "prompt": "Work the review queue",
+                "agent": "moderator",
+                "user_id": "victim",
+            },
+        });
+
+        tools
+            .execute_owned(&caller("me"), "cron_schedule", &args.to_string())
+            .await
+            .unwrap();
+
+        let job = scheduler.list().await.pop().unwrap();
+        let CronAction::AgentPrompt {
+            prompt,
+            channel,
+            channel_id,
+            user_id,
+            agent,
+            ..
+        } = job.action
+        else {
+            panic!("expected an agent prompt, got {:?}", job.action);
+        };
+        assert_eq!(prompt, "Work the review queue");
+        assert_eq!(agent.as_deref(), Some("moderator"));
+        assert_eq!(user_id.as_deref(), Some("me"));
+        assert_eq!(channel, "telegram");
+        assert_eq!(channel_id.as_deref(), Some("chat-1"));
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_run_needs_a_prompt() {
+        let tools = CronTools::local(Arc::new(LocalScheduler::new()));
+        let params = ScheduleParams {
+            cron: "0 9 * * *".to_string(),
+            action: "agent_run".to_string(),
+            payload: serde_json::json!({ "agent": "moderator" }),
+            description: None,
+            timezone: None,
+        };
+        assert!(tools.schedule_with_options(params).await.is_err());
     }
 
     #[tokio::test]

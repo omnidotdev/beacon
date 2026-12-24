@@ -56,6 +56,12 @@ pub struct AgentRunConfig {
     /// could not use are refunded to it. `None` keeps every charge (a BYOK or
     /// self-hosted turn has none)
     pub billed: Option<BillingEntity>,
+    /// MCP servers whose tools the turn may use (an agent's `mcp_servers`
+    /// whitelist). `None` offers every configured server
+    pub mcp_servers: Option<Vec<String>>,
+    /// Who the turn's cron tools schedule for. `None` leaves the cron tools
+    /// out, so a scheduled run cannot schedule more runs
+    pub cron_caller: Option<crate::tools::CronCaller>,
 }
 
 /// The message's first user turn: the prompt, plus any attached files' text
@@ -279,6 +285,21 @@ fn summarize_invocation(name: &str, args: &str) -> String {
     args.chars().take(60).collect()
 }
 
+/// Give a turn the cron tools, acting for `caller`. Without a caller the
+/// executor is returned as is
+fn with_cron(
+    executor: crate::tools::executor::ToolExecutor,
+    state: &ApiState,
+    caller: Option<&crate::tools::CronCaller>,
+) -> crate::tools::executor::ToolExecutor {
+    match (caller, &state.cron_tools) {
+        (Some(caller), Some(cron)) => executor
+            .with_cron_tools(Arc::clone(cron))
+            .with_cron_caller(caller.clone()),
+        _ => executor,
+    }
+}
+
 /// Run a full agentic turn and return the final assistant text.
 ///
 /// Loops until the LLM stops calling tools or `max_iterations` is reached.
@@ -368,8 +389,13 @@ async fn run_turn(
             state.plugin_manager.clone(),
         )
         .with_memory_tools(Arc::clone(&memory_tools))
-        .with_exec_tool(Arc::clone(&exec_tool));
-        executor.list_tools().await.ok()
+        .with_exec_tool(Arc::clone(&exec_tool))
+        .with_optional_mcp_manager(state.mcp_manager.as_ref())
+        .with_mcp_server_whitelist(config.mcp_servers.clone());
+        with_cron(executor, state, config.cron_caller.as_ref())
+            .list_tools()
+            .await
+            .ok()
     };
 
     // Build initial messages
@@ -493,14 +519,18 @@ async fn run_turn(
             tool_call_id: None,
         });
 
-        let executor = Arc::new(
+        let executor = Arc::new(with_cron(
             crate::tools::executor::ToolExecutor::new(
                 Arc::clone(&synapse),
                 state.plugin_manager.clone(),
             )
             .with_memory_tools(Arc::clone(&memory_tools))
-            .with_exec_tool(Arc::clone(&exec_tool)),
-        );
+            .with_exec_tool(Arc::clone(&exec_tool))
+            .with_optional_mcp_manager(state.mcp_manager.as_ref())
+            .with_mcp_server_whitelist(config.mcp_servers.clone()),
+            state,
+            config.cron_caller.as_ref(),
+        ));
 
         // Headless: skip interactive tools, run the rest
         let (interactive, rest): (Vec<_>, Vec<_>) = pending_tool_calls
@@ -698,6 +728,8 @@ mod tests {
             memory_ai: None,
             attachments: None,
             billed: None,
+            mcp_servers: None,
+            cron_caller: None,
         };
         assert!(config.prompt.is_empty());
     }
