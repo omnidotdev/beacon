@@ -27,7 +27,7 @@ pub struct RelayConfig {
 }
 
 /// Relay mode options
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayMode {
     /// No relay (local only)
@@ -56,6 +56,35 @@ pub enum RelayMode {
         /// SSH user
         user: Option<String>,
     },
+}
+
+impl std::fmt::Debug for RelayMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::TailscaleServe { port } => f
+                .debug_struct("TailscaleServe")
+                .field("port", port)
+                .finish(),
+            Self::TailscaleFunnel { port, password } => f
+                .debug_struct("TailscaleFunnel")
+                .field("port", port)
+                .field("password", &crate::config::redact::Redacted(password))
+                .finish(),
+            Self::SshTunnel {
+                host,
+                port,
+                key_path,
+                user,
+            } => f
+                .debug_struct("SshTunnel")
+                .field("host", host)
+                .field("port", port)
+                .field("key_path", key_path)
+                .field("user", user)
+                .finish(),
+        }
+    }
 }
 
 impl RelayConfig {
@@ -420,5 +449,27 @@ impl RelayManager {
     #[must_use]
     pub fn public_url(&self) -> Option<&str> {
         self.status.url.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelayMode;
+
+    #[test]
+    fn debug_output_hides_the_funnel_password() {
+        let funnel = RelayMode::TailscaleFunnel {
+            port: 443,
+            password: Some("do-not-show".to_string()),
+        };
+        for shown in [format!("{funnel:?}"), format!("{funnel:#?}")] {
+            assert!(!shown.contains("do-not-show"));
+            assert!(shown.contains("443"));
+        }
+        let open = RelayMode::TailscaleFunnel {
+            port: 443,
+            password: None,
+        };
+        assert!(format!("{open:?}").contains("<unset>"));
     }
 }
