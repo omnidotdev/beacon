@@ -123,6 +123,35 @@ pub enum WsOutgoing {
     Connected { session_id: String },
 }
 
+/// Prefix of a signed-out socket's identity on a gateway that checks tokens.
+/// Gatekeeper user ids are UUIDs, so no signed-in user can own an id with it
+const SIGNED_OUT_PREFIX: &str = "anon-";
+
+/// The user a signed-out socket's turns run as. Where tokens are checked, a
+/// signed-out socket never acts as an id a signed-in user could own,
+/// whatever its path names, so its id gets a namespace of its own. A gateway
+/// that checks no tokens has only signed-out users and keeps the id the path
+/// gives
+fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> String {
+    if checks_tokens {
+        return format!("{SIGNED_OUT_PREFIX}{session_id}");
+    }
+    session_id.strip_prefix("web-").map_or_else(
+        || session_id.to_string(),
+        |suffix| format!("web-user-{suffix}"),
+    )
+}
+
+/// What a signed-out socket registers for pushes and reports as under:
+/// its namespaced user id where tokens are checked, otherwise its path id
+fn signed_out_key(checks_tokens: bool, session_id: &str) -> String {
+    if checks_tokens {
+        signed_out_user_id(true, session_id)
+    } else {
+        session_id.to_string()
+    }
+}
+
 /// Build WebSocket router
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
@@ -307,10 +336,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     let (tx, mut rx) = mpsc::channel::<WsOutgoing>(32);
 
     // Register sender for proactive ws_push delivery
-    // Key: Gatekeeper user_id when authenticated, otherwise session_id
+    // Key: Gatekeeper user_id when authenticated, otherwise the signed-out
+    // socket's own id
     let ws_push_key = gatekeeper_user_id
         .clone()
-        .unwrap_or_else(|| session_id.clone());
+        .unwrap_or_else(|| signed_out_key(state.jwt_cache.is_some(), &session_id));
     if let Some(ref senders) = state.ws_senders {
         senders
             .write()
@@ -402,9 +432,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<ApiState>, session_id: Stri
     // Publish conversation ended event (best-effort)
     // Derive org_id from authenticated user ID, falling back to session_id for unauthenticated sessions
     let ended_org_id = gatekeeper_user_id
-        .as_deref()
-        .unwrap_or(&session_id)
-        .to_string();
+        .clone()
+        .unwrap_or_else(|| signed_out_key(state_for_cleanup.jwt_cache.is_some(), &session_id));
     publish(build_conversation_ended_event(
         &session_id,
         "web",
@@ -567,14 +596,9 @@ async fn handle_chat_message(
     gatekeeper_user_id: Option<&str>,
     _feedback: &Arc<FeedbackManager>,
 ) -> crate::Result<()> {
-    // Use Gatekeeper identity if available, otherwise derive from session_id
+    // Use Gatekeeper identity if available, otherwise the signed-out one
     let user_id = gatekeeper_user_id.map_or_else(
-        || {
-            session_id.strip_prefix("web-").map_or_else(
-                || session_id.to_string(),
-                |suffix| format!("web-user-{suffix}"),
-            )
-        },
+        || signed_out_user_id(state.jwt_cache.is_some(), session_id),
         std::string::ToString::to_string,
     );
 
