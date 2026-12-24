@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use beacon_gateway::DbPool;
 use beacon_gateway::db::{
-    self, Backend, Memory, MemoryCategory, MemoryRepo, SessionRepo, UserRepo,
+    self, Backend, Memory, MemoryCategory, MemoryRepo, MessageRole, SessionRepo, TurnMemories,
+    UserRepo,
 };
 
 /// How long a blocked task is given to show it is not waiting after all
@@ -82,6 +83,84 @@ async fn an_insert_during_a_delete_waits_and_then_stores_nothing() {
 
     assert!(!insert.await.unwrap(), "stored a memory for a deleted chat");
     assert_eq!(memory_count(&db).await, 0);
+}
+
+#[tokio::test]
+async fn a_turn_kept_during_a_delete_waits_and_then_keeps_nothing() {
+    let Some((db, session_id)) = postgres_chat().await else {
+        return;
+    };
+    let sessions = SessionRepo::new(db.clone());
+    sessions
+        .add_message(&session_id, MessageRole::User, "hello")
+        .await
+        .unwrap();
+
+    // Hold the chat's message, so the real delete stops once it has locked
+    // the chat and reaches its messages
+    let mut blocker = db.pool().begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM messages WHERE session_id = $1 FOR UPDATE")
+        .bind(session_id.clone())
+        .fetch_all(&mut *blocker)
+        .await
+        .unwrap();
+    let deleting = sessions.clone();
+    let delete = tokio::spawn(async move {
+        deleting
+            .delete_web_conversations("test-user", Some("conv-1"))
+            .await
+            .unwrap()
+    });
+    // The delete holds the chat now, and waits on its message
+    let delete_pid = blocked_by(&db, blocker_pid).await;
+    assert!(
+        !delete.is_finished(),
+        "the delete did not reach the messages"
+    );
+
+    let keeping = sessions.clone();
+    let chat = session_id.clone();
+    let keep = tokio::spawn(async move {
+        keeping
+            .add_turn(&chat, "Hi", "Hello", TurnMemories::default())
+            .await
+            .unwrap()
+    });
+    blocked_by(&db, delete_pid).await;
+    assert!(!keep.is_finished(), "the turn did not wait for the delete");
+
+    blocker.commit().await.unwrap();
+
+    assert_eq!(delete.await.unwrap(), 1);
+    assert!(!keep.await.unwrap(), "kept a turn for a deleted chat");
+    let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(messages, 0);
+}
+
+/// Wait until a backend is blocked on a lock `pid` holds, and return its
+/// pid. Polled, so a test goes on once the wait has begun, never on a guess
+async fn blocked_by(db: &DbPool, pid: i32) -> i32 {
+    for _ in 0..400 {
+        let blocked: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(pid)
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+        if let Some(blocked) = blocked {
+            return blocked;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("nothing waited on backend {pid}");
 }
 
 /// An insert in progress on `session_id`: it holds the session the way

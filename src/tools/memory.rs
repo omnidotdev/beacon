@@ -17,7 +17,13 @@ pub struct BuiltinMemoryTools {
     /// The session (and its channel) the turn runs in, recorded as the source
     /// of what it stores so deleting the conversation deletes it too
     source: Option<(String, String)>,
+    /// Where the ids of the memories stored are noted, for a caller that
+    /// moves them with the turn once it is done
+    saved: Option<SavedMemories>,
 }
+
+/// The ids of the memories a turn stored
+pub type SavedMemories = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 impl BuiltinMemoryTools {
     /// Create a new set of built-in memory tools
@@ -32,7 +38,15 @@ impl BuiltinMemoryTools {
             memory_ai,
             user_id,
             source: None,
+            saved: None,
         }
+    }
+
+    /// Note the id of every memory stored in `saved`, if given
+    #[must_use]
+    pub fn with_saved(mut self, saved: Option<SavedMemories>) -> Self {
+        self.saved = saved;
+        self
     }
 
     /// Record `session_id` on `channel` as the source of every memory stored
@@ -173,6 +187,11 @@ impl BuiltinMemoryTools {
             return Err(Error::Tool(
                 "memory_store: this conversation was deleted, so nothing was saved".to_string(),
             ));
+        }
+        if let Some(saved) = &self.saved
+            && let Ok(mut saved) = saved.lock()
+        {
+            saved.push(memory.id.clone());
         }
 
         let response = serde_json::json!({

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentRunConfig, run_agent_turn};
 use crate::api::ApiState;
 use crate::context::ContextBuilder;
-use crate::db::MessageRole;
+use crate::db::{MessageRole, TurnMemories};
 
 /// Vortex callback payload
 #[derive(Debug, Deserialize)]
@@ -386,7 +386,12 @@ async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::
 }
 
 /// Handle `agent_run` action — runs a full agentic turn and delivers the result to a channel
-async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate::Result<()> {
+///
+/// # Errors
+///
+/// Returns error if the payload is invalid, the delivery would reach another
+/// user, or the run fails
+pub async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate::Result<()> {
     let payload: AgentRunPayload = serde_json::from_value(callback.payload.clone())
         .map_err(|e| crate::Error::Config(format!("invalid agent_run payload: {e}")))?;
 
@@ -407,7 +412,8 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
     let persona_id = payload.persona_id.as_deref().unwrap_or(&state.persona_id);
     let system_prompt = state.persona_system_prompt.clone().unwrap_or_default();
 
-    // Find or create session for this channel
+    // Find or create session for this channel: the run's context comes
+    // from its history
     let session = state
         .session_repo
         .find_or_create(&user.id, &payload.channel, &payload.channel_id, persona_id)
@@ -460,6 +466,9 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         _ => None,
     };
 
+    // The memories the run stores, sourced to its own session until its
+    // turn is kept, and then moved with the turn
+    let saved_memories = crate::tools::memory::SavedMemories::default();
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
         system_prompt,
@@ -468,6 +477,9 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         max_iterations,
         session_id: session.id.clone(),
         channel: payload.channel.clone(),
+        // Kept below, once it is known where the result was delivered
+        keep_turn: false,
+        saved_memories: Some(saved_memories.clone()),
         user_id: user.id.clone(),
         notify: None,
         synapse_override,
@@ -476,29 +488,158 @@ async fn handle_agent_run(state: &ApiState, callback: &VortexCallback) -> crate:
         billed,
     };
 
-    // A gateway refusal (out of credits, unavailable) is delivered to the
-    // channel as a user-facing notice instead of failing silently
-    let result = match run_agent_turn(state, agent_config).await {
-        Ok(text) => text,
-        // A run that ended without a usable answer still tells the user so
-        Err(crate::Error::UnusableAnswer(unusable)) => unusable.user_message().to_string(),
-        Err(e) => match crate::billing::gateway_error::classify(&e.to_string()) {
-            Some(failure) => {
-                if state.cloud_mode {
-                    crate::api::managed::note_gateway_failure(state, &payload.user_id, failure)
-                        .await;
-                }
-                failure.user_message()
-            }
-            None => return Err(e),
-        },
-    };
+    let (result, answered) = run_scheduled_turn(state, agent_config, &payload.user_id).await?;
+
+    // Only an answer is kept, as for any turn, and only the prompt as asked:
+    // the context it was sent with is never part of the history
+    let turn = answered.then(|| ScheduledTurn {
+        session_id: &session.id,
+        prompt: &payload.prompt,
+        reply: &result,
+        memories: saved_memories.lock().map(|m| m.clone()).unwrap_or_default(),
+    });
+
+    if delivery_channel == DeliveryChannel::WsPush {
+        push_scheduled_result(state, &user.id, &result, turn).await;
+        return Ok(());
+    }
+    if let Some(turn) = turn {
+        keep_turn(state, turn.session_id, &turn).await;
+    }
 
     // Deliver result to the specified channel
     deliver_agent_result(state, delivery_channel, &payload.channel_id, &result).await
 }
 
-/// Deliver the agent result to a channel
+/// Run a scheduled turn, returning what to deliver and whether it is an
+/// answer. A gateway refusal (out of credits, unavailable) is delivered to
+/// the channel as a user-facing notice instead of failing silently, but is
+/// never kept as a turn
+async fn run_scheduled_turn(
+    state: &ApiState,
+    config: AgentRunConfig,
+    user_id: &str,
+) -> crate::Result<(String, bool)> {
+    match run_agent_turn(state, config).await {
+        Ok(text) => Ok((text, true)),
+        // A run that ended without a usable answer still tells the user so
+        Err(crate::Error::UnusableAnswer(unusable)) => {
+            Ok((unusable.user_message().to_string(), false))
+        }
+        Err(e) => match crate::billing::gateway_error::classify(&e.to_string()) {
+            Some(failure) => {
+                if state.cloud_mode {
+                    crate::api::managed::note_gateway_failure(state, user_id, failure).await;
+                }
+                Ok((failure.user_message(), false))
+            }
+            None => Err(e),
+        },
+    }
+}
+
+/// A scheduled run's finished turn, to keep once it is delivered
+struct ScheduledTurn<'a> {
+    /// The run's own session, where the turn stays unless it joins a chat
+    session_id: &'a str,
+    prompt: &'a str,
+    reply: &'a str,
+    /// The memories the run stored, which move with the turn
+    memories: Vec<String>,
+}
+
+/// Keep `turn` in the session `session_id`, never failing the run: a
+/// failed callback would run, and bill, it again. Returns whether it was
+/// kept (a session deleted meanwhile gets nothing)
+async fn keep_turn(state: &ApiState, session_id: &str, turn: &ScheduledTurn<'_>) -> bool {
+    match state
+        .session_repo
+        .add_turn(
+            session_id,
+            turn.prompt,
+            turn.reply,
+            TurnMemories {
+                session_id: turn.session_id,
+                ids: &turn.memories,
+            },
+        )
+        .await
+    {
+        Ok(kept) => kept,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not keep a scheduled turn");
+            false
+        }
+    }
+}
+
+/// Push a scheduled result to the user's web chat socket, then keep its
+/// turn. The turn joins the chat the socket has open only once the result
+/// was handed to that socket and the server holds a session for the chat,
+/// so the server never keeps a result in a chat the user did not get it in.
+/// Otherwise, or if the chat is deleted meanwhile, it stays in the run's
+/// own session
+async fn push_scheduled_result(
+    state: &ApiState,
+    user_id: &str,
+    message: &str,
+    turn: Option<ScheduledTurn<'_>>,
+) {
+    // Taken once, and let go of before sending: never wait on a slow socket
+    // while holding the registry
+    let target = if let Some(senders) = &state.ws_senders {
+        senders.read().await.get(user_id).cloned()
+    } else {
+        tracing::warn!("ws_push: ws_senders not configured in ApiState");
+        None
+    };
+    let Some(target) = target else {
+        tracing::warn!(user_id, "ws_push: no active connection");
+        if let Some(turn) = turn {
+            keep_turn(state, turn.session_id, &turn).await;
+        }
+        return;
+    };
+
+    // Only a socket whose turns run as this user, on a chat the server holds
+    let chat = if target.user_id == user_id && turn.is_some() {
+        match state
+            .session_repo
+            .find_web_conversation(user_id, &target.conversation_id)
+            .await
+        {
+            Ok(chat) => chat,
+            Err(e) => {
+                tracing::warn!(error = %e, "ws_push: could not look up the open chat");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Its own frame type, so a push during a reply never becomes part of it
+    let pushed = crate::api::websocket::WsOutgoing::Pushed {
+        conversation_id: chat.as_ref().map(|chat| chat.channel_id.clone()),
+        content: message.to_string(),
+    };
+    let delivered = target.sender.send(pushed).await.is_ok();
+    if !delivered {
+        tracing::warn!(user_id, "ws_push: client disconnected");
+    }
+
+    let Some(turn) = turn else { return };
+    if let Some(chat) = chat.filter(|_| delivered) {
+        if keep_turn(state, &chat.id, &turn).await {
+            return;
+        }
+        tracing::info!("ws_push: chat deleted during the run, kept as scheduled");
+    }
+    keep_turn(state, turn.session_id, &turn).await;
+}
+
+/// Deliver the agent result to a channel (web chat pushes go through
+/// [`push_scheduled_result`])
 async fn deliver_agent_result(
     state: &ApiState,
     channel: DeliveryChannel,
@@ -521,22 +662,9 @@ async fn deliver_agent_result(
         DeliveryChannel::Slack => {
             tracing::warn!(channel_id, "Slack delivery not yet wired into ApiState");
         }
+        // Never reached: `handle_agent_run` pushes these itself
         DeliveryChannel::WsPush => {
-            if let Some(senders) = &state.ws_senders {
-                let map = senders.read().await;
-                if let Some(tx) = map.get(channel_id) {
-                    let msg = crate::api::websocket::WsOutgoing::ChatChunk {
-                        content: message.to_string(),
-                    };
-                    if tx.send(msg).await.is_err() {
-                        tracing::warn!(user_id = channel_id, "ws_push: client disconnected");
-                    }
-                } else {
-                    tracing::warn!(user_id = channel_id, "ws_push: no active connection");
-                }
-            } else {
-                tracing::warn!("ws_push: ws_senders not configured in ApiState");
-            }
+            tracing::debug!(user_id = channel_id, "ws_push: pushed before delivery");
         }
     }
 

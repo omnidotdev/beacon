@@ -10,7 +10,6 @@ use crate::agent::answer::{self, CallEnd, UnusableAnswer};
 use crate::api::ApiState;
 use crate::billing::refunds::whole_cents;
 use crate::billing::{ChargedCall, RefundReason};
-use crate::db::MessageRole;
 use crate::providers::provisioner::BillingEntity;
 use crate::tools::ToolKind;
 use crate::tools::executor::classify;
@@ -33,6 +32,12 @@ pub struct AgentRunConfig {
     /// The session's channel (`web`, `telegram`, ...), recorded with the
     /// session as the source of memories the turn saves
     pub channel: String,
+    /// Whether the finished turn is kept in the session's history. A caller
+    /// that stores the turn itself, somewhere it decides once the turn is
+    /// done, turns this off
+    pub keep_turn: bool,
+    /// Where the ids of the memories the turn stores are noted, if anywhere
+    pub saved_memories: Option<crate::tools::memory::SavedMemories>,
     /// User ID for memory/context
     pub user_id: String,
     /// Optional channel to emit tool events to a WebSocket client
@@ -345,7 +350,8 @@ async fn run_turn(
             config.memory_ai.clone(),
             config.user_id.clone(),
         )
-        .with_source(config.session_id.clone(), config.channel.clone()),
+        .with_source(config.session_id.clone(), config.channel.clone())
+        .with_saved(config.saved_memories.clone()),
     );
 
     // Fetch available tools, wiring sandbox config if present
@@ -648,19 +654,24 @@ async fn run_turn(
         crate::Error::UnusableAnswer(unusable)
     })?;
 
-    // Store user message and assistant response
-    state
+    if !config.keep_turn {
+        return Ok(reply);
+    }
+
+    // Store the user's message and the reply together, so no other turn
+    // lands between them. A chat deleted during the turn keeps nothing
+    if !state
         .session_repo
-        .add_message(
+        .add_turn(
             &config.session_id,
-            MessageRole::User,
             &stored_prompt(&config),
+            &reply,
+            crate::db::TurnMemories::default(),
         )
-        .await?;
-    state
-        .session_repo
-        .add_message(&config.session_id, MessageRole::Assistant, &reply)
-        .await?;
+        .await?
+    {
+        tracing::info!(session_id = %config.session_id, "chat deleted during the turn, nothing kept");
+    }
 
     Ok(reply)
 }
@@ -679,6 +690,8 @@ mod tests {
             max_iterations: 10,
             session_id: "sess_1".to_string(),
             channel: "web".to_string(),
+            keep_turn: true,
+            saved_memories: None,
             user_id: "user_1".to_string(),
             notify: None,
             synapse_override: None,
