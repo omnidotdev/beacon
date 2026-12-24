@@ -2,4 +2,4 @@
 "beacon-gateway": patch
 ---
 
-On a self-hosted gateway that checks sign-in tokens, a chat opened without signing in now gets an identity of its own instead of one taken from its address, so it can never act as another user, see their memories or receive their scheduled results.
+On self-hosted gateways, deleting chats and managing memories now only ever reach your own: they need a valid sign-in where the gateway checks tokens, and a chat opened without signing in can no longer act as another user. On gateways that check tokens, chats opened without signing in start fresh, since their earlier history stays under the old ids.

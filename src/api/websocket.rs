@@ -132,7 +132,7 @@ const SIGNED_OUT_PREFIX: &str = "anon-";
 /// whatever its path names, so its id gets a namespace of its own. A gateway
 /// that checks no tokens has only signed-out users and keeps the id the path
 /// gives
-fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> String {
+pub(crate) fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> String {
     if checks_tokens {
         return format!("{SIGNED_OUT_PREFIX}{session_id}");
     }

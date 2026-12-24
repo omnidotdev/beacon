@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
-    middleware,
+    http::{HeaderMap, StatusCode},
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiState, auth::require_api_key};
+use super::ApiState;
+use super::auth::{AuthIdentity, RequestScope, request_scope};
 use crate::context::life_json_sync;
 use crate::db::{Memory, MemoryCategory};
 
@@ -206,13 +206,63 @@ pub struct ListResponse {
     pub count: usize,
 }
 
+// --- Access ---
+
+type Refusal = (StatusCode, Json<ErrorResponse>);
+
+/// Refuse a request for `user_id`'s memories unless its scope covers them:
+/// the operator key covers anyone, a signed-in user only themselves, and a
+/// self-hosted gateway's local person (no tokens or API key configured) any
+/// user who never signed in. A request never names someone else's
+async fn authorize(
+    state: &ApiState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+    user_id: &str,
+) -> Result<(), Refusal> {
+    let scope = request_scope(state, identity, headers)
+        .await
+        .map_err(|status| {
+            (
+                status,
+                error_response("unauthorized", "Sign in to continue"),
+            )
+        })?;
+    let allowed = match scope {
+        RequestScope::Operator => true,
+        RequestScope::User(signed_in) => signed_in == user_id,
+        RequestScope::Local => !state
+            .session_repo
+            .is_signed_in_user(user_id, state.jwt_cache.is_some())
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "could not check a memory's owner");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error_response("db_error", "Could not check access"),
+                )
+            })?,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            error_response("forbidden", "Not allowed for this user"),
+        ))
+    }
+}
+
 // --- Handlers ---
 
 /// Export memories as life.json format
 async fn export_memories(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Query(query): Query<ExportQuery>,
 ) -> Result<Json<ExportResponse>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, identity.as_deref(), &headers, &query.user_id).await?;
     let persona_id = query.persona_id.unwrap_or_else(|| state.persona_id.clone());
 
     let result = life_json_sync::export_memories(
@@ -238,8 +288,11 @@ async fn export_memories(
 /// Import memories from life.json content
 async fn import_memories(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Json(req): Json<ImportRequest>,
 ) -> Result<(StatusCode, Json<ImportResponse>), (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, identity.as_deref(), &headers, &req.user_id).await?;
     // Normalize content to a JSON string regardless of input format
     let content_str = match req.content {
         serde_json::Value::String(s) => s,
@@ -279,8 +332,11 @@ async fn import_memories(
 /// List memories for a user (CRUD endpoint)
 async fn crud_list_memories(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ListResponse>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, identity.as_deref(), &headers, &query.user_id).await?;
     let category = query
         .category
         .as_deref()
@@ -310,8 +366,11 @@ async fn crud_list_memories(
 /// Search memories by text query (CRUD endpoint)
 async fn search_memories(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Query(query): Query<MemorySearchQuery>,
 ) -> Result<Json<ListResponse>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, identity.as_deref(), &headers, &query.user_id).await?;
     let limit = query.limit.unwrap_or(10);
     let memories = state
         .memory_repo
@@ -335,8 +394,11 @@ async fn search_memories(
 /// Create a new memory (CRUD endpoint)
 async fn create_memory(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Json(req): Json<CreateMemoryRequest>,
 ) -> Result<(StatusCode, Json<MemoryDto>), (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, identity.as_deref(), &headers, &req.user_id).await?;
     let category = req
         .category
         .as_deref()
@@ -361,8 +423,33 @@ async fn create_memory(
 /// Soft-delete a memory by ID
 async fn delete_memory(
     State(state): State<Arc<ApiState>>,
+    identity: Option<Extension<AuthIdentity>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            error_response("not_found", &format!("memory {id} not found")),
+        )
+    };
+    let memory = state
+        .memory_repo
+        .get_without_access_update(&id)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_response("db_error", &e.to_string()),
+            )
+        })?
+        .ok_or_else(not_found)?;
+    // Someone else's memory is reported as missing, never as forbidden
+    match authorize(&state, identity.as_deref(), &headers, &memory.user_id).await {
+        Err((StatusCode::FORBIDDEN, _)) => return Err(not_found()),
+        other => other?,
+    }
+
     let deleted = state.memory_repo.delete(&id).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -390,10 +477,6 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/", get(crud_list_memories).post(create_memory))
         .route("/search", get(search_memories))
         .route("/{id}", delete(delete_memory))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_api_key,
-        ))
         .with_state(state)
 }
 

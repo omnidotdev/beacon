@@ -424,16 +424,15 @@ impl SessionRepo {
         })
     }
 
-    /// Delete web chat conversations and everything kept from them: their
-    /// messages, the memories extracted from them, and the sessions
+    /// Delete one user's web chat conversations and everything kept from
+    /// them: their messages, the memories extracted from them, and the
+    /// sessions
     ///
     /// `channel_id` names one conversation (the app's conversation id); `None`
-    /// deletes every app conversation: the web chats, and the `ws_push`
-    /// sessions scheduled runs deliver into the app (whose results the app
-    /// saves as messages in the user's chat, so it has no id for the session
-    /// itself to delete one by). `user_id`
-    /// limits it to that user's; `None` (a self-hosted gateway with no
-    /// signed-in user) matches any
+    /// deletes every app conversation of the user's: the web chats, and the
+    /// `ws_push` sessions scheduled runs deliver into the app (whose results
+    /// the app saves as messages in the user's chat, so it has no id for the
+    /// session itself to delete one by). It never reaches another user's
     ///
     /// Either way it also deletes the user's app memories whose session is
     /// gone, and clearing all also deletes the ones stored without a session:
@@ -446,25 +445,97 @@ impl SessionRepo {
     /// Returns error if database operation fails
     pub async fn delete_web_conversations(
         &self,
-        user_id: Option<&str>,
+        user_id: &str,
         channel_id: Option<&str>,
     ) -> Result<u64> {
-        // Placeholders stay numbered by position; an empty filter matches all
-        let scope = "SELECT id FROM sessions WHERE ($1 = '' OR user_id = $1) \
+        // Placeholders stay numbered by position; an empty channel matches all
+        let scope = "SELECT id FROM sessions WHERE user_id = $1 \
              AND (($2 = '' AND channel IN ('web', 'ws_push')) \
                   OR (channel = 'web' AND channel_id = $2))";
-        let user = user_id.unwrap_or_default();
         let channel = channel_id.unwrap_or_default();
+        self.delete_conversations(
+            scope,
+            &[user_id, channel],
+            Some(user_id),
+            channel.is_empty(),
+        )
+        .await
+    }
+
+    /// Delete every app conversation of a self-hosted gateway's local person:
+    /// the web chats signed-out sockets own (their user taken from the
+    /// chat's id, namespaced when the gateway `checks_tokens`), and the
+    /// `ws_push` sessions of users who never signed in. A chat a signed-in
+    /// user owns is never one of them, so this never reaches everyone
+    ///
+    /// Returns the number of conversations deleted
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn delete_local_web_conversations(&self, checks_tokens: bool) -> Result<u64> {
+        let scope = format!(
+            "SELECT s.id FROM sessions s \
+             WHERE (s.channel = 'web' AND s.user_id = {}) \
+                OR (s.channel = 'ws_push' AND s.user_id = s.channel_id \
+                    AND s.user_id NOT IN ({}))",
+            local_owner("s.channel_id", checks_tokens),
+            signed_in_users(checks_tokens)
+        );
+        self.delete_conversations(&scope, &[], None, true).await
+    }
+
+    /// Whether `user_id` owns a web chat as a signed-in user: one whose user
+    /// is not the one a signed-out socket on that chat would run as on a
+    /// gateway that does (or does not) `checks_tokens`
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn is_signed_in_user(&self, user_id: &str, checks_tokens: bool) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM ({}) signed_in WHERE user_id = $1",
+            signed_in_users(checks_tokens)
+        )))
+        .bind(user_id.to_string())
+        .fetch_one(self.pool.pool())
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Delete the sessions `scope` selects with everything kept from them,
+    /// then sweep the app memories no session holds of `user_id`, or of the
+    /// users of the sessions deleted when none is given. `all` also sweeps
+    /// the ones stored without a session (clear all)
+    async fn delete_conversations(
+        &self,
+        scope: &str,
+        binds: &[&str],
+        user_id: Option<&str>,
+        all: bool,
+    ) -> Result<u64> {
         let mut tx = self.pool.pool().begin().await?;
 
         // Everything below deletes by the sessions locked here, never by
         // selecting again: a chat started meanwhile is not one of them, so
         // its messages are never left pointing at a deleted session
-        let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, &[user, channel]).await?;
+        let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, binds).await?;
+        let mut users: Vec<String> = user_id.map(str::to_string).into_iter().collect();
         let mut deleted = 0;
         for batch in sessions.chunks(ID_BATCH) {
             let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
             let list = placeholders(ids.len());
+            if user_id.is_none() {
+                let owners: Vec<String> = bind_all_scalar(
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT DISTINCT user_id FROM sessions WHERE id IN ({list})"
+                    ))),
+                    &ids,
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                users.extend(owners);
+            }
             for statement in [
                 format!("DELETE FROM messages WHERE session_id IN ({list})"),
                 format!("DELETE FROM usage_records WHERE session_id IN ({list})"),
@@ -485,26 +556,30 @@ impl SessionRepo {
             .await?
             .rows_affected();
         }
+        users.sort();
+        users.dedup();
 
         // Memories with no session to delete them with: their session is
         // gone (pruned, or a turn that finished after its chat was deleted),
         // or, for clear all, they were stored without one. One chat's delete
         // cannot tell which chat a memory without a session came from
-        let unsourced = if channel.is_empty() {
+        let unsourced = if all {
             "source_session_id IS NULL OR source_session_id = '' OR "
         } else {
             ""
         };
-        MemoryRepo::delete_where(
-            &mut tx,
-            &format!(
-                "source_channel IN ('web', 'ws_push') AND ($1 = '' OR user_id = $1) \
-                 AND ({unsourced}(source_session_id <> '' \
-                      AND source_session_id NOT IN (SELECT id FROM sessions)))"
-            ),
-            &[user],
-        )
-        .await?;
+        for user in &users {
+            MemoryRepo::delete_where(
+                &mut tx,
+                &format!(
+                    "source_channel IN ('web', 'ws_push') AND user_id = $1 \
+                     AND ({unsourced}(source_session_id <> '' \
+                          AND source_session_id NOT IN (SELECT id FROM sessions)))"
+                ),
+                &[user.as_str()],
+            )
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(deleted)
@@ -641,6 +716,28 @@ pub struct Pruned {
 }
 
 /// How many ids one statement lists, within every backend's placeholder limit
+/// The user a signed-out socket on the web chat `channel_id` (a column)
+/// runs as: `anon-<id>` on a gateway that `checks_tokens`, otherwise
+/// `web-<n>` runs as `web-user-<n>` and any other id as itself. Kept in step
+/// with `api::websocket::signed_out_user_id`
+fn local_owner(channel_id: &str, checks_tokens: bool) -> String {
+    if checks_tokens {
+        return format!("('anon-' || {channel_id})");
+    }
+    format!(
+        "(CASE WHEN {channel_id} LIKE 'web-%' THEN 'web-user-' || substr({channel_id}, 5) \
+         ELSE {channel_id} END)"
+    )
+}
+
+/// The users that own a web chat as signed-in users
+fn signed_in_users(checks_tokens: bool) -> String {
+    format!(
+        "SELECT w.user_id FROM sessions w WHERE w.channel = 'web' AND w.user_id <> {}",
+        local_owner("w.channel_id", checks_tokens)
+    )
+}
+
 pub(super) const ID_BATCH: usize = 500;
 
 /// `$1, $2, ..., $n`
@@ -652,6 +749,17 @@ pub(super) fn placeholders(n: usize) -> String {
 }
 
 /// Bind every id to `query`, in order
+fn bind_all_scalar<'q, O>(
+    mut query: sqlx::query::QueryScalar<'q, sqlx::Any, O, sqlx::any::AnyArguments>,
+    ids: &[&str],
+) -> sqlx::query::QueryScalar<'q, sqlx::Any, O, sqlx::any::AnyArguments> {
+    for id in ids {
+        query = query.bind((*id).to_string());
+    }
+    query
+}
+
+/// Bind every id in `ids` to `query`, in order
 fn bind_all<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
     ids: &[&str],
@@ -948,7 +1056,7 @@ mod tests {
         .await;
 
         let deleted = repo
-            .delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .delete_web_conversations("test-user", Some("conv-1"))
             .await
             .unwrap();
         assert_eq!(deleted, 1);
@@ -1039,7 +1147,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            repo.delete_web_conversations(Some("test-user"), None)
+            repo.delete_web_conversations("test-user", None)
                 .await
                 .unwrap(),
             2
@@ -1086,7 +1194,7 @@ mod tests {
             .find_or_create("test-user", "web", "conv-1", "orin")
             .await
             .unwrap();
-        repo.delete_web_conversations(Some("test-user"), Some("conv-1"))
+        repo.delete_web_conversations("test-user", Some("conv-1"))
             .await
             .unwrap();
 
@@ -1233,7 +1341,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            repo.delete_web_conversations(Some("test-user"), None)
+            repo.delete_web_conversations("test-user", None)
                 .await
                 .unwrap(),
             2

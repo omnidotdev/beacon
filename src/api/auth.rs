@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     middleware::Next,
     response::Response,
 };
@@ -45,6 +45,61 @@ fn extract_bearer(req: &Request) -> Option<&str> {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+/// Whose data a request to a per-user route (conversations, memories) may
+/// touch. It never means every user
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestScope {
+    /// A user signed in with a Gatekeeper token: only theirs
+    User(String),
+    /// The operator, holding the API key
+    Operator,
+    /// A gateway that checks neither tokens nor an API key serves one local
+    /// person: the chats signed-out sockets own, never a signed-in user's
+    Local,
+}
+
+/// The scope of a request to a per-user route, from what the cloud route
+/// guard found or the request's own bearer token
+///
+/// # Errors
+///
+/// Returns `401 Unauthorized` when the gateway checks tokens or an API key
+/// (or is a cloud gateway) and the request carries neither, or carries a
+/// token that fails the check
+pub async fn request_scope(
+    state: &ApiState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+) -> Result<RequestScope, StatusCode> {
+    if let Some(identity) = identity {
+        match identity.method {
+            AuthMethod::Jwt => return Ok(RequestScope::User(identity.user_id.clone())),
+            AuthMethod::ApiKey => return Ok(RequestScope::Operator),
+            AuthMethod::Anonymous => {}
+        }
+    }
+
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if let (Some(expected), Some(token)) = (&state.api_key, token)
+        && token == expected
+    {
+        return Ok(RequestScope::Operator);
+    }
+    if let (Some(jwt_cache), Some(token)) = (&state.jwt_cache, token) {
+        return match jwt_cache.validate(token).await {
+            Ok(claims) => Ok(RequestScope::User(claims.sub)),
+            Err(_) => Err(StatusCode::UNAUTHORIZED),
+        };
+    }
+    if state.cloud_mode || state.jwt_cache.is_some() || state.api_key.is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(RequestScope::Local)
 }
 
 /// Who may call a route on a cloud (multi-user) gateway

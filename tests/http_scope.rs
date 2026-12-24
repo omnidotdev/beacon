@@ -1,0 +1,605 @@
+//! The conversation and memory routes act for one user, never everyone.
+//! Where tokens are checked a request needs a valid one and reaches only its
+//! user's data; the operator key reaches the operator's; a self-hosted
+//! gateway with neither configured serves its one local person, whose chats
+//! are the signed-out ones, never a signed-in user's. Cloud gateways keep
+//! refusing everything but a signed-in user (conversations) or the operator
+//! key (memories)
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::{Router, routing::get};
+use beacon_gateway::db::{Memory, MemoryCategory, MemoryRepo, MessageRole, SessionRepo};
+use beacon_gateway::{Canvas, DbPool, ToolPolicy, ToolPolicyConfig};
+use tokio::sync::{Mutex, RwLock};
+use tower::ServiceExt;
+
+mod common;
+use common::{create_test_session, create_test_user, setup_test_db};
+
+/// Two signed-in users' Gatekeeper ids (UUIDs)
+const ALICE: &str = "6f1c2a4e-8b3d-4c5e-9f7a-1b2c3d4e5f60";
+const BOB: &str = "0b7e5f2a-3c4d-4e8f-a1b2-c3d4e5f60718";
+
+/// The operator key, where one is configured
+const API_KEY: &str = "test-api-key";
+
+/// The key the identity service signs test tokens with
+const SIGNING_KEY: &[u8] = b"test-gatekeeper-signing-key";
+
+/// An identity service publishing `SIGNING_KEY`, returning its base URL
+async fn identity_service() -> String {
+    use base64::Engine;
+    let k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SIGNING_KEY);
+    let jwks = serde_json::json!({
+        "keys": [{ "kty": "oct", "kid": "k1", "alg": "HS256", "k": k }]
+    });
+    let app = Router::new().route(
+        "/.well-known/jwks.json",
+        get(move || {
+            let jwks = jwks.clone();
+            async move { axum::Json(jwks) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A Beacon access token for `user_id`, signed by `issuer`
+fn token(issuer: &str, user_id: &str) -> String {
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("k1".to_string());
+    let claims = serde_json::json!({
+        "sub": user_id,
+        "iss": issuer,
+        "aud": beacon_gateway::api::jwt::DEFAULT_JWT_AUDIENCE,
+        "exp": chrono::Utc::now().timestamp() + 3600,
+    });
+    jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(SIGNING_KEY),
+    )
+    .unwrap()
+}
+
+/// A gateway checking tokens with `jwt_cache` and the operator key
+/// `api_key`, in cloud mode or not
+fn build_state(
+    db: DbPool,
+    jwt_cache: Option<Arc<beacon_gateway::api::jwt::JwksCache>>,
+    cloud_mode: bool,
+    api_key: Option<&str>,
+) -> Arc<beacon_gateway::api::ApiState> {
+    use beacon_gateway::db::{MemoryRepo, SessionRepo, SkillRepo, UserRepo};
+
+    let tool_policy = Arc::new(ToolPolicy::new(&ToolPolicyConfig::default()));
+    let session_repo = SessionRepo::new(db.clone());
+    let user_repo = UserRepo::new(db.clone());
+    let memory_repo = MemoryRepo::new(db.clone());
+    let skill_repo = SkillRepo::new(db.clone());
+
+    let browser = beacon_gateway::api::browser::default_browser();
+    let canvas = Arc::new(Mutex::new(Canvas::new()));
+
+    let telegram_group_repo = beacon_gateway::db::TelegramGroupConfigRepo::new(db.clone());
+    let db_for_harness = db.clone();
+
+    Arc::new(beacon_gateway::api::ApiState {
+        db,
+        api_key: api_key.map(str::to_string),
+        persona_id: "test-persona".to_string(),
+        persona_name: "TestBot".to_string(),
+        persona_system_prompt: None,
+        persona_cache_dir: std::path::PathBuf::from("/tmp/test-persona-cache"),
+        synapse: None,
+        llm_model: "test-model".to_string(),
+        llm_max_tokens: 1024,
+        system_prompt: "You are TestBot. Keep responses concise and conversational.".to_string(),
+        telegram: None,
+        teams: None,
+        session_repo,
+        user_repo,
+        memory_repo,
+        indexer: None,
+        skill_repo,
+        tool_policy,
+        manifold_url: "https://manifold.omni.dev".to_string(),
+        stt_model: "whisper-1".to_string(),
+        tts_model: "tts-1".to_string(),
+        tts_voice: "alloy".to_string(),
+        tts_speed: 1.0,
+        model_info: None,
+        browser,
+        canvas,
+        node_registry: Arc::new(Mutex::new(beacon_gateway::nodes::NodeRegistry::new())),
+        plugin_manager: Arc::new(Mutex::new(beacon_gateway::plugins::PluginManager::new())),
+        key_resolver: None,
+        key_provisioner: None,
+        jwt_cache,
+        local_key_store: None,
+        persona_knowledge: vec![],
+        max_context_tokens: 8000,
+        knowledge_cache_dir: std::path::PathBuf::from("/tmp/test-knowledge-cache"),
+        cloud_mode,
+        rate_limiter: None,
+        ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
+        billing_state: None,
+        skill_filter: beacon_gateway::skills::SkillFilter::default(),
+        voice_enabled: false,
+        skills_config: beacon_gateway::config::SkillsConfig::default(),
+        active_persona: Arc::new(RwLock::new(beacon_gateway::api::ActivePersona {
+            id: "test-persona".to_string(),
+            name: "TestBot".to_string(),
+            system_prompt: None,
+        })),
+        hook_manager: None,
+        pairing_manager: None,
+        attachment_processor: None,
+        telegram_dedup: Arc::new(std::sync::Mutex::new(
+            beacon_gateway::channels::UpdateDedup::default(),
+        )),
+        telegram_config: None,
+        telegram_group_repo,
+        cron_tools: None,
+        session_compactor: None,
+        telegram_registry: None,
+        condenser: None,
+        reranker: None,
+        mcp_manager: None,
+        sandbox_config: None,
+        usage_repo: None,
+        adapter_registry: Arc::new(beacon_gateway::agent::AdapterRegistry::new()),
+        harness_session_repo: beacon_gateway::agent::HarnessSessionRepo::new(db_for_harness),
+    })
+}
+
+/// How a test gateway checks callers
+#[derive(Clone, Copy)]
+enum Checks {
+    /// Neither tokens nor an API key: a single-user local gateway
+    Nothing,
+    /// Gatekeeper tokens (self-hosted)
+    Tokens,
+    /// The operator API key only (self-hosted)
+    ApiKey,
+    /// A cloud gateway: tokens and the operator key
+    Cloud,
+}
+
+struct Gateway {
+    router: Router,
+    db: DbPool,
+    issuer: Option<String>,
+}
+
+async fn gateway(checks: Checks) -> Gateway {
+    let db = setup_test_db().await;
+    let issuer = match checks {
+        Checks::Tokens | Checks::Cloud => Some(identity_service().await),
+        Checks::Nothing | Checks::ApiKey => None,
+    };
+    let jwt_cache = issuer
+        .clone()
+        .map(|issuer| Arc::new(beacon_gateway::api::jwt::JwksCache::new(issuer)));
+    let api_key = matches!(checks, Checks::ApiKey | Checks::Cloud).then_some(API_KEY);
+    let state = build_state(
+        db.clone(),
+        jwt_cache,
+        matches!(checks, Checks::Cloud),
+        api_key,
+    );
+    // Wired as the server wires them, behind the cloud route guard
+    let router = Router::new()
+        .nest(
+            "/api/conversations",
+            beacon_gateway::api::conversations::router(Arc::clone(&state)),
+        )
+        .nest(
+            "/api/memories",
+            beacon_gateway::api::life_json::router(Arc::clone(&state)),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            beacon_gateway::api::auth::cloud_route_guard,
+        ));
+    seed(&db).await;
+    Gateway { router, db, issuer }
+}
+
+/// Who a request is sent as
+#[derive(Clone, Copy)]
+enum As {
+    Nobody,
+    User(&'static str),
+    Operator,
+}
+
+/// What the gateway holds before each test: Alice's and Bob's signed-in
+/// chats, a signed-out chat (`web-1`, run as `web-user-1`), and a memory
+/// from each
+async fn seed(db: &DbPool) {
+    for (user, conversation) in [(ALICE, "conv-a"), (BOB, "conv-b"), ("web-user-1", "web-1")] {
+        create_test_user(db, user).await;
+        let chat = create_test_session(db, user, "web", conversation, "orin").await;
+        SessionRepo::new(db.clone())
+            .add_message(&chat.id, MessageRole::User, "hello")
+            .await
+            .unwrap();
+        let memory = Memory::new(
+            user.to_string(),
+            MemoryCategory::Fact,
+            format!("{user} fact"),
+        )
+        .with_source(chat.id.clone(), "web".to_string());
+        MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+    }
+    // Bob also has a chat with the signed-out chat's id
+    let chat = create_test_session(db, BOB, "web", "web-1", "orin").await;
+    SessionRepo::new(db.clone())
+        .add_message(&chat.id, MessageRole::User, "hello")
+        .await
+        .unwrap();
+}
+
+impl Gateway {
+    async fn send(
+        &self,
+        who: As,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let mut request = Request::builder().method(method).uri(uri);
+        match who {
+            As::Nobody => {}
+            As::Operator => request = request.header("authorization", format!("Bearer {API_KEY}")),
+            As::User(user) => {
+                let issuer = self.issuer.as_deref().unwrap_or("https://nowhere.example");
+                request =
+                    request.header("authorization", format!("Bearer {}", token(issuer, user)));
+            }
+        }
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        self.router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// The (user, conversation) of every web chat left
+    async fn chats(&self) -> Vec<(String, String)> {
+        let mut chats: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, channel_id FROM sessions WHERE channel = 'web'")
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap();
+        chats.sort();
+        chats
+    }
+
+    async fn memory_id(&self, user: &str) -> String {
+        sqlx::query_scalar("SELECT id FROM memories WHERE user_id = $1")
+            .bind(user.to_string())
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
+    }
+}
+
+fn chats(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut chats: Vec<(String, String)> = list
+        .iter()
+        .map(|(user, conversation)| ((*user).to_string(), (*conversation).to_string()))
+        .collect();
+    chats.sort();
+    chats
+}
+
+const ALL: &[(&str, &str)] = &[
+    (ALICE, "conv-a"),
+    (BOB, "conv-b"),
+    (BOB, "web-1"),
+    ("web-user-1", "web-1"),
+];
+
+// --- Conversations ---
+
+#[tokio::test]
+async fn token_gateway_conversation_deletes_need_a_token_and_reach_only_its_user() {
+    let gateway = gateway(Checks::Tokens).await;
+
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations/conv-b", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+
+    // Alice deleting Bob's conversation by its id reaches nothing
+    assert_eq!(
+        gateway
+            .send(As::User(ALICE), "DELETE", "/api/conversations/conv-b", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+
+    // Clearing all is hers only
+    assert_eq!(
+        gateway
+            .send(As::User(ALICE), "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(&ALL[1..]));
+}
+
+#[tokio::test]
+async fn local_gateway_conversation_deletes_reach_only_signed_out_chats() {
+    let gateway = gateway(Checks::Nothing).await;
+
+    // One chat: the signed-out one with that id, not Bob's
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations/web-1", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+    // A signed-in user's conversation id reaches nothing
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations/conv-a", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+
+    // Clear all keeps every signed-in user's chats
+    let gateway = self::gateway(Checks::Nothing).await;
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+}
+
+#[tokio::test]
+async fn api_key_gateway_conversation_deletes_need_the_key_and_stay_local() {
+    let gateway = gateway(Checks::ApiKey).await;
+
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations/web-1", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+
+    assert_eq!(
+        gateway
+            .send(As::Operator, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+}
+
+#[tokio::test]
+async fn cloud_conversation_deletes_take_only_a_signed_in_user() {
+    let gateway = gateway(Checks::Cloud).await;
+
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        gateway
+            .send(As::Operator, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        gateway
+            .send(As::Operator, "DELETE", "/api/conversations/web-1", None)
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(gateway.chats().await, chats(ALL));
+
+    assert_eq!(
+        gateway
+            .send(As::User(BOB), "DELETE", "/api/conversations/web-1", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        gateway.chats().await,
+        chats(&[(ALICE, "conv-a"), (BOB, "conv-b"), ("web-user-1", "web-1")])
+    );
+}
+
+// --- Memories ---
+
+/// Every memories route, as a request for `user`'s memories
+fn memory_requests(user: &str) -> Vec<(&'static str, String, Option<serde_json::Value>)> {
+    vec![
+        ("GET", format!("/api/memories?user_id={user}"), None),
+        (
+            "GET",
+            format!("/api/memories/search?user_id={user}&q=fact"),
+            None,
+        ),
+        ("GET", format!("/api/memories/export?user_id={user}"), None),
+        (
+            "POST",
+            "/api/memories".to_string(),
+            Some(serde_json::json!({ "user_id": user, "content": "likes tea" })),
+        ),
+        (
+            "POST",
+            "/api/memories/import".to_string(),
+            Some(serde_json::json!({ "user_id": user, "content": { "version": "1.0" } })),
+        ),
+    ]
+}
+
+/// Whether `who` may use every memories route for `user` (`expected` for
+/// each), and delete `user`'s memory (`delete`)
+async fn check_memories(
+    gateway: &Gateway,
+    who: As,
+    user: &str,
+    expected: StatusCode,
+    delete: StatusCode,
+) {
+    for (method, uri, body) in memory_requests(user) {
+        let status = gateway.send(who, method, &uri, body).await;
+        let ok = if expected == StatusCode::OK {
+            status.is_success() || status == StatusCode::BAD_REQUEST
+        } else {
+            status == expected
+        };
+        assert!(ok, "{method} {uri}: {status}, expected {expected}");
+    }
+    let id = gateway.memory_id(user).await;
+    assert_eq!(
+        gateway
+            .send(who, "DELETE", &format!("/api/memories/{id}"), None)
+            .await,
+        delete,
+        "DELETE {user}'s memory"
+    );
+}
+
+#[tokio::test]
+async fn token_gateway_memories_need_a_token_and_reach_only_its_user() {
+    let gateway = gateway(Checks::Tokens).await;
+
+    check_memories(
+        &gateway,
+        As::Nobody,
+        ALICE,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::User(BOB),
+        ALICE,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::User(ALICE),
+        ALICE,
+        StatusCode::OK,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_gateway_memories_reach_only_users_who_never_signed_in() {
+    let gateway = gateway(Checks::Nothing).await;
+
+    check_memories(
+        &gateway,
+        As::Nobody,
+        ALICE,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::Nobody,
+        "web-user-1",
+        StatusCode::OK,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn api_key_gateway_memories_need_the_key() {
+    let gateway = gateway(Checks::ApiKey).await;
+
+    check_memories(
+        &gateway,
+        As::Nobody,
+        ALICE,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::Operator,
+        ALICE,
+        StatusCode::OK,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cloud_memories_take_only_the_operator_key() {
+    let gateway = gateway(Checks::Cloud).await;
+
+    check_memories(
+        &gateway,
+        As::Nobody,
+        ALICE,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::User(ALICE),
+        ALICE,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    check_memories(
+        &gateway,
+        As::Operator,
+        ALICE,
+        StatusCode::OK,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+}

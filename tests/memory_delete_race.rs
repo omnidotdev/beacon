@@ -143,7 +143,7 @@ async fn deleting_a_chat_during_an_insert_deletes_the_memory() {
     let sessions = SessionRepo::new(db.clone());
     let delete = tokio::spawn(async move {
         sessions
-            .delete_web_conversations(Some("test-user"), Some("conv-1"))
+            .delete_web_conversations("test-user", Some("conv-1"))
             .await
             .unwrap()
     });
@@ -169,7 +169,7 @@ async fn clearing_all_chats_during_an_insert_deletes_the_memory() {
     let sessions = SessionRepo::new(db.clone());
     let clear = tokio::spawn(async move {
         sessions
-            .delete_web_conversations(Some("test-user"), None)
+            .delete_web_conversations("test-user", None)
             .await
             .unwrap()
     });
@@ -194,7 +194,7 @@ async fn a_chat_started_while_clearing_waits_is_left_whole() {
     let sessions = SessionRepo::new(db.clone());
     let clear = tokio::spawn(async move {
         sessions
-            .delete_web_conversations(Some("test-user"), None)
+            .delete_web_conversations("test-user", None)
             .await
             .unwrap()
     });

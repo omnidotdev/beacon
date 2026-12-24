@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(source, (Some(chat.id.clone()), Some("web".to_string())));
 
         sessions
-            .delete_web_conversations(Some("test_user"), Some("conv-1"))
+            .delete_web_conversations("test_user", Some("conv-1"))
             .await
             .unwrap();
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
