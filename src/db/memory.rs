@@ -886,28 +886,29 @@ impl MemoryRepo {
         Ok(memories_from_rows(&rows))
     }
 
-    /// Mark memories as synced
+    /// Mark the pushed `sent` memories as synced, each only if it is still
+    /// exactly as it was sent: one edited or deleted while the push was out
+    /// stays unsynced, so the next push sends the change
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn mark_synced(&self, ids: &[&str]) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
+    pub async fn mark_synced(&self, sent: &[Memory]) -> Result<()> {
+        let now = super::now();
+        let mut tx = self.pool.pool().begin().await?;
+        for memory in sent {
+            sqlx::query(
+                "UPDATE memories SET synced_at = $1 WHERE id = $2 AND updated_at = $3 \
+                 AND deleted_at IS NOT DISTINCT FROM $4",
+            )
+            .bind(now.clone())
+            .bind(memory.id.clone())
+            .bind(memory.updated_at.clone())
+            .bind(memory.deleted_at.clone())
+            .execute(&mut *tx)
+            .await?;
         }
-
-        let placeholders: Vec<String> = (2..=ids.len() + 1).map(|i| format!("${i}")).collect();
-        let sql = format!(
-            "UPDATE memories SET synced_at = $1 WHERE id IN ({})",
-            placeholders.join(", ")
-        );
-
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(super::now());
-        for id in ids {
-            query = query.bind((*id).to_string());
-        }
-        query.execute(self.pool.pool()).await?;
-
+        tx.commit().await?;
         Ok(())
     }
 
@@ -929,8 +930,10 @@ impl MemoryRepo {
 
     /// Upsert a memory from a remote sync (used during pull)
     ///
-    /// Uses `content_hash` for dedup: if a memory with the same `user_id` and
-    /// `content_hash` exists, apply LWW merge. Otherwise insert as new.
+    /// Finds the local copy by id first (an edit or delete elsewhere changes
+    /// the content, and so the hash), then by `content_hash` for the same
+    /// content learned on two devices, and applies LWW merge to it.
+    /// Otherwise inserts it as new
     ///
     /// # Errors
     ///
@@ -939,62 +942,83 @@ impl MemoryRepo {
         let tags_json = serde_json::to_string(&memory.tags).unwrap_or_else(|_| "[]".to_string());
         let mut tx = self.pool.pool().begin().await?;
 
-        // Check for existing memory by content_hash (dedup)
-        if let Some(ref content_hash) = memory.content_hash {
-            let existing = sqlx::query(
-                "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
-                 WHERE user_id = $1 AND content_hash = $2",
-            )
-            .bind(memory.user_id.clone())
-            .bind(content_hash.clone())
-            .fetch_optional(&mut *tx)
-            .await?;
+        let by_id = sqlx::query(
+            "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
+             WHERE id = $1 AND user_id = $2",
+        )
+        .bind(memory.id.clone())
+        .bind(memory.user_id.clone())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let existing = match (by_id, &memory.content_hash) {
+            (Some(row), _) => Some(row),
+            (None, Some(content_hash)) => {
+                sqlx::query(
+                    "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
+                     WHERE user_id = $1 AND content_hash = $2",
+                )
+                .bind(memory.user_id.clone())
+                .bind(content_hash.clone())
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            (None, None) => None,
+        };
 
-            if let Some(row) = existing {
-                let existing_id: String = row.try_get(0)?;
-                let existing_updated: String = row.try_get(1)?;
-                let existing_count = u32::try_from(row.try_get::<i64, _>(2)?).unwrap_or(0);
-                let merged_count = std::cmp::max(memory.access_count, existing_count);
+        if let Some(row) = existing {
+            let existing_id: String = row.try_get(0)?;
+            let existing_updated: String = row.try_get(1)?;
+            let existing_count = u32::try_from(row.try_get::<i64, _>(2)?).unwrap_or(0);
+            let merged_count = std::cmp::max(memory.access_count, existing_count);
 
-                // LWW merge: only update if remote is newer
-                if memory.updated_at > existing_updated {
-                    sqlx::query(
-                        r"UPDATE memories SET
-                            content = $1, tags = $2, pinned = $3, access_count = $4,
-                            updated_at = $5, deleted_at = $6, cloud_id = $7, synced_at = $8
-                          WHERE id = $9",
-                    )
-                    .bind(memory.content.clone())
-                    .bind(tags_json)
-                    .bind(i64::from(memory.pinned))
-                    .bind(i64::from(merged_count))
-                    .bind(memory.updated_at.clone())
-                    .bind(memory.deleted_at.clone())
-                    .bind(memory.cloud_id.clone())
-                    .bind(super::now())
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    tx.commit().await?;
-                    return Ok(true);
-                }
-
-                // Remote is older, only merge access_count
-                if merged_count > existing_count {
-                    sqlx::query(
-                        "UPDATE memories SET access_count = $1, synced_at = $2 WHERE id = $3",
-                    )
-                    .bind(i64::from(merged_count))
-                    .bind(super::now())
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+            // LWW merge: only update if remote is newer
+            if super::is_later(&memory.updated_at, &existing_updated) {
+                sqlx::query(
+                    r"UPDATE memories SET
+                        content = $1, tags = $2, pinned = $3, access_count = $4,
+                        updated_at = $5, deleted_at = $6, cloud_id = $7, synced_at = $8,
+                        content_hash = $9
+                      WHERE id = $10",
+                )
+                .bind(memory.content.clone())
+                .bind(tags_json)
+                .bind(i64::from(memory.pinned))
+                .bind(i64::from(merged_count))
+                .bind(memory.updated_at.clone())
+                .bind(memory.deleted_at.clone())
+                .bind(memory.cloud_id.clone())
+                .bind(super::now())
+                .bind(memory.content_hash.clone())
+                .bind(existing_id)
+                .execute(&mut *tx)
+                .await?;
 
                 tx.commit().await?;
-                return Ok(false);
+                return Ok(true);
             }
+
+            // Remote is older, only merge access_count
+            if merged_count > existing_count {
+                sqlx::query("UPDATE memories SET access_count = $1, synced_at = $2 WHERE id = $3")
+                    .bind(i64::from(merged_count))
+                    .bind(super::now())
+                    .bind(existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        // The id is another user's here: storing it would collide
+        let taken: Option<i64> = sqlx::query_scalar("SELECT 1 FROM memories WHERE id = $1")
+            .bind(memory.id.clone())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if taken.is_some() {
+            tracing::warn!(memory_id = %memory.id, "pulled memory's id belongs to another user, skipped");
+            return Ok(false);
         }
 
         // No existing match, insert as new

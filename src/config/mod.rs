@@ -749,9 +749,11 @@ impl SyncConfig {
         let device_id = env("BEACON_DEVICE_ID")
             .and_then(|id| non_blank(&id))
             .unwrap_or_else(|| format!("gw_{}", uuid::Uuid::new_v4()));
+        // At least a second: a zero interval would panic the sync timer
         let interval_secs = env("BEACON_SYNC_INTERVAL")
-            .and_then(|secs| secs.trim().parse().ok())
-            .unwrap_or(300);
+            .and_then(|secs| secs.trim().parse::<u64>().ok())
+            .unwrap_or(300)
+            .max(1);
         Some(Self {
             api_url,
             device_id,

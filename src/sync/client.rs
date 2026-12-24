@@ -217,8 +217,17 @@ impl SyncClient {
             .map(|m| PushMemoryInput {
                 gateway_memory_id: m.id.clone(),
                 category: m.category.to_string(),
-                content: m.content.clone(),
-                tags: serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string()),
+                // A deleted memory's content never leaves the gateway
+                content: if m.deleted_at.is_some() {
+                    String::new()
+                } else {
+                    m.content.clone()
+                },
+                tags: if m.deleted_at.is_some() {
+                    "[]".to_string()
+                } else {
+                    serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string())
+                },
                 pinned: m.pinned,
                 access_count: m.access_count,
                 source_session_id: m.source_session_id.clone(),
@@ -242,9 +251,8 @@ impl SyncClient {
             .await?
             .push_memories;
 
-        // Mark pushed memories as synced
-        let ids: Vec<&str> = unsynced.iter().map(|m| m.id.as_str()).collect();
-        repo.mark_synced(&ids).await?;
+        // Mark pushed memories as synced, unless they changed meanwhile
+        repo.mark_synced(&unsynced).await?;
 
         tracing::info!(
             pushed = result.pushed,
@@ -268,11 +276,18 @@ impl SyncClient {
     /// did not accept the sign-in token
     pub async fn pull_changes(&self, db: &DbPool) -> Result<usize> {
         let repo = MemoryRepo::new(db.clone());
-        // Pulled memories belong to the sync user, who may not have talked
-        // to this gateway yet
-        UserRepo::new(db.clone())
-            .find_or_create(&self.user_id)
-            .await?;
+        // Pulled memories belong to the sync user, who has to be a user of
+        // this gateway already
+        if UserRepo::new(db.clone())
+            .find(&self.user_id)
+            .await?
+            .is_none()
+        {
+            return Err(Error::Database(format!(
+                "memory sync user {} is not a user of this gateway; set BEACON_SYNC_USER_ID",
+                self.user_id
+            )));
+        }
         let mut total_pulled = 0;
         let mut since = "1970-01-01T00:00:00Z".to_string();
 

@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Notify;
+
 use apollo_compiler::request::coerce_variable_values;
 use apollo_compiler::response::JsonMap;
 use apollo_compiler::validation::Valid;
@@ -46,6 +48,12 @@ struct Api {
     pages: Mutex<VecDeque<Value>>,
     /// Answer `observer: null`, as the API does for a token it rejects
     signed_out: bool,
+    /// Hold the answer to this operation until the test releases it
+    hold: Option<&'static str>,
+    /// Told when the held operation arrives
+    arrived: Notify,
+    /// Lets the held operation answer
+    release: Notify,
 }
 
 /// The name of the operation in `query`, if the real API would run it with
@@ -89,6 +97,10 @@ async fn graphql(
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
     });
+    if api.hold == Some(operation.as_str()) {
+        api.arrived.notify_one();
+        api.release.notified().await;
+    }
 
     let data = match operation.as_str() {
         "PushMemories" => {
@@ -109,6 +121,15 @@ async fn graphql(
 
 /// Serve a stand-in API answering `memoriesSince` with `pages`
 async fn serve(pages: Vec<Value>, signed_out: bool) -> (Arc<Api>, SocketAddr) {
+    serve_holding(pages, signed_out, None).await
+}
+
+/// Serve a stand-in API that holds its answer to `hold` until released
+async fn serve_holding(
+    pages: Vec<Value>,
+    signed_out: bool,
+    hold: Option<&'static str>,
+) -> (Arc<Api>, SocketAddr) {
     let schema = Schema::parse_and_validate(SCHEMA, "beacon_api_schema.graphql")
         .expect("the schema snapshot is valid");
     let api = Arc::new(Api {
@@ -117,6 +138,9 @@ async fn serve(pages: Vec<Value>, signed_out: bool) -> (Arc<Api>, SocketAddr) {
         refused: Mutex::default(),
         pages: Mutex::new(pages.into()),
         signed_out,
+        hold,
+        arrived: Notify::new(),
+        release: Notify::new(),
     });
     let router = Router::new()
         .route("/graphql", post(graphql))
@@ -259,8 +283,11 @@ async fn a_pull_stores_every_page_as_the_sync_users_memories() {
         }),
     ];
     let (api, addr) = serve(pages, false).await;
-    // The sync user has not talked to this gateway yet
     let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
 
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 2);
 
@@ -302,8 +329,153 @@ async fn a_pull_stores_every_page_as_the_sync_users_memories() {
 async fn a_rejected_token_fails_the_pull() {
     let (_, addr) = serve(Vec::new(), true).await;
     let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
     let error = client(addr).pull_changes(&db).await.unwrap_err();
     assert!(error.to_string().contains("BEACON_SYNC_TOKEN"), "{error}");
+}
+
+#[tokio::test]
+async fn a_pull_for_a_user_this_gateway_does_not_have_stores_nothing() {
+    let page = json!({
+        "memories": [remote(1, "mem_one", "Lives in Oslo", "2026-12-02T10:00:00.000Z")],
+        "cursor": "2026-12-02T10:00:00.000Z",
+        "hasMore": false,
+    });
+    let (api, addr) = serve(vec![page], false).await;
+    let db = database().await;
+    let error = client(addr).pull_changes(&db).await.unwrap_err();
+    assert!(error.to_string().contains("BEACON_SYNC_USER_ID"), "{error}");
+    assert!(received(&api).is_empty(), "nothing is asked for");
+    assert!(
+        UserRepo::new(db.clone())
+            .find(OWNER)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A memory of the sync user, stored and then pushed once
+async fn pushed_memory(db: &DbPool, content: &str) -> Memory {
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let memory = Memory::new(OWNER.to_string(), MemoryCategory::Fact, content.to_string());
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+    let (_, addr) = serve(Vec::new(), false).await;
+    client(addr).push_changes(db).await.unwrap();
+    memory
+}
+
+/// A page holding `memories`, the last one
+fn last_page(memories: &[Value]) -> Value {
+    json!({ "memories": memories, "cursor": "2026-12-10T00:00:00.000Z|end", "hasMore": false })
+}
+
+#[tokio::test]
+async fn an_edit_made_elsewhere_updates_the_memory_here() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Lives in Oslo").await;
+    let edited = remote(1, &memory.id, "Lives in Bergen", "2999-01-01T00:00:00.000Z");
+    let (_, addr) = serve(vec![last_page(&[edited])], false).await;
+
+    // The new content has a new hash; the id still finds the memory
+    assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
+    let repo = MemoryRepo::new(db.clone());
+    let row = repo
+        .get_without_access_update(&memory.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.content, "Lives in Bergen");
+    assert_eq!(
+        repo.list(OWNER, None).await.unwrap().len(),
+        1,
+        "no second copy"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_made_elsewhere_does_not_wedge_the_pull() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Lives in Oslo").await;
+    let mut tombstone = remote(1, &memory.id, "", "2999-01-01T00:00:00.000Z");
+    tombstone["contentHash"] = json!("deleted:0b6f2b8e-2f43-4f7e-9d43-000000000001");
+    tombstone["deletedAt"] = json!("2999-01-01T00:00:00.000Z");
+    let (_, addr) = serve(vec![last_page(&[tombstone])], false).await;
+
+    assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
+    let repo = MemoryRepo::new(db.clone());
+    let row = repo
+        .get_without_access_update(&memory.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.deleted_at.is_some());
+    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_deleted_memory_goes_out_without_its_content() {
+    let (api, addr) = serve(Vec::new(), false).await;
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let mut memory = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Private".to_string(),
+    );
+    memory.tags = vec!["secret".to_string()];
+    memory.deleted_at = Some("2026-12-01 10:00:00".to_string());
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(refused(&api), Vec::<String>::new());
+    let input = &received(&api)[0].variables["input"][0];
+    assert_eq!(input["content"], "");
+    assert_eq!(input["tags"], "[]");
+    assert_eq!(input["deletedAt"], "2026-12-01T10:00:00.000Z");
+}
+
+#[tokio::test]
+async fn an_edit_during_a_push_is_sent_by_the_next_one() {
+    let (api, addr) = serve_holding(Vec::new(), false, Some("PushMemories")).await;
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let memory = Memory::new(OWNER.to_string(), MemoryCategory::Fact, "First".to_string());
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+
+    let push = tokio::spawn({
+        let (client, db) = (client(addr), db.clone());
+        async move { client.push_changes(&db).await }
+    });
+    api.arrived.notified().await;
+    sqlx::query(
+        "UPDATE memories SET content = 'Second', updated_at = '2999-01-01 00:00:00' WHERE id = $1",
+    )
+    .bind(memory.id.clone())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    api.release.notify_one();
+    push.await.unwrap().unwrap();
+
+    let pending = MemoryRepo::new(db.clone())
+        .unsynced_for(OWNER)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1, "the edit still has to go out");
+    assert_eq!(pending[0].content, "Second");
 }
 
 #[tokio::test]
@@ -315,6 +487,10 @@ async fn a_page_that_does_not_move_the_cursor_ends_the_pull() {
     });
     let (api, addr) = serve(vec![stuck.clone(), stuck], false).await;
     let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
     assert_eq!(received(&api).len(), 1);
 }
