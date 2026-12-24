@@ -772,7 +772,9 @@ impl Daemon {
             api_builder = api_builder.jwt_cache(jwks);
         }
 
-        api_builder = api_builder.local_key_store(local_key_store);
+        api_builder = api_builder
+            .local_key_store(local_key_store)
+            .config_provider_keys(&self.config.api_keys);
 
         // Initialize pairing manager (before API build so webhook can use it)
         let pairing_manager = Arc::new(PairingManager::new(self.config.dm_policy, self.db.clone()));

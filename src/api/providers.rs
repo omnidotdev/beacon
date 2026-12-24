@@ -122,29 +122,31 @@ async fn extract_user_id(headers: &HeaderMap, state: &ApiState) -> Option<String
 /// Resolve provider status for a specific provider
 ///
 /// Priority: user-configured Synapse key → local DB key → env var
-fn provider_status(
-    provider_str: &str,
-    user_configured: &[String],
-    local_configured: &[String],
-) -> ProviderStatus {
-    if user_configured.contains(&provider_str.to_string()) {
-        return ProviderStatus::Configured;
-    }
-    if local_configured.contains(&provider_str.to_string()) {
-        return ProviderStatus::Configured;
-    }
-    // Check env vars directly for all providers
-    let has_env_key = match provider_str {
-        "anthropic" => std::env::var("ANTHROPIC_API_KEY").is_ok(),
-        "openai" => std::env::var("OPENAI_API_KEY").is_ok(),
-        "openrouter" => std::env::var("OPENROUTER_API_KEY").is_ok(),
-        _ => false,
-    };
-    if has_env_key {
+fn provider_status(provider_str: &str, configured: &[&[String]]) -> ProviderStatus {
+    if configured
+        .iter()
+        .any(|list| list.iter().any(|provider| provider == provider_str))
+    {
         ProviderStatus::Configured
     } else {
         ProviderStatus::NotConfigured
     }
+}
+
+/// The LLM providers whose key the gateway's config holds, from the env or
+/// `config.toml`. Config loading already drops blank values, so a blank env
+/// var does not count and a key set only in the file does
+#[must_use]
+pub fn config_providers(keys: &crate::config::ApiKeys) -> Vec<String> {
+    [
+        ("anthropic", &keys.anthropic),
+        ("openai", &keys.openai),
+        ("openrouter", &keys.openrouter),
+    ]
+    .into_iter()
+    .filter(|(_, key)| key.is_some())
+    .map(|(provider, _)| provider.to_string())
+    .collect()
 }
 
 /// Get all available providers and their status
@@ -185,9 +187,18 @@ async fn list_providers(
         None
     };
 
-    let openai_status = provider_status("openai", &user_configured, &local_configured);
-    let anthropic_status = provider_status("anthropic", &user_configured, &local_configured);
-    let openrouter_status = provider_status("openrouter", &user_configured, &local_configured);
+    let openai_status = provider_status(
+        "openai",
+        &[&user_configured, &local_configured, &state.config_providers],
+    );
+    let anthropic_status = provider_status(
+        "anthropic",
+        &[&user_configured, &local_configured, &state.config_providers],
+    );
+    let openrouter_status = provider_status(
+        "openrouter",
+        &[&user_configured, &local_configured, &state.config_providers],
+    );
 
     let providers = vec![
         ProviderInfo {
@@ -266,43 +277,49 @@ async fn list_providers(
         },
     ];
 
-    // Active provider is the user's explicit preference (from Synapse defaultProvider)
-    let active_provider = preferred_provider.as_ref().map_or_else(
-        || {
-            // No Synapse preference — use local store or env order: anthropic → openai → openrouter
-            let all_configured: Vec<&str> = ["anthropic", "openai", "openrouter"]
-                .into_iter()
-                .filter(|p| {
-                    local_configured.contains(&p.to_string())
-                        || std::env::var(match *p {
-                            "anthropic" => "ANTHROPIC_API_KEY",
-                            "openai" => "OPENAI_API_KEY",
-                            _ => "OPENROUTER_API_KEY",
-                        })
-                        .is_ok()
-                })
-                .collect();
-
-            all_configured.first().and_then(|p| match *p {
-                "anthropic" => Some(ProviderType::Anthropic),
-                "openai" => Some(ProviderType::Openai),
-                "openrouter" => Some(ProviderType::Openrouter),
-                _ => None,
-            })
-        },
-        |pref| match pref.as_str() {
-            "anthropic" => Some(ProviderType::Anthropic),
-            "openai" => Some(ProviderType::Openai),
-            "openrouter" => Some(ProviderType::Openrouter),
-            "omni_credits" => Some(ProviderType::OmniCredits),
-            _ => None,
-        },
+    let active_provider = active_provider(
+        preferred_provider.as_deref(),
+        &local_configured,
+        &state.config_providers,
     );
 
     Json(ProvidersResponse {
         providers,
         active_provider,
     })
+}
+
+/// The active provider: the user's explicit preference (Synapse
+/// `defaultProvider`) when there is one, else the first of Anthropic, `OpenAI`
+/// and `OpenRouter` with a key in the local store or the gateway's config
+fn active_provider(
+    preferred: Option<&str>,
+    local_configured: &[String],
+    config_providers: &[String],
+) -> Option<ProviderType> {
+    if let Some(preferred) = preferred {
+        return match preferred {
+            "anthropic" => Some(ProviderType::Anthropic),
+            "openai" => Some(ProviderType::Openai),
+            "openrouter" => Some(ProviderType::Openrouter),
+            "omni_credits" => Some(ProviderType::OmniCredits),
+            _ => None,
+        };
+    }
+    let has_key = |provider: &str| {
+        local_configured
+            .iter()
+            .chain(config_providers)
+            .any(|configured| configured == provider)
+    };
+    [
+        ("anthropic", ProviderType::Anthropic),
+        ("openai", ProviderType::Openai),
+        ("openrouter", ProviderType::Openrouter),
+    ]
+    .into_iter()
+    .find(|(provider, _)| has_key(provider))
+    .map(|(_, provider_type)| provider_type)
 }
 
 /// Error body the app reads (`error.code`, `error.message`)
@@ -532,5 +549,66 @@ mod tests {
         let provider = ProviderType::OmniCredits;
         let json = serde_json::to_string(&provider).unwrap();
         assert_eq!(json, "\"omni_credits\"");
+    }
+
+    #[test]
+    fn config_keys_count_as_configured() {
+        let keys = crate::config::ApiKeys {
+            anthropic: Some("sk-ant".to_string()),
+            openrouter: Some("sk-or".to_string()),
+            ..Default::default()
+        };
+        let config = config_providers(&keys);
+        assert_eq!(config, ["anthropic", "openrouter"]);
+        let none: Vec<String> = Vec::new();
+        assert!(matches!(
+            provider_status("anthropic", &[&none, &none, &config]),
+            ProviderStatus::Configured
+        ));
+        assert!(matches!(
+            provider_status("openai", &[&none, &none, &config]),
+            ProviderStatus::NotConfigured
+        ));
+        let user = vec!["openai".to_string()];
+        assert!(matches!(
+            provider_status("openai", &[&user, &none, &config]),
+            ProviderStatus::Configured
+        ));
+        assert!(config_providers(&crate::config::ApiKeys::default()).is_empty());
+    }
+
+    #[test]
+    fn the_active_provider_falls_back_in_order() {
+        let list = |providers: &[&str]| -> Vec<String> {
+            providers.iter().map(ToString::to_string).collect()
+        };
+        let none = list(&[]);
+        // Anthropic, then OpenAI, then OpenRouter, from either source
+        assert!(matches!(
+            active_provider(
+                None,
+                &list(&["openrouter"]),
+                &list(&["openai", "anthropic"])
+            ),
+            Some(ProviderType::Anthropic)
+        ));
+        assert!(matches!(
+            active_provider(None, &list(&["openrouter"]), &list(&["openai"])),
+            Some(ProviderType::Openai)
+        ));
+        assert!(matches!(
+            active_provider(None, &none, &list(&["openrouter"])),
+            Some(ProviderType::Openrouter)
+        ));
+        assert!(active_provider(None, &none, &none).is_none());
+        // An explicit preference wins over any key
+        assert!(matches!(
+            active_provider(Some("omni_credits"), &none, &list(&["anthropic"])),
+            Some(ProviderType::OmniCredits)
+        ));
+        assert!(matches!(
+            active_provider(Some("openrouter"), &list(&["anthropic"]), &none),
+            Some(ProviderType::Openrouter)
+        ));
     }
 }

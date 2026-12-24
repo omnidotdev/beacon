@@ -104,6 +104,9 @@ pub struct Listen {
     pub host: String,
     /// Whether the gateway is guarded (an API key, or cloud mode)
     pub guarded: bool,
+    /// Whether the host was set (`BEACON_API_HOST` or `config.toml`) rather
+    /// than the default
+    pub explicit: bool,
 }
 
 impl Listen {
@@ -114,6 +117,7 @@ impl Listen {
         Self {
             host: listen_host(configured, guarded),
             guarded,
+            explicit: configured.is_some(),
         }
     }
 
@@ -127,8 +131,8 @@ impl Listen {
         }
     }
 
-    /// Bind `port` for the webhook server `what`, warning first when it is
-    /// open to other machines on an unguarded gateway
+    /// Bind `port` for the webhook server `what`, logging [`Self::warning`]
+    /// first when there is one
     ///
     /// # Errors
     ///
@@ -141,13 +145,14 @@ impl Listen {
     }
 
     /// What to warn about at bind on an unguarded gateway: a server open to
-    /// other machines, or one on loopback that its service cannot reach
+    /// other machines, or one on the default loopback host that its service
+    /// cannot reach. A loopback host set on purpose gets no warning
     #[must_use]
     pub fn warning(&self) -> Option<&'static str> {
         if self.guarded {
             None
         } else if is_loopback(&self.host) {
-            Some(
+            (!self.explicit).then_some(
                 "webhook server listens on this machine only, so its service cannot reach \
                  it without a tunnel or reverse proxy here. Set BEACON_API_HOST or \
                  BEACON_API_KEY to listen beyond it",
@@ -766,5 +771,7 @@ mod tests {
         assert!(open.contains("network you trust"));
         assert_eq!(Listen::new(None, true).warning(), None);
         assert_eq!(Listen::new(Some("127.0.0.1"), true).warning(), None);
+        // Loopback set on purpose, say behind a same-machine proxy
+        assert_eq!(Listen::new(Some("127.0.0.1"), false).warning(), None);
     }
 }
