@@ -275,6 +275,42 @@ pub async fn require_api_key(
     }
 }
 
+/// Middleware for operator routes (admin, knowledge packs, usage)
+///
+/// They reach every user's data or the host, so they need the operator API
+/// key in every mode, signed-in users and unconfigured gateways included
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` when no API key is configured, and `401
+/// Unauthorized` when one is configured and the request does not carry it
+pub async fn require_operator_key(
+    State(state): State<Arc<ApiState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    // The cloud route guard already matched the key
+    if req
+        .extensions()
+        .get::<AuthIdentity>()
+        .is_some_and(|identity| identity.method == AuthMethod::ApiKey)
+    {
+        return Ok(next.run(req).await);
+    }
+
+    let Some(expected_key) = &state.api_key else {
+        tracing::warn!("operator route refused: no API key configured");
+        return Err(StatusCode::FORBIDDEN);
+    };
+
+    if extract_bearer(&req) == Some(expected_key.as_str()) {
+        Ok(next.run(req).await)
+    } else {
+        tracing::debug!("operator route refused: API key missing or wrong");
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
 /// Middleware that accepts either API key or Gatekeeper JWT
 ///
 /// On success, inserts `AuthIdentity` into request extensions.

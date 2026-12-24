@@ -103,12 +103,7 @@ async fn delete_all(
                 .delete_web_conversations(&user_id, None)
                 .await
         }
-        Owner::Local => {
-            state
-                .session_repo
-                .delete_local_web_conversations(state.jwt_cache.is_some())
-                .await
-        }
+        Owner::Local => state.session_repo.delete_local_web_conversations().await,
     }
     .map_err(|e| {
         tracing::error!(error = %e, "could not delete conversation history");

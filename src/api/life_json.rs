@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::ApiState;
 use super::auth::{AuthIdentity, RequestScope, request_scope};
 use crate::context::life_json_sync;
-use crate::db::{Memory, MemoryCategory};
+use crate::db::{Memory, MemoryCategory, is_local_user};
 
 // --- Request/Response types ---
 
@@ -210,40 +210,45 @@ pub struct ListResponse {
 
 type Refusal = (StatusCode, Json<ErrorResponse>);
 
-/// Refuse a request for `user_id`'s memories unless its scope covers them:
-/// the operator key covers anyone, a signed-in user only themselves, and a
-/// self-hosted gateway's local person (no tokens or API key configured) any
-/// user who never signed in. A request never names someone else's
-async fn authorize(
+/// The scope a request to the memory routes runs in, or a 401 when it
+/// carries none
+async fn request_access(
     state: &ApiState,
     identity: Option<&AuthIdentity>,
     headers: &HeaderMap,
-    user_id: &str,
-) -> Result<(), Refusal> {
-    let scope = request_scope(state, identity, headers)
+) -> Result<RequestScope, Refusal> {
+    request_scope(state, identity, headers)
         .await
         .map_err(|status| {
             (
                 status,
                 error_response("unauthorized", "Sign in to continue"),
             )
-        })?;
-    let allowed = match scope {
+        })
+}
+
+/// Whether `scope` covers `user_id`'s memories: the operator key covers
+/// anyone, a signed-in user only themselves, and a self-hosted gateway's
+/// local person (no tokens or API key configured) only local users, never a
+/// signed-in one's
+fn covers(scope: &RequestScope, user_id: &str) -> bool {
+    match scope {
         RequestScope::Operator => true,
         RequestScope::User(signed_in) => signed_in == user_id,
-        RequestScope::Local => !state
-            .session_repo
-            .is_signed_in_user(user_id, state.jwt_cache.is_some())
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "could not check a memory's owner");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error_response("db_error", "Could not check access"),
-                )
-            })?,
-    };
-    if allowed {
+        RequestScope::Local => is_local_user(user_id),
+    }
+}
+
+/// Refuse a request for `user_id`'s memories unless its scope covers them.
+/// A request never names someone else's
+async fn authorize(
+    state: &ApiState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+    user_id: &str,
+) -> Result<(), Refusal> {
+    let scope = request_access(state, identity, headers).await?;
+    if covers(&scope, user_id) {
         Ok(())
     } else {
         Err((
@@ -427,43 +432,37 @@ async fn delete_memory(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    // Authenticate before looking anything up, so an unauthenticated request
+    // learns nothing about which memories exist
+    let scope = request_access(&state, identity.as_deref(), &headers).await?;
     let not_found = || {
         (
             StatusCode::NOT_FOUND,
             error_response("not_found", &format!("memory {id} not found")),
         )
     };
+    let db_error = |e: crate::Error| {
+        tracing::error!(error = %e, "could not delete a memory");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_response("db_error", "Could not delete the memory"),
+        )
+    };
     let memory = state
         .memory_repo
         .get_without_access_update(&id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_response("db_error", &e.to_string()),
-            )
-        })?
+        .map_err(db_error)?
         .ok_or_else(not_found)?;
     // Someone else's memory is reported as missing, never as forbidden
-    match authorize(&state, identity.as_deref(), &headers, &memory.user_id).await {
-        Err((StatusCode::FORBIDDEN, _)) => return Err(not_found()),
-        other => other?,
+    if !covers(&scope, &memory.user_id) {
+        return Err(not_found());
     }
 
-    let deleted = state.memory_repo.delete(&id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response("db_error", &e.to_string()),
-        )
-    })?;
-
-    if deleted {
+    if state.memory_repo.delete(&id).await.map_err(db_error)? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err((
-            StatusCode::NOT_FOUND,
-            error_response("not_found", &format!("memory {id} not found")),
-        ))
+        Err(not_found())
     }
 }
 

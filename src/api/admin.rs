@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiState, auth::require_api_key};
+use super::{ApiState, auth::require_operator_key};
 use crate::db::{SessionRepo, TelegramGroupConfig, UserRepo};
 
 // --- Request/Response types ---
@@ -360,7 +360,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/telegram/groups/{chat_id}", delete(delete_telegram_group))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_api_key,
+            require_operator_key,
         ))
         .with_state(state)
 }

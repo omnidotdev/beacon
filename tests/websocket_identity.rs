@@ -360,3 +360,20 @@ async fn a_gateway_that_checks_no_tokens_keeps_the_ids_its_paths_give() {
     assert_eq!(chat_users(&db).await, ["web-user-1"]);
     socket.send(Message::Close(None)).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_gateway_that_checks_no_tokens_never_runs_a_socket_as_a_signed_in_id() {
+    let db = setup_test_db().await;
+    let (addr, state, _) = serve(db.clone(), false, false).await;
+
+    // A path naming a Gatekeeper id, as one left over from a gateway that
+    // checked tokens
+    let (mut socket, connected) = open(addr, VICTIM, None).await;
+    assert_eq!(connected["type"], "connected");
+    chat(&mut socket).await;
+
+    let local = format!("local-{VICTIM}");
+    assert_eq!(registered(&state).await, std::slice::from_ref(&local));
+    assert_eq!(chat_users(&db).await, [local]);
+    socket.send(Message::Close(None)).await.unwrap();
+}

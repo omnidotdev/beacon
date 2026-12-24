@@ -23,6 +23,7 @@ use super::ApiState;
 use crate::agent::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
 use crate::api::feedback::{FeedbackAnswer, FeedbackManager};
 use crate::context::ContextBuilder;
+use crate::db::is_local_user;
 use crate::events::{build_conversation_ended_event, publish};
 
 /// Incoming WebSocket message from client
@@ -127,14 +128,21 @@ pub enum WsOutgoing {
 /// Gatekeeper user ids are UUIDs, so no signed-in user can own an id with it
 const SIGNED_OUT_PREFIX: &str = "anon-";
 
-/// The user a signed-out socket's turns run as. Where tokens are checked, a
-/// signed-out socket never acts as an id a signed-in user could own,
-/// whatever its path names, so its id gets a namespace of its own. A gateway
-/// that checks no tokens has only signed-out users and keeps the id the path
-/// gives
+/// Prefix for a signed-out socket whose path names a signed-in-shaped id on
+/// a gateway that checks no tokens
+const LOCAL_PREFIX: &str = "local-";
+
+/// The user a signed-out socket's turns run as. It never acts as an id a
+/// signed-in user could own, whatever its path names: where tokens are
+/// checked its id gets a namespace of its own, and elsewhere a UUID path id
+/// (the shape of a signed-in user's) does too. Otherwise `web-<n>` runs as
+/// `web-user-<n>` and any other id as itself
 pub(crate) fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> String {
     if checks_tokens {
         return format!("{SIGNED_OUT_PREFIX}{session_id}");
+    }
+    if !is_local_user(session_id) {
+        return format!("{LOCAL_PREFIX}{session_id}");
     }
     session_id.strip_prefix("web-").map_or_else(
         || session_id.to_string(),
@@ -142,11 +150,12 @@ pub(crate) fn signed_out_user_id(checks_tokens: bool, session_id: &str) -> Strin
     )
 }
 
-/// What a signed-out socket registers for pushes and reports as under:
-/// its namespaced user id where tokens are checked, otherwise its path id
+/// What a signed-out socket registers for pushes and reports as under: its
+/// path id, or its namespaced user id wherever [`signed_out_user_id`] gives
+/// it one
 fn signed_out_key(checks_tokens: bool, session_id: &str) -> String {
-    if checks_tokens {
-        signed_out_user_id(true, session_id)
+    if checks_tokens || !is_local_user(session_id) {
+        signed_out_user_id(checks_tokens, session_id)
     } else {
         session_id.to_string()
     }

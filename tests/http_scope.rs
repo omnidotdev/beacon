@@ -168,6 +168,8 @@ enum Checks {
     Tokens,
     /// The operator API key only (self-hosted)
     ApiKey,
+    /// Gatekeeper tokens and the operator API key (self-hosted)
+    TokensAndApiKey,
     /// A cloud gateway: tokens and the operator key
     Cloud,
 }
@@ -181,13 +183,17 @@ struct Gateway {
 async fn gateway(checks: Checks) -> Gateway {
     let db = setup_test_db().await;
     let issuer = match checks {
-        Checks::Tokens | Checks::Cloud => Some(identity_service().await),
+        Checks::Tokens | Checks::TokensAndApiKey | Checks::Cloud => Some(identity_service().await),
         Checks::Nothing | Checks::ApiKey => None,
     };
     let jwt_cache = issuer
         .clone()
         .map(|issuer| Arc::new(beacon_gateway::api::jwt::JwksCache::new(issuer)));
-    let api_key = matches!(checks, Checks::ApiKey | Checks::Cloud).then_some(API_KEY);
+    let api_key = matches!(
+        checks,
+        Checks::ApiKey | Checks::TokensAndApiKey | Checks::Cloud
+    )
+    .then_some(API_KEY);
     let state = build_state(
         db.clone(),
         jwt_cache,
@@ -286,6 +292,39 @@ impl Gateway {
                 .unwrap();
         chats.sort();
         chats
+    }
+
+    /// Give `user` a `ws_push` session (scheduled results) with a memory
+    /// from it, and no web chat: a signed-in user whose chats are gone
+    async fn seed_push_only(&self, user: &str) {
+        create_test_user(&self.db, user).await;
+        let push = create_test_session(&self.db, user, "ws_push", user, "orin").await;
+        let memory = Memory::new(
+            user.to_string(),
+            MemoryCategory::Fact,
+            format!("{user} pushed fact"),
+        )
+        .with_source(push.id, "ws_push".to_string());
+        MemoryRepo::new(self.db.clone()).add(&memory).await.unwrap();
+    }
+
+    /// The users with a `ws_push` session left
+    async fn push_users(&self) -> Vec<String> {
+        let mut users: Vec<String> =
+            sqlx::query_scalar("SELECT user_id FROM sessions WHERE channel = 'ws_push'")
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap();
+        users.sort();
+        users
+    }
+
+    async fn memory_count(&self, user: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE user_id = $1")
+            .bind(user.to_string())
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
     }
 
     async fn memory_id(&self, user: &str) -> String {
@@ -409,6 +448,52 @@ async fn api_key_gateway_conversation_deletes_need_the_key_and_stay_local() {
         StatusCode::OK
     );
     assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+}
+
+/// A signed-in user is told by their id, never by whether a web chat of
+/// theirs is left
+const CAROL: &str = "3d2e1f0a-9b8c-4d7e-8f6a-5b4c3d2e1f00";
+
+#[tokio::test]
+async fn operator_clear_keeps_a_signed_in_users_push_only_history() {
+    let gateway = gateway(Checks::TokensAndApiKey).await;
+    gateway.seed_push_only(CAROL).await;
+    gateway.seed_push_only("web-user-2").await;
+
+    assert_eq!(
+        gateway
+            .send(As::Operator, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::OK
+    );
+    // The local chat and push session go; Carol's push session and memory stay
+    assert_eq!(gateway.chats().await, chats(&ALL[..3]));
+    assert_eq!(gateway.push_users().await, [CAROL]);
+    assert_eq!(gateway.memory_count(CAROL).await, 1);
+    assert_eq!(gateway.memory_count("web-user-2").await, 0);
+}
+
+#[tokio::test]
+async fn a_local_gateway_never_reaches_a_former_signed_in_user() {
+    let gateway = gateway(Checks::Nothing).await;
+    gateway.seed_push_only(CAROL).await;
+
+    check_memories(
+        &gateway,
+        As::Nobody,
+        CAROL,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(
+        gateway
+            .send(As::Nobody, "DELETE", "/api/conversations", None)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(gateway.push_users().await, [CAROL]);
+    assert_eq!(gateway.memory_count(CAROL).await, 1);
 }
 
 #[tokio::test]

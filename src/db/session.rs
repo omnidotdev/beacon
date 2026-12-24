@@ -453,65 +453,55 @@ impl SessionRepo {
              AND (($2 = '' AND channel IN ('web', 'ws_push')) \
                   OR (channel = 'web' AND channel_id = $2))";
         let channel = channel_id.unwrap_or_default();
-        self.delete_conversations(
-            scope,
-            &[user_id, channel],
-            Some(user_id),
-            channel.is_empty(),
-        )
-        .await
+        self.delete_conversations(scope, &[user_id, channel], &[user_id], channel.is_empty())
+            .await
     }
 
-    /// Delete every app conversation of a self-hosted gateway's local person:
-    /// the web chats signed-out sockets own (their user taken from the
-    /// chat's id, namespaced when the gateway `checks_tokens`), and the
-    /// `ws_push` sessions of users who never signed in. A chat a signed-in
-    /// user owns is never one of them, so this never reaches everyone
+    /// Delete every app conversation of a self-hosted gateway's local
+    /// people: the web chats and `ws_push` sessions of every user
+    /// [`is_local_user`] counts as local. A signed-in user's are never among
+    /// them, so this never reaches everyone
     ///
     /// Returns the number of conversations deleted
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn delete_local_web_conversations(&self, checks_tokens: bool) -> Result<u64> {
-        let scope = format!(
-            "SELECT s.id FROM sessions s \
-             WHERE (s.channel = 'web' AND s.user_id = {}) \
-                OR (s.channel = 'ws_push' AND s.user_id = s.channel_id \
-                    AND s.user_id NOT IN ({}))",
-            local_owner("s.channel_id", checks_tokens),
-            signed_in_users(checks_tokens)
-        );
-        self.delete_conversations(&scope, &[], None, true).await
-    }
-
-    /// Whether `user_id` owns a web chat as a signed-in user: one whose user
-    /// is not the one a signed-out socket on that chat would run as on a
-    /// gateway that does (or does not) `checks_tokens`
-    ///
-    /// # Errors
-    ///
-    /// Returns error if database operation fails
-    pub async fn is_signed_in_user(&self, user_id: &str, checks_tokens: bool) -> Result<bool> {
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM ({}) signed_in WHERE user_id = $1",
-            signed_in_users(checks_tokens)
-        )))
-        .bind(user_id.to_string())
-        .fetch_one(self.pool.pool())
+    pub async fn delete_local_web_conversations(&self) -> Result<u64> {
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT user_id FROM sessions WHERE channel IN ('web', 'ws_push') \
+             UNION SELECT user_id FROM memories WHERE source_channel IN ('web', 'ws_push')",
+        )
+        .fetch_all(self.pool.pool())
         .await?;
-        Ok(count > 0)
+        let local: Vec<&str> = owners
+            .iter()
+            .map(String::as_str)
+            .filter(|user| is_local_user(user))
+            .collect();
+
+        let mut deleted = 0;
+        for batch in local.chunks(ID_BATCH) {
+            let scope = format!(
+                "SELECT id FROM sessions WHERE channel IN ('web', 'ws_push') \
+                 AND user_id IN ({})",
+                placeholders(batch.len())
+            );
+            deleted += self
+                .delete_conversations(&scope, batch, batch, true)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     /// Delete the sessions `scope` selects with everything kept from them,
-    /// then sweep the app memories no session holds of `user_id`, or of the
-    /// users of the sessions deleted when none is given. `all` also sweeps
-    /// the ones stored without a session (clear all)
+    /// then sweep the app memories no session holds of `users`. `all` also
+    /// sweeps the ones stored without a session (clear all)
     async fn delete_conversations(
         &self,
         scope: &str,
         binds: &[&str],
-        user_id: Option<&str>,
+        users: &[&str],
         all: bool,
     ) -> Result<u64> {
         let mut tx = self.pool.pool().begin().await?;
@@ -520,22 +510,10 @@ impl SessionRepo {
         // selecting again: a chat started meanwhile is not one of them, so
         // its messages are never left pointing at a deleted session
         let sessions = lock_sessions(&mut tx, self.pool.backend(), scope, binds).await?;
-        let mut users: Vec<String> = user_id.map(str::to_string).into_iter().collect();
         let mut deleted = 0;
         for batch in sessions.chunks(ID_BATCH) {
             let ids: Vec<&str> = batch.iter().map(String::as_str).collect();
             let list = placeholders(ids.len());
-            if user_id.is_none() {
-                let owners: Vec<String> = bind_all_scalar(
-                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                        "SELECT DISTINCT user_id FROM sessions WHERE id IN ({list})"
-                    ))),
-                    &ids,
-                )
-                .fetch_all(&mut *tx)
-                .await?;
-                users.extend(owners);
-            }
             for statement in [
                 format!("DELETE FROM messages WHERE session_id IN ({list})"),
                 format!("DELETE FROM usage_records WHERE session_id IN ({list})"),
@@ -556,8 +534,6 @@ impl SessionRepo {
             .await?
             .rows_affected();
         }
-        users.sort();
-        users.dedup();
 
         // Memories with no session to delete them with: their session is
         // gone (pruned, or a turn that finished after its chat was deleted),
@@ -568,7 +544,7 @@ impl SessionRepo {
         } else {
             ""
         };
-        for user in &users {
+        for user in users {
             MemoryRepo::delete_where(
                 &mut tx,
                 &format!(
@@ -576,7 +552,7 @@ impl SessionRepo {
                      AND ({unsourced}(source_session_id <> '' \
                           AND source_session_id NOT IN (SELECT id FROM sessions)))"
                 ),
-                &[user.as_str()],
+                &[user],
             )
             .await?;
         }
@@ -715,29 +691,17 @@ pub struct Pruned {
     pub memories: usize,
 }
 
+/// Whether `user_id` is a local person's rather than a signed-in user's
+///
+/// Gatekeeper ids are UUIDs, so a signed-in user's id is exactly one shaped
+/// like a hyphenated UUID; signed-out (`anon-`, `web-user-`, `local-`) and
+/// other ids are local. The one check every local scope uses
+#[must_use]
+pub const fn is_local_user(user_id: &str) -> bool {
+    user_id.len() != 36 || uuid::Uuid::try_parse(user_id).is_err()
+}
+
 /// How many ids one statement lists, within every backend's placeholder limit
-/// The user a signed-out socket on the web chat `channel_id` (a column)
-/// runs as: `anon-<id>` on a gateway that `checks_tokens`, otherwise
-/// `web-<n>` runs as `web-user-<n>` and any other id as itself. Kept in step
-/// with `api::websocket::signed_out_user_id`
-fn local_owner(channel_id: &str, checks_tokens: bool) -> String {
-    if checks_tokens {
-        return format!("('anon-' || {channel_id})");
-    }
-    format!(
-        "(CASE WHEN {channel_id} LIKE 'web-%' THEN 'web-user-' || substr({channel_id}, 5) \
-         ELSE {channel_id} END)"
-    )
-}
-
-/// The users that own a web chat as signed-in users
-fn signed_in_users(checks_tokens: bool) -> String {
-    format!(
-        "SELECT w.user_id FROM sessions w WHERE w.channel = 'web' AND w.user_id <> {}",
-        local_owner("w.channel_id", checks_tokens)
-    )
-}
-
 pub(super) const ID_BATCH: usize = 500;
 
 /// `$1, $2, ..., $n`
@@ -749,17 +713,6 @@ pub(super) fn placeholders(n: usize) -> String {
 }
 
 /// Bind every id to `query`, in order
-fn bind_all_scalar<'q, O>(
-    mut query: sqlx::query::QueryScalar<'q, sqlx::Any, O, sqlx::any::AnyArguments>,
-    ids: &[&str],
-) -> sqlx::query::QueryScalar<'q, sqlx::Any, O, sqlx::any::AnyArguments> {
-    for id in ids {
-        query = query.bind((*id).to_string());
-    }
-    query
-}
-
-/// Bind every id in `ids` to `query`, in order
 fn bind_all<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
     ids: &[&str],
@@ -805,6 +758,23 @@ fn parse_datetime(s: &str) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use crate::db::init_memory;
+
+    #[test]
+    fn only_a_uuid_is_a_signed_in_users_id() {
+        assert!(!is_local_user("95624051-4a7d-45ad-bfbe-56110878be91"));
+        for local in [
+            "anon-95624051-4a7d-45ad-bfbe-56110878be91",
+            "local-95624051-4a7d-45ad-bfbe-56110878be91",
+            "web-user-1",
+            "web-1",
+            "95624051",
+            "956240514a7d45adbfbe56110878be91",
+            "{95624051-4a7d-45ad-bfbe-56110878be91}",
+            "",
+        ] {
+            assert!(is_local_user(local), "{local}");
+        }
+    }
 
     async fn setup() -> SessionRepo {
         let pool = init_memory().await.unwrap();

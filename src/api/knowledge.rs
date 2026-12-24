@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ApiState, auth::require_api_key};
+use super::{ApiState, auth::require_operator_key};
 use crate::knowledge::{KnowledgePackResolver, select_knowledge};
 use crate::persona::{KnowledgeChunk, KnowledgePackRef};
 use crate::skills::ManifoldClient;
@@ -345,7 +345,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/chunks", get(preview_chunks))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_api_key,
+            require_operator_key,
         ))
         .with_state(state)
 }

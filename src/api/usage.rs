@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use axum::{Json, Router, extract::Query, extract::State, routing::get};
+use axum::{Json, Router, extract::Query, extract::State, middleware, routing::get};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::ApiState;
+use super::{ApiState, auth::require_operator_key};
 
 /// Query parameters for usage endpoint
 #[derive(Debug, Deserialize)]
@@ -42,6 +42,11 @@ pub struct UsageRecordResponse {
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/usage", get(get_usage))
+        // Only the usage route: this router is nested at `/api` itself
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_operator_key,
+        ))
         .with_state(state)
 }
 
