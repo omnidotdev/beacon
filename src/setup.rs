@@ -210,6 +210,8 @@ pub fn run_setup() -> anyhow::Result<()> {
         llm: LlmFileConfig {
             model: Some(model),
             provider: Some(provider_name),
+            // Keep a model server the user already set up
+            base_url: existing.llm.base_url.clone(),
         },
         voice,
         api_keys,
@@ -280,6 +282,9 @@ fn serialize_config(config: &BeaconConfigFile) -> String {
         }
         if let Some(ref provider) = config.llm.provider {
             let _ = writeln!(out, "provider = \"{provider}\"");
+        }
+        if let Some(ref base_url) = config.llm.base_url {
+            let _ = writeln!(out, "base_url = \"{base_url}\"");
         }
         out.push('\n');
     }
@@ -802,6 +807,7 @@ mod tests {
             llm: LlmFileConfig {
                 model: Some("anthropic/claude-sonnet-5-5".to_string()),
                 provider: Some("anthropic".to_string()),
+                base_url: Some("http://127.0.0.1:8080/v1".to_string()),
             },
             voice: VoiceFileConfig {
                 enabled: Some(true),
@@ -835,6 +841,7 @@ mod tests {
         // Verify all sections present
         assert!(toml.contains("persona = \"orin\""));
         assert!(toml.contains("[llm]"));
+        assert!(toml.contains("base_url = \"http://127.0.0.1:8080/v1\""));
         assert!(toml.contains("[voice]"));
         assert!(toml.contains("[api_keys]"));
         assert!(toml.contains("[channels.discord]"));

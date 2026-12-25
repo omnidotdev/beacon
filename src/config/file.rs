@@ -148,6 +148,11 @@ pub struct LlmFileConfig {
 
     /// Preferred provider ("anthropic", "openai", "openrouter")
     pub provider: Option<String>,
+
+    /// Base URL of an OpenAI-compatible model server you run yourself (e.g.
+    /// `http://127.0.0.1:8080/v1`). Its models are addressed as
+    /// `local/<model>`, and no API key is sent
+    pub base_url: Option<String>,
 }
 
 /// Voice processing configuration
