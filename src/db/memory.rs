@@ -102,8 +102,42 @@ fn mmr_rerank(candidates: Vec<MmrCandidate>, limit: usize, lambda: f64) -> Vec<M
     selected.into_iter().map(|(m, _)| m).collect()
 }
 
+/// A memory the sync API does not have as it is here: never synced, or
+/// changed since the `updated_at` it was last synced at
+const UNSYNCED: &str = "(synced_updated_at IS NULL OR synced_updated_at <> updated_at)";
+
+/// The opposite of [`UNSYNCED`]: the sync API has the memory as it is here
+const UNSYNCED_NOT: &str = "(synced_updated_at IS NOT NULL AND synced_updated_at = updated_at)";
+
+/// A local write's `updated_at`: RFC 3339 to the microsecond, so two writes
+/// in the same second differ, and the sync marks tell them apart
+fn write_stamp() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// The `SET` list that leaves a tombstone none of its memory's content
+const TOMBSTONE_CLEARED: &str = "content = '', tags = '[]', content_hash = NULL, \
+     embedding = NULL, source_session_id = NULL, source_channel = NULL";
+
 /// Column list for all memory SELECT queries
 const MEMORY_COLUMNS: &str = "id, user_id, category, content, tags, pinned, access_count, created_at, accessed_at, embedding, source_session_id, source_channel, content_hash, origin_device_id, updated_at, deleted_at, synced_at, cloud_id";
+
+/// `memories` with each content once, keeping the first that has it. Sync
+/// never merges memories, so devices that learned the same fact each keep
+/// their own memory of it; whatever reads memories shows it once
+fn dedupe_by_content(memories: Vec<Memory>) -> Vec<Memory> {
+    let mut seen = std::collections::HashSet::new();
+    memories
+        .into_iter()
+        .filter(|memory| {
+            let key = memory
+                .content_hash
+                .clone()
+                .unwrap_or_else(|| Memory::compute_content_hash(&memory.content));
+            seen.insert(key)
+        })
+        .collect()
+}
 
 /// Memories from fetched rows, skipping any row that fails to decode
 fn memories_from_rows(rows: &[AnyRow]) -> Vec<Memory> {
@@ -316,6 +350,15 @@ pub struct MemoryRepo {
     pool: DbPool,
 }
 
+/// A delete of a deleted account's memory, waiting for a push
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDelete {
+    /// The memory's id, which the sync API knows it by
+    pub memory_id: String,
+    /// When it was deleted
+    pub deleted_at: String,
+}
+
 impl MemoryRepo {
     /// Create a new memory repository
     #[must_use]
@@ -364,6 +407,14 @@ impl MemoryRepo {
     /// `memories`, its placeholders bound in order from `binds`), then
     /// exactly their vectors, returning how many were deleted
     ///
+    /// A memory that sync never sent anywhere is removed outright. One the
+    /// sync API may hold a copy of (pushed, pulled, or in a push still out)
+    /// becomes a tombstone instead: marked unsynced, so the next push tells
+    /// the sync API to delete its copy, and a later pull cannot bring it
+    /// back. A tombstone keeps only its id, cloud id, delete time, and sync
+    /// fields: its content, tags, hash, source, and embedding go at once.
+    /// Each memory is deleted by its own id, here and at the sync API
+    ///
     /// # Errors
     ///
     /// Returns error if database operation fails
@@ -372,12 +423,77 @@ impl MemoryRepo {
         condition: &str,
         binds: &[&str],
     ) -> Result<usize> {
+        let removed = format!(
+            "DELETE FROM memories WHERE ({condition}) AND deleted_at IS NULL \
+             AND synced_at IS NULL AND synced_updated_at IS NULL AND cloud_id IS NULL \
+             AND push_attempted_at IS NULL RETURNING id"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(removed));
+        for bind in binds {
+            query = query.bind((*bind).to_string());
+        }
+        let mut ids = query.fetch_all(&mut **tx).await?;
+
+        // The placeholders after the condition's own, so `binds` keep theirs
+        let now = format!("${}", binds.len() + 1);
+        let tombstoned = format!(
+            "UPDATE memories SET deleted_at = {now}, updated_at = {now}, \
+             {TOMBSTONE_CLEARED} WHERE ({condition}) AND deleted_at IS NULL RETURNING id"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(tombstoned));
+        for bind in binds {
+            query = query.bind((*bind).to_string());
+        }
+        ids.extend(query.bind(write_stamp()).fetch_all(&mut **tx).await?);
+        Self::delete_vectors(tx, &ids).await?;
+        Ok(ids.len())
+    }
+
+    /// Remove the memories matching `condition` outright, tombstones
+    /// included, then exactly their vectors, returning how many were
+    /// removed. For deleting an account, whose rows nothing may keep
+    /// pointing at
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub(crate) async fn purge_where(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        condition: &str,
+        binds: &[&str],
+    ) -> Result<usize> {
+        // The sync API may hold copies of some: their deletes wait, apart
+        // from the account, for the next push
+        let outbox = format!(
+            "INSERT INTO memory_sync_deletes (memory_id, user_id, deleted_at) \
+             SELECT id, user_id, COALESCE(deleted_at, ${}) FROM memories \
+             WHERE ({condition}) AND (synced_at IS NOT NULL OR synced_updated_at IS NOT NULL \
+             OR cloud_id IS NOT NULL OR push_attempted_at IS NOT NULL) \
+             AND NOT (deleted_at IS NOT NULL AND {UNSYNCED_NOT}) \
+             ON CONFLICT (memory_id) DO NOTHING",
+            binds.len() + 1
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(outbox));
+        for bind in binds {
+            query = query.bind((*bind).to_string());
+        }
+        query.bind(write_stamp()).execute(&mut **tx).await?;
+
         let sql = format!("DELETE FROM memories WHERE {condition} RETURNING id");
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
         for bind in binds {
             query = query.bind((*bind).to_string());
         }
         let ids = query.fetch_all(&mut **tx).await?;
+        Self::delete_vectors(tx, &ids).await?;
+        Ok(ids.len())
+    }
+
+    /// Delete the vectors of exactly the given memories
+    async fn delete_vectors(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        ids: &[String],
+    ) -> Result<()> {
         // One statement per batch, within every backend's placeholder limit
         for batch in ids.chunks(super::session::ID_BATCH) {
             let sql = format!(
@@ -390,7 +506,7 @@ impl MemoryRepo {
             }
             query.execute(&mut **tx).await?;
         }
-        Ok(ids.len())
+        Ok(())
     }
 
     /// Insert a memory row (and its vector) inside a transaction. With
@@ -491,7 +607,30 @@ impl MemoryRepo {
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn get_without_access_update(&self, id: &str) -> Result<Option<Memory>> {
+    pub async fn get_without_access_update(
+        &self,
+        user_id: &str,
+        id: &str,
+    ) -> Result<Option<Memory>> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1 AND user_id = $2"
+        )))
+        .bind(id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(self.pool.pool())
+        .await?
+        .as_ref()
+        .map(|row| row_to_memory_row(row).map(MemoryRow::into_memory))
+        .transpose()
+    }
+
+    /// Get any user's memory by id, tombstones included, without counting
+    /// an access. For callers that check its owner themselves
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn get_any_without_access_update(&self, id: &str) -> Result<Option<Memory>> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = $1"
         )))
@@ -534,7 +673,7 @@ impl MemoryRepo {
             .await?
         };
 
-        Ok(memories_from_rows(&rows))
+        Ok(dedupe_by_content(memories_from_rows(&rows)))
     }
 
     /// Search memories by content (simple substring match)
@@ -556,7 +695,7 @@ impl MemoryRepo {
         .fetch_all(self.pool.pool())
         .await?;
 
-        Ok(memories_from_rows(&rows))
+        Ok(dedupe_by_content(memories_from_rows(&rows)))
     }
 
     /// Get memories for context injection (pinned + recent, up to `max_items`)
@@ -565,8 +704,9 @@ impl MemoryRepo {
     ///
     /// Returns error if database operation fails
     pub async fn get_context(&self, user_id: &str, max_items: usize) -> Result<Vec<Memory>> {
+        // Over-fetched, so copies of one memory do not leave it short
         #[allow(clippy::cast_possible_wrap)]
-        let limit = max_items as i64;
+        let limit = max_items.saturating_mul(3) as i64;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories
              WHERE user_id = $1 AND deleted_at IS NULL
@@ -577,7 +717,9 @@ impl MemoryRepo {
         .fetch_all(self.pool.pool())
         .await?;
 
-        Ok(memories_from_rows(&rows))
+        let mut memories = dedupe_by_content(memories_from_rows(&rows));
+        memories.truncate(max_items);
+        Ok(memories)
     }
 
     /// Search memories by vector similarity with temporal decay and MMR diversity re-ranking.
@@ -642,7 +784,7 @@ impl MemoryRepo {
         });
 
         let now = Utc::now();
-        let candidates: Vec<MmrCandidate> = rows
+        let mut candidates: Vec<MmrCandidate> = rows
             .map(|(row, distance)| {
                 let memory = row.into_memory();
                 let decay = temporal_decay_factor(&memory.accessed_at, &now);
@@ -654,6 +796,18 @@ impl MemoryRepo {
                 MmrCandidate { memory, score }
             })
             .collect();
+        // Copies of one memory count once, as their best match
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|candidate| {
+            seen.insert(
+                candidate
+                    .memory
+                    .content_hash
+                    .clone()
+                    .unwrap_or_else(|| Memory::compute_content_hash(&candidate.memory.content)),
+            )
+        });
 
         Ok(mmr_rerank(candidates, limit, 0.7))
     }
@@ -742,58 +896,120 @@ impl MemoryRepo {
             }
         }
 
-        // Truncate to limit
+        // Copies of one memory, found once by each search, count once
+        let mut results = dedupe_by_content(results);
         results.truncate(limit);
         Ok(results)
     }
 
-    /// Soft-delete a memory (sets `deleted_at` tombstone)
+    /// Delete a memory the user chose to delete, and every other live copy
+    /// of it the user has (the same content, learned on other devices or in
+    /// other chats), each by its own id and as a tombstone when memory sync
+    /// already sent it (see [`Self::delete_where`]). Clearing a chat deletes
+    /// only that chat's memories instead
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
     pub async fn delete(&self, id: &str) -> Result<bool> {
-        let mut tx = self.pool.pool().begin().await?;
-
-        // Delete from vector table (no longer needed for search)
-        sqlx::query("DELETE FROM memories_vec WHERE memory_id = $1")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-
-        // Soft-delete: set tombstone instead of removing the row
-        let now = super::now();
-        let deleted = sqlx::query(
-            "UPDATE memories SET deleted_at = $1, updated_at = $1 WHERE id = $2 AND deleted_at IS NULL",
-        )
-        .bind(now)
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
-        tx.commit().await?;
-        Ok(deleted > 0)
+        self.delete_copies(id, None).await
     }
 
-    /// Hard-delete memories with tombstones older than the given cutoff
+    /// [`Self::delete`], for `user_id` only: a memory of another user's is
+    /// not found, and nothing of theirs is touched. For callers acting as a
+    /// user, such as the memory tools
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn purge_tombstones(&self, cutoff_days: u32) -> Result<usize> {
-        let cutoff =
-            super::format_timestamp(Utc::now() - chrono::Duration::days(i64::from(cutoff_days)));
+    pub async fn delete_for(&self, user_id: &str, id: &str) -> Result<bool> {
+        self.delete_copies(id, Some(user_id)).await
+    }
 
-        let deleted =
-            sqlx::query("DELETE FROM memories WHERE deleted_at IS NOT NULL AND deleted_at < $1")
-                .bind(cutoff)
-                .execute(self.pool.pool())
+    /// Delete memory `id` (of `user_id`, when given) and every live copy of
+    /// it its user has
+    async fn delete_copies(&self, id: &str, user_id: Option<&str>) -> Result<bool> {
+        let mut tx = self.pool.pool().begin().await?;
+        // The lookup is a write that changes nothing, so the transaction
+        // takes the write lock first: a read first would make SQLite fail
+        // the later writes with "database is locked" when another
+        // connection writes in between, instead of waiting its turn
+        let target = sqlx::query(
+            "UPDATE memories SET content_hash = content_hash \
+             WHERE id = $1 AND deleted_at IS NULL AND user_id = COALESCE($2, user_id) \
+             RETURNING user_id, content_hash",
+        )
+        .bind(id.to_string())
+        .bind(user_id.map(str::to_string))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = target else {
+            return Ok(false);
+        };
+        let owner: String = row.try_get(0)?;
+        let hash: Option<String> = row.try_get(1)?;
+        let deleted = match hash {
+            Some(hash) => {
+                Self::delete_where(
+                    &mut tx,
+                    "user_id = $1 AND (id = $2 OR content_hash = $3)",
+                    &[&owner, id, &hash],
+                )
                 .await?
-                .rows_affected();
+            }
+            None => Self::delete_where(&mut tx, "user_id = $1 AND id = $2", &[&owner, id]).await?,
+        };
+        tx.commit().await?;
+        Ok(deleted > 0)
+    }
+
+    /// Remove tombstones for good: pushed ones (the sync API has the
+    /// delete) once deleted more than `pushed_days` ago, and any other once
+    /// deleted more than `max_days` ago, so a gateway whose sync is off or
+    /// failing does not keep them forever. Returns how many went
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn purge_tombstones(&self, pushed_days: u32, max_days: Option<u32>) -> Result<usize> {
+        let before = |days: u32| {
+            super::format_timestamp(Utc::now() - chrono::Duration::days(i64::from(days)))
+        };
+        let deleted_on = "substr(replace(deleted_at, 'T', ' '), 1, 19)";
+        let mut deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM memories WHERE deleted_at IS NOT NULL AND {UNSYNCED_NOT} \
+             AND {deleted_on} < $1"
+        )))
+        .bind(before(pushed_days))
+        .execute(self.pool.pool())
+        .await?
+        .rows_affected();
+        // Unpushed ones too, and account deletes never sent, only with sync
+        // off: with sync on, the sync API still needs every one of them
+        if let Some(max_days) = max_days {
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM memories WHERE deleted_at IS NOT NULL AND {deleted_on} < $1"
+            )))
+            .bind(before(max_days))
+            .execute(self.pool.pool())
+            .await?
+            .rows_affected();
+            deleted += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM memory_sync_deletes WHERE {deleted_on} < $1"
+            )))
+            .bind(before(max_days))
+            .execute(self.pool.pool())
+            .await?
+            .rows_affected();
+        }
 
         if deleted > 0 {
-            tracing::info!(count = deleted, cutoff_days, "purged memory tombstones");
+            tracing::info!(
+                count = deleted,
+                pushed_days,
+                max_days,
+                "purged memory tombstones"
+            );
         }
 
         Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
@@ -848,12 +1064,12 @@ impl MemoryRepo {
                 content_hash = COALESCE($2, content_hash),
                 pinned = COALESCE($3, pinned),
                 updated_at = $4
-             WHERE id = $5",
+             WHERE id = $5 AND deleted_at IS NULL",
         )
         .bind(content.map(str::to_string))
         .bind(content.map(Memory::compute_content_hash))
         .bind(pinned.map(i64::from))
-        .bind(super::now())
+        .bind(write_stamp())
         .bind(id.to_string())
         .execute(self.pool.pool())
         .await?
@@ -862,143 +1078,337 @@ impl MemoryRepo {
         Ok(rows_affected > 0)
     }
 
-    /// Query memories that need syncing (`updated_at` > `synced_at` or never synced)
+    /// `user_id`'s memories that need syncing: never synced, or changed
+    /// since their last sync
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn unsynced(&self) -> Result<Vec<Memory>> {
+    pub async fn unsynced_for(&self, user_id: &str) -> Result<Vec<Memory>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories
-             WHERE synced_at IS NULL OR updated_at > synced_at
+             WHERE user_id = $1 AND {UNSYNCED}
              ORDER BY updated_at ASC"
         )))
+        .bind(user_id.to_string())
         .fetch_all(self.pool.pool())
         .await?;
 
         Ok(memories_from_rows(&rows))
     }
 
-    /// Mark memories as synced
+    /// Take `user_id`'s unsynced memories for a push: read and marked
+    /// `push_attempted_at` in one statement, so a delete from the moment
+    /// they are read leaves a tombstone (and goes out with the next push)
+    /// instead of removing a row the sync API is about to get
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn mark_synced(&self, ids: &[&str]) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
+    pub async fn claim_unsynced(&self, user_id: &str) -> Result<Vec<Memory>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE memories SET push_attempted_at = $1
+             WHERE user_id = $2 AND {UNSYNCED}
+             RETURNING {MEMORY_COLUMNS}"
+        )))
+        .bind(super::now())
+        .bind(user_id.to_string())
+        .fetch_all(self.pool.pool())
+        .await?;
+
+        let mut claimed = memories_from_rows(&rows);
+        claimed.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        Ok(claimed)
+    }
+
+    /// Mark the pushed `sent` memories as synced at the `updated_at` they
+    /// were sent with, each only if it is still exactly as it was sent: one
+    /// edited or deleted while the push was out stays unsynced, so the next
+    /// push sends the change. The sync API keeps each memory under its own
+    /// id, so there is nothing else to record
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn mark_synced(&self, sent: &[Memory]) -> Result<()> {
+        let now = super::now();
+        let mut tx = self.pool.pool().begin().await?;
+        for memory in sent {
+            sqlx::query(
+                "UPDATE memories SET synced_at = $1, synced_updated_at = updated_at \
+                 WHERE id = $2 AND user_id = $3 AND updated_at = $4 \
+                 AND deleted_at IS NOT DISTINCT FROM $5",
+            )
+            .bind(now.clone())
+            .bind(memory.id.clone())
+            .bind(memory.user_id.clone())
+            .bind(memory.updated_at.clone())
+            .bind(memory.deleted_at.clone())
+            .execute(&mut *tx)
+            .await?;
         }
-
-        let placeholders: Vec<String> = (2..=ids.len() + 1).map(|i| format!("${i}")).collect();
-        let sql = format!(
-            "UPDATE memories SET synced_at = $1 WHERE id IN ({})",
-            placeholders.join(", ")
-        );
-
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(super::now());
-        for id in ids {
-            query = query.bind((*id).to_string());
-        }
-        query.execute(self.pool.pool()).await?;
-
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Set the `cloud_id` for a memory after successful push
+    /// Deletes of `user_id`'s deleted account still to push to the sync API
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
-    pub async fn set_cloud_id(&self, id: &str, cloud_id: &str) -> Result<bool> {
-        let updated = sqlx::query("UPDATE memories SET cloud_id = $1 WHERE id = $2")
-            .bind(cloud_id.to_string())
-            .bind(id.to_string())
-            .execute(self.pool.pool())
-            .await?
-            .rows_affected();
-
-        Ok(updated > 0)
+    pub async fn account_deletes(&self, user_id: &str) -> Result<Vec<AccountDelete>> {
+        let rows = sqlx::query(
+            "SELECT memory_id, deleted_at FROM memory_sync_deletes \
+             WHERE user_id = $1 ORDER BY memory_id",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(self.pool.pool())
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AccountDelete {
+                    memory_id: row.try_get(0)?,
+                    deleted_at: row.try_get(1)?,
+                })
+            })
+            .collect()
     }
 
-    /// Upsert a memory from a remote sync (used during pull)
+    /// Whether memory `memory_id` is a deleted account's, its delete still
+    /// to push
     ///
-    /// Uses `content_hash` for dedup: if a memory with the same `user_id` and
-    /// `content_hash` exists, apply LWW merge. Otherwise insert as new.
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn is_account_delete(&self, memory_id: &str) -> Result<bool> {
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM memory_sync_deletes WHERE memory_id = $1")
+                .bind(memory_id.to_string())
+                .fetch_optional(self.pool.pool())
+                .await?;
+        Ok(found.is_some())
+    }
+
+    /// The device id memory sync runs as: the one stored by an earlier
+    /// start, else `generated`, stored for the next start
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn sync_device_id(&self, generated: &str) -> Result<String> {
+        sqlx::query(
+            "INSERT INTO memory_sync_state (key, value) VALUES ('device_id', $1) \
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(generated.to_string())
+        .execute(self.pool.pool())
+        .await?;
+        Ok(
+            sqlx::query_scalar("SELECT value FROM memory_sync_state WHERE key = 'device_id'")
+                .fetch_one(self.pool.pool())
+                .await?,
+        )
+    }
+
+    /// Forget account deletes the sync API now has
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn clear_account_deletes(&self, memory_ids: &[String]) -> Result<()> {
+        for batch in memory_ids.chunks(super::session::ID_BATCH) {
+            let sql = format!(
+                "DELETE FROM memory_sync_deletes WHERE memory_id IN ({})",
+                super::session::placeholders(batch.len())
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in batch {
+                query = query.bind(id.clone());
+            }
+            query.execute(self.pool.pool()).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a live memory that the sync API says was deleted elsewhere:
+    /// a tombstone without content, its vector gone, and marked synced since
+    /// the delete came from the sync API. Returns whether it was live
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn apply_remote_delete(
+        &self,
+        user_id: &str,
+        id: &str,
+        deleted_at: &str,
+    ) -> Result<bool> {
+        let mut tx = self.pool.pool().begin().await?;
+        // Already deleted at the sync API: nothing to push back
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE memories SET deleted_at = $1, synced_at = $2, synced_updated_at = updated_at, \
+             {TOMBSTONE_CLEARED} \
+             WHERE id = $3 AND user_id = $4 AND deleted_at IS NULL"
+        )))
+        .bind(deleted_at.to_string())
+        .bind(super::now())
+        .bind(id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed > 0 {
+            Self::delete_vectors(&mut tx, &[id.to_string()]).await?;
+        }
+        tx.commit().await?;
+        Ok(changed > 0)
+    }
+
+    /// Where memory sync last pulled to for `scope` (one sync API and
+    /// user), or `None` before the first pull
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn pull_cursor(&self, scope: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT cursor FROM memory_sync_cursors WHERE scope = $1")
+                .bind(scope.to_string())
+                .fetch_optional(self.pool.pool())
+                .await?,
+        )
+    }
+
+    /// Record where memory sync pulled to for `scope`
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn set_pull_cursor(&self, scope: &str, cursor: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO memory_sync_cursors (scope, cursor, updated_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (scope) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+        )
+        .bind(scope.to_string())
+        .bind(cursor.to_string())
+        .bind(super::now())
+        .execute(self.pool.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Store a memory pulled from the sync API (it is the sync user's, its id
+    /// the gateway id the API keeps it under)
+    ///
+    /// A memory is only ever its id: a pulled memory updates the local
+    /// memory with the same id, when the pulled one is newer (last writer
+    /// wins), or is stored as new. Never matched by content: two devices
+    /// that learned the same fact keep a memory each, and readers show it
+    /// once. A memory deleted here stays deleted, its delete going out with
+    /// the next push
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
     pub async fn upsert_from_remote(&self, memory: &Memory) -> Result<bool> {
+        // Deletes arrive through [`Self::apply_remote_delete`]; a tombstone is
+        // never stored from a pull, so one cannot replace a live memory here
+        if memory.deleted_at.is_some() {
+            return Ok(false);
+        }
         let tags_json = serde_json::to_string(&memory.tags).unwrap_or_else(|_| "[]".to_string());
         let mut tx = self.pool.pool().begin().await?;
 
-        // Check for existing memory by content_hash (dedup)
-        if let Some(ref content_hash) = memory.content_hash {
-            let existing = sqlx::query(
-                "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
-                 WHERE user_id = $1 AND content_hash = $2",
-            )
-            .bind(memory.user_id.clone())
-            .bind(content_hash.clone())
-            .fetch_optional(&mut *tx)
-            .await?;
+        let existing = sqlx::query(
+            "SELECT COALESCE(updated_at, created_at), access_count, synced_updated_at, \
+                    CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+             FROM memories WHERE id = $1 AND user_id = $2",
+        )
+        .bind(memory.id.clone())
+        .bind(memory.user_id.clone())
+        .fetch_optional(&mut *tx)
+        .await?;
 
-            if let Some(row) = existing {
-                let existing_id: String = row.try_get(0)?;
-                let existing_updated: String = row.try_get(1)?;
-                let existing_count = u32::try_from(row.try_get::<i64, _>(2)?).unwrap_or(0);
-                let merged_count = std::cmp::max(memory.access_count, existing_count);
-
-                // LWW merge: only update if remote is newer
-                if memory.updated_at > existing_updated {
-                    sqlx::query(
-                        r"UPDATE memories SET
-                            content = $1, tags = $2, pinned = $3, access_count = $4,
-                            updated_at = $5, deleted_at = $6, cloud_id = $7, synced_at = $8
-                          WHERE id = $9",
-                    )
-                    .bind(memory.content.clone())
-                    .bind(tags_json)
-                    .bind(i64::from(memory.pinned))
-                    .bind(i64::from(merged_count))
-                    .bind(memory.updated_at.clone())
-                    .bind(memory.deleted_at.clone())
-                    .bind(memory.cloud_id.clone())
-                    .bind(super::now())
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    tx.commit().await?;
-                    return Ok(true);
-                }
-
-                // Remote is older, only merge access_count
-                if merged_count > existing_count {
-                    sqlx::query(
-                        "UPDATE memories SET access_count = $1, synced_at = $2 WHERE id = $3",
-                    )
-                    .bind(i64::from(merged_count))
-                    .bind(super::now())
-                    .bind(existing_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-
-                tx.commit().await?;
+        if let Some(row) = existing {
+            // A deleted memory stays deleted for its id
+            if row.try_get::<i64, _>(3)? != 0 {
                 return Ok(false);
             }
+            let existing_updated: String = row.try_get(0)?;
+            let existing_count = u32::try_from(row.try_get::<i64, _>(1)?).unwrap_or(0);
+            let existing_synced: Option<String> = row.try_get(2)?;
+            let merged_count = std::cmp::max(memory.access_count, existing_count);
+
+            if super::is_later(&memory.updated_at, &existing_updated) {
+                // Only onto the row as it was read: a local edit or delete
+                // since then wins, and goes out with the next push
+                let applied = sqlx::query(
+                    r"UPDATE memories SET
+                        content = $1, tags = $2, pinned = $3, access_count = $4,
+                        updated_at = $5, cloud_id = $6, content_hash = $7,
+                        synced_at = $8, synced_updated_at = $5
+                      WHERE id = $9 AND user_id = $10 AND deleted_at IS NULL
+                        AND COALESCE(updated_at, created_at) = $11
+                        AND synced_updated_at IS NOT DISTINCT FROM $12",
+                )
+                .bind(memory.content.clone())
+                .bind(tags_json)
+                .bind(i64::from(memory.pinned))
+                .bind(i64::from(merged_count))
+                .bind(memory.updated_at.clone())
+                .bind(memory.cloud_id.clone())
+                .bind(Memory::compute_content_hash(&memory.content))
+                .bind(super::now())
+                .bind(memory.id.clone())
+                .bind(memory.user_id.clone())
+                .bind(existing_updated)
+                .bind(existing_synced)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                tx.commit().await?;
+                return Ok(applied > 0);
+            }
+
+            // Remote is older: only its access count can add anything, and
+            // that leaves the row's sync marks as they are
+            if merged_count > existing_count {
+                sqlx::query(
+                    "UPDATE memories SET access_count = $1 \
+                     WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL",
+                )
+                .bind(i64::from(merged_count))
+                .bind(memory.id.clone())
+                .bind(memory.user_id.clone())
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(false);
         }
 
-        // No existing match, insert as new
-        Self::insert(&mut tx, self.pool.backend(), memory, None).await?;
-
-        // Mark as synced immediately since it came from the cloud
-        sqlx::query("UPDATE memories SET synced_at = $1 WHERE id = $2")
-            .bind(super::now())
+        // The id is another user's here: storing it would collide
+        let taken: Option<i64> = sqlx::query_scalar("SELECT 1 FROM memories WHERE id = $1")
             .bind(memory.id.clone())
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
+        if taken.is_some() {
+            tracing::warn!(memory_id = %memory.id, "pulled memory's id belongs to another user, skipped");
+            return Ok(false);
+        }
+
+        let mut stored = memory.clone();
+        stored.content_hash = Some(Memory::compute_content_hash(&memory.content));
+        Self::insert(&mut tx, self.pool.backend(), &stored, None).await?;
+
+        // Synced already, since it came from the sync API
+        sqlx::query(
+            "UPDATE memories SET synced_at = $1, synced_updated_at = updated_at WHERE id = $2",
+        )
+        .bind(super::now())
+        .bind(memory.id.clone())
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(true)
@@ -1027,8 +1437,9 @@ impl MemoryRepo {
     ///
     /// Returns error if database operation fails
     pub async fn get_exportable(&self, user_id: &str, max_items: usize) -> Result<Vec<Memory>> {
+        // Over-fetched, so copies of one memory do not leave it short
         #[allow(clippy::cast_possible_wrap)]
-        let limit = max_items as i64;
+        let limit = max_items.saturating_mul(3) as i64;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories
              WHERE user_id = $1 AND deleted_at IS NULL
@@ -1039,7 +1450,9 @@ impl MemoryRepo {
         .fetch_all(self.pool.pool())
         .await?;
 
-        Ok(memories_from_rows(&rows))
+        let mut memories = dedupe_by_content(memories_from_rows(&rows));
+        memories.truncate(max_items);
+        Ok(memories)
     }
 
     /// Format memories for prompt injection
@@ -1265,6 +1678,532 @@ mod tests {
         // Delete
         assert!(repo.delete(&memory.id).await.unwrap());
         assert!(repo.get(&memory.id).await.unwrap().is_none());
+    }
+
+    /// A repo over a fresh database, and its user's id
+    async fn repo_and_user() -> (MemoryRepo, String) {
+        let pool = db::init_memory().await.unwrap();
+        let repo = MemoryRepo::new(pool);
+        let user = crate::db::UserRepo::new(repo.pool.clone())
+            .find_or_create("test_user")
+            .await
+            .unwrap();
+        (repo, user.id)
+    }
+
+    /// The ids of `user`'s memories waiting for a push
+    async fn pending(repo: &MemoryRepo, user: &str) -> Vec<String> {
+        repo.unsynced_for(user)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|memory| memory.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_a_synced_memory_leaves_a_tombstone_with_no_content() {
+        let (repo, user) = repo_and_user().await;
+        let local = Memory::new(user.clone(), MemoryCategory::Fact, "local".to_string());
+        let mut synced = Memory::new(user.clone(), MemoryCategory::Fact, "synced".to_string());
+        synced.tags = vec!["tag".to_string()];
+        synced.source_channel = Some("telegram".to_string());
+        repo.add(&local).await.unwrap();
+        repo.add(&synced).await.unwrap();
+        repo.set_embedding(&synced.id, &[0.1; crate::db::EMBEDDING_DIM])
+            .await
+            .unwrap();
+        let sent: Vec<Memory> = repo
+            .unsynced_for(&user)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|memory| memory.id == synced.id)
+            .collect();
+        repo.mark_synced(&sent).await.unwrap();
+        // Marked synced in the same second it was made, it stays synced
+        assert_eq!(pending(&repo, &user).await, std::slice::from_ref(&local.id));
+
+        let synced_id = synced.id.clone();
+        let local_id = local.id.clone();
+        assert!(repo.delete(&local_id).await.unwrap());
+        assert!(repo.delete(&synced_id).await.unwrap());
+        assert!(!repo.delete(&synced_id).await.unwrap(), "already deleted");
+
+        // Never synced: nothing else holds it, so it is simply gone
+        assert!(
+            repo.get_without_access_update(&user, &local_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Synced: a tombstone, with nothing of the memory left in it
+        let tombstone = repo
+            .get_without_access_update(&user, &synced_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tombstone.deleted_at.is_some());
+        assert_eq!(tombstone.content, "");
+        assert!(tombstone.tags.is_empty());
+        assert!(tombstone.content_hash.is_none());
+        assert!(tombstone.source_channel.is_none());
+        assert!(tombstone.embedding.is_none());
+        assert!(repo.get(&synced_id).await.unwrap().is_none());
+        assert_eq!(
+            pending(&repo, &user).await,
+            std::slice::from_ref(&synced_id)
+        );
+
+        let sent = repo.unsynced_for(&user).await.unwrap();
+        repo.mark_synced(&sent).await.unwrap();
+        assert!(pending(&repo, &user).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_while_the_first_push_is_out_leaves_a_tombstone() {
+        let (repo, user) = repo_and_user().await;
+        let memory = Memory::new(user.clone(), MemoryCategory::Fact, "fresh".to_string());
+        repo.add(&memory).await.unwrap();
+
+        // The push takes its rows and goes out; the delete lands first
+        let sent = repo.claim_unsynced(&user).await.unwrap();
+        assert!(repo.delete(&memory.id).await.unwrap());
+        // Then the push reports back
+        repo.mark_synced(&sent).await.unwrap();
+
+        // The sync API may now hold it, so the delete has to reach it
+        let row = repo
+            .get_without_access_update(&user, &memory.id)
+            .await
+            .unwrap()
+            .expect("a tombstone, not a hard delete");
+        assert!(row.deleted_at.is_some());
+        assert_eq!(
+            pending(&repo, &user).await,
+            std::slice::from_ref(&memory.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_while_a_push_is_out_stays_unsynced() {
+        let (repo, user) = repo_and_user().await;
+        let edited = Memory::new(user.clone(), MemoryCategory::Fact, "edited".to_string());
+        let deleted = Memory::new(user.clone(), MemoryCategory::Fact, "deleted".to_string());
+        let untouched = Memory::new(user.clone(), MemoryCategory::Fact, "same".to_string());
+        for memory in [&edited, &deleted, &untouched] {
+            repo.add(memory).await.unwrap();
+        }
+        let sent = repo.claim_unsynced(&user).await.unwrap();
+        sqlx::query("UPDATE memories SET updated_at = '2999-01-01 00:00:00' WHERE id = $1")
+            .bind(edited.id.clone())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+        assert!(repo.delete(&deleted.id).await.unwrap());
+        repo.mark_synced(&sent).await.unwrap();
+
+        let mut left = pending(&repo, &user).await;
+        left.sort();
+        let mut expected = vec![edited.id.clone(), deleted.id.clone()];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[tokio::test]
+    async fn a_pull_never_replaces_a_tombstone_or_stores_one() {
+        let (repo, user) = repo_and_user().await;
+        let memory = Memory::new(user.clone(), MemoryCategory::Fact, "gone".to_string());
+        repo.add(&memory).await.unwrap();
+        let sent = repo.unsynced_for(&user).await.unwrap();
+        repo.mark_synced(&sent).await.unwrap();
+        assert!(repo.delete(&memory.id).await.unwrap());
+
+        // The sync API has not heard about the delete yet and sends the old copy
+        assert!(!repo.upsert_from_remote(&memory).await.unwrap());
+        let row = repo
+            .get_without_access_update(&user, &memory.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.deleted_at.is_some());
+        assert_eq!(row.content, "");
+
+        // A deletion for a memory this gateway never had stores nothing
+        let mut elsewhere = Memory::new(user.clone(), MemoryCategory::Fact, "other".to_string());
+        elsewhere.deleted_at = Some("2026-01-01T00:00:00Z".to_string());
+        assert!(!repo.upsert_from_remote(&elsewhere).await.unwrap());
+        assert!(
+            repo.get_without_access_update(&user, &elsewhere.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tombstones_are_purged_once_their_window_passes() {
+        let (repo, user) = repo_and_user().await;
+        let mut ids = Vec::new();
+        for content in ["pushed", "unpushed", "abandoned", "live"] {
+            let memory = Memory::new(user.clone(), MemoryCategory::Fact, content.to_string());
+            repo.add(&memory).await.unwrap();
+            ids.push(memory.id);
+        }
+        let sent = repo.unsynced_for(&user).await.unwrap();
+        repo.mark_synced(&sent).await.unwrap();
+        for id in &ids[..3] {
+            assert!(repo.delete(id).await.unwrap());
+        }
+        let ago =
+            |days: i64| crate::db::format_timestamp(Utc::now() - chrono::Duration::days(days));
+        let age = |id: &str, deleted: String, pushed: bool| {
+            sqlx::query(
+                "UPDATE memories SET deleted_at = $1, updated_at = $1, \
+                 synced_updated_at = CASE WHEN $2 = 1 THEN $1 ELSE 'older' END WHERE id = $3",
+            )
+            .bind(deleted)
+            .bind(i64::from(pushed))
+            .bind(id.to_string())
+        };
+        // Pushed 10 days ago; unpushed for 10 days; unpushed for 40 days
+        for (id, days, pushed) in [
+            (&ids[0], 10, true),
+            (&ids[1], 10, false),
+            (&ids[2], 40, false),
+        ] {
+            age(id, ago(days), pushed)
+                .execute(repo.pool.pool())
+                .await
+                .unwrap();
+        }
+        let left = || async {
+            let mut left: Vec<String> = sqlx::query_scalar("SELECT id FROM memories")
+                .fetch_all(repo.pool.pool())
+                .await
+                .unwrap();
+            left.sort();
+            left
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+
+        // With sync on, only the pushed one: the API still needs the others
+        assert_eq!(repo.purge_tombstones(7, None).await.unwrap(), 1);
+        assert_eq!(
+            left().await,
+            sorted(vec![ids[1].clone(), ids[2].clone(), ids[3].clone()])
+        );
+        // With sync off, any tombstone past 30 days too
+        assert_eq!(repo.purge_tombstones(7, Some(30)).await.unwrap(), 1);
+        assert_eq!(left().await, sorted(vec![ids[1].clone(), ids[3].clone()]));
+    }
+
+    #[tokio::test]
+    async fn an_edit_in_the_same_second_as_a_sync_still_goes_out() {
+        let (repo, user) = repo_and_user().await;
+        let memory = Memory::new(user.clone(), MemoryCategory::Fact, "first".to_string());
+        repo.add(&memory).await.unwrap();
+        let sent = repo.claim_unsynced(&user).await.unwrap();
+        repo.mark_synced(&sent).await.unwrap();
+        assert!(pending(&repo, &user).await.is_empty());
+
+        assert!(repo.update(&memory.id, Some("second"), None).await.unwrap());
+        assert_eq!(
+            pending(&repo, &user).await,
+            std::slice::from_ref(&memory.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_never_puts_content_back_into_a_tombstone() {
+        let (repo, user) = repo_and_user().await;
+        let memory = Memory::new(user.clone(), MemoryCategory::Fact, "gone".to_string());
+        repo.add(&memory).await.unwrap();
+        let sent = repo.claim_unsynced(&user).await.unwrap();
+        repo.mark_synced(&sent).await.unwrap();
+        assert!(repo.delete(&memory.id).await.unwrap());
+
+        assert!(
+            !repo
+                .update(&memory.id, Some("back"), Some(true))
+                .await
+                .unwrap()
+        );
+        let row = repo
+            .get_without_access_update(&user, &memory.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.content, "");
+        assert!(!row.pinned);
+    }
+
+    #[tokio::test]
+    async fn a_delete_from_another_device_removes_the_live_memory_here() {
+        let pool = db::init_memory().await.unwrap();
+        let repo = MemoryRepo::new(pool);
+        let user = crate::db::UserRepo::new(repo.pool.clone())
+            .find_or_create("test_user")
+            .await
+            .unwrap();
+        let memory = Memory::new(user.id.clone(), MemoryCategory::Fact, "shared".to_string());
+        repo.add(&memory).await.unwrap();
+        repo.set_embedding(&memory.id, &[0.1; crate::db::EMBEDDING_DIM])
+            .await
+            .unwrap();
+
+        // Another user's delete never reaches it
+        assert!(
+            !repo
+                .apply_remote_delete("someone-else", &memory.id, "2026-01-01T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.get_without_access_update("someone-else", &memory.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repo.apply_remote_delete(&user.id, &memory.id, "2026-01-02T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .apply_remote_delete(&user.id, &memory.id, "2026-01-03T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        let row = repo
+            .get_without_access_update(&user.id, &memory.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.deleted_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert_eq!(row.content, "");
+        assert!(row.content_hash.is_none());
+        assert!(row.embedding.is_none());
+        assert!(
+            repo.unsynced_for(&user.id).await.unwrap().is_empty(),
+            "nothing to push back"
+        );
+        let vectors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories_vec")
+            .fetch_one(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(vectors, 0);
+    }
+
+    /// `user`'s memory `id` with `content`, as pulled from the sync API
+    fn pulled(user: &str, id: &str, content: &str) -> Memory {
+        let mut memory = Memory::new(user.to_string(), MemoryCategory::Fact, content.to_string());
+        memory.id = id.to_string();
+        memory.updated_at = "2999-01-01T00:00:00.000Z".to_string();
+        memory
+    }
+
+    /// The ids of `user`'s memories still live, in id order
+    async fn live_ids(repo: &MemoryRepo, user: &str) -> Vec<String> {
+        let mut ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM memories WHERE user_id = $1 AND deleted_at IS NULL")
+                .bind(user.to_string())
+                .fetch_all(repo.pool.pool())
+                .await
+                .unwrap();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn a_pulled_memory_with_the_same_content_is_a_memory_of_its_own() {
+        let (repo, user) = repo_and_user().await;
+        let mut mine = Memory::new(user.clone(), MemoryCategory::Fact, "same".to_string());
+        mine.id = "mem_mine".to_string();
+        repo.add(&mine).await.unwrap();
+
+        // Another device learned it too, under its own id
+        assert!(
+            repo.upsert_from_remote(&pulled(&user, "mem_theirs", "same"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(live_ids(&repo, &user).await, ["mem_mine", "mem_theirs"]);
+        let mine_now = repo
+            .get_without_access_update(&user, &mine.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mine_now.cloud_id.is_none(), "nothing ties the two together");
+        assert_eq!(
+            pending(&repo, &user).await,
+            std::slice::from_ref(&mine.id),
+            "never pushed, so still sent"
+        );
+
+        // An edit to the other device's memory updates only that memory
+        let mut edited = pulled(&user, "mem_theirs", "same, edited");
+        edited.updated_at = "2999-01-02T00:00:00.000Z".to_string();
+        assert!(repo.upsert_from_remote(&edited).await.unwrap());
+        let theirs = repo
+            .get_without_access_update(&user, "mem_theirs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(theirs.content, "same, edited");
+        assert_eq!(
+            theirs.content_hash.as_deref(),
+            Some(Memory::compute_content_hash("same, edited").as_str())
+        );
+        let mine_now = repo
+            .get_without_access_update(&user, &mine.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mine_now.content, "same");
+    }
+
+    #[tokio::test]
+    async fn a_remote_delete_reaches_only_the_memory_with_its_id() {
+        let (repo, user) = repo_and_user().await;
+        let mut mine = Memory::new(user.clone(), MemoryCategory::Fact, "twice".to_string());
+        mine.id = "mem_mine".to_string();
+        repo.add(&mine).await.unwrap();
+        repo.upsert_from_remote(&pulled(&user, "mem_theirs", "twice"))
+            .await
+            .unwrap();
+
+        assert!(
+            repo.apply_remote_delete(&user, "mem_theirs", "2026-01-02T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        assert_eq!(live_ids(&repo, &user).await, ["mem_mine"]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_memory_deletes_every_copy_of_it() {
+        let (repo, user) = repo_and_user().await;
+        let users = crate::db::UserRepo::new(repo.pool.clone());
+        let other = users.find_or_create("other_user").await.unwrap().id;
+        let mut mine = Memory::new(user.clone(), MemoryCategory::Fact, "forget me".to_string());
+        mine.id = "mem_mine".to_string();
+        repo.add(&mine).await.unwrap();
+        repo.upsert_from_remote(&pulled(&user, "mem_theirs", "forget me"))
+            .await
+            .unwrap();
+        repo.upsert_from_remote(&pulled(&user, "mem_kept", "keep me"))
+            .await
+            .unwrap();
+        let mut not_theirs =
+            Memory::new(other.clone(), MemoryCategory::Fact, "forget me".to_string());
+        not_theirs.id = "mem_other_user".to_string();
+        repo.add(&not_theirs).await.unwrap();
+
+        assert!(repo.delete(&mine.id).await.unwrap());
+        assert_eq!(live_ids(&repo, &user).await, ["mem_kept"]);
+        assert_eq!(live_ids(&repo, &other).await, ["mem_other_user"]);
+        // The pulled copy is a tombstone whose delete goes out by its own id;
+        // the copy never pushed is simply gone
+        let theirs = repo
+            .get_any_without_access_update("mem_theirs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(theirs.deleted_at.is_some());
+        assert_eq!(theirs.content, "");
+        assert!(theirs.content_hash.is_none());
+        assert_eq!(pending(&repo, &user).await, ["mem_theirs"]);
+        assert!(
+            repo.get_any_without_access_update(&mine.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Deleting it again, or a memory that is gone, deletes nothing more
+        assert!(!repo.delete(&mine.id).await.unwrap());
+        assert!(!repo.delete("mem_theirs").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn readers_show_each_memory_once_however_many_copies() {
+        let (repo, user) = repo_and_user().await;
+        for (id, content) in [
+            ("mem_a", "likes tea"),
+            ("mem_b", "likes tea"),
+            ("mem_c", "has a cat"),
+        ] {
+            repo.upsert_from_remote(&pulled(&user, id, content))
+                .await
+                .unwrap();
+        }
+        let contents = |memories: Vec<Memory>| {
+            let mut contents: Vec<String> = memories.into_iter().map(|m| m.content).collect();
+            contents.sort();
+            contents
+        };
+        let both = ["has a cat", "likes tea"];
+        assert_eq!(contents(repo.list(&user, None).await.unwrap()), both);
+        assert_eq!(contents(repo.get_context(&user, 2).await.unwrap()), both);
+        assert_eq!(contents(repo.get_exportable(&user, 2).await.unwrap()), both);
+        assert_eq!(
+            contents(repo.search(&user, "likes").await.unwrap()),
+            ["likes tea"]
+        );
+        assert_eq!(
+            contents(repo.search_hybrid(&user, "tea", None, 5).await.unwrap()),
+            ["likes tea"]
+        );
+        for id in ["mem_a", "mem_b"] {
+            repo.set_embedding(id, &[0.1; crate::db::EMBEDDING_DIM])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            contents(
+                repo.search_similar(&user, &[0.1; crate::db::EMBEDDING_DIM], 5)
+                    .await
+                    .unwrap()
+            ),
+            ["likes tea"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sync_device_id_is_made_once() {
+        let pool = db::init_memory().await.unwrap();
+        let repo = MemoryRepo::new(pool);
+        assert_eq!(repo.sync_device_id("gw_first").await.unwrap(), "gw_first");
+        assert_eq!(repo.sync_device_id("gw_second").await.unwrap(), "gw_first");
+    }
+
+    #[tokio::test]
+    async fn the_pull_cursor_is_kept_per_scope() {
+        let pool = db::init_memory().await.unwrap();
+        let repo = MemoryRepo::new(pool);
+        assert!(repo.pull_cursor("api#a").await.unwrap().is_none());
+        repo.set_pull_cursor("api#a", "2026-01-01T00:00:00Z")
+            .await
+            .unwrap();
+        repo.set_pull_cursor("api#a", "2026-02-01T00:00:00Z")
+            .await
+            .unwrap();
+        repo.set_pull_cursor("api#b", "2026-03-01T00:00:00Z")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.pull_cursor("api#a").await.unwrap().as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
+        assert_eq!(
+            repo.pull_cursor("api#b").await.unwrap().as_deref(),
+            Some("2026-03-01T00:00:00Z")
+        );
     }
 
     #[tokio::test]

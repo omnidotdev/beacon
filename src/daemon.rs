@@ -37,6 +37,17 @@ pub(crate) const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
 /// Max tokens for responses
 const MAX_TOKENS: u32 = 1024;
 
+/// How often memory tombstones past their window are removed
+const TOMBSTONE_PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Days a pushed tombstone is kept: the sync API has its delete
+const TOMBSTONE_PUSHED_DAYS: u32 = 7;
+
+/// Days any tombstone is kept with memory sync off, pushed or not, so one
+/// on a gateway that stopped syncing does not stay forever (it holds no
+/// content). With sync configured, an unpushed one stays until pushed
+const TOMBSTONE_MAX_DAYS: u32 = 30;
+
 /// The Beacon daemon - orchestrates voice and messaging
 pub struct Daemon {
     config: Config,
@@ -434,16 +445,49 @@ impl Daemon {
             tracing::info!("running in setup mode - chat unavailable until Synapse is reachable");
         }
 
-        // Spawn periodic memory sync if configured
-        if let Some(ref sync_config) = self.config.sync {
-            let sync_client =
-                crate::sync::SyncClient::new(&sync_config.api_url, &sync_config.device_id);
+        // Spawn periodic memory sync if configured, for a user this gateway
+        // has, or a deleted one whose deletes still have to go out
+        let mut sync_config = self.config.sync.as_ref();
+        if let Some(config) = sync_config
+            && UserRepo::new(self.db.clone())
+                .find(&config.user_id)
+                .await?
+                .is_none()
+            && db::MemoryRepo::new(self.db.clone())
+                .account_deletes(&config.user_id)
+                .await?
+                .is_empty()
+        {
+            tracing::warn!(
+                user_id = %config.user_id,
+                "memory sync user is not a user of this gateway; set BEACON_SYNC_USER_ID, \
+                 memory sync disabled"
+            );
+            sync_config = None;
+        }
+        if let Some(sync_config) = sync_config {
+            // Without BEACON_DEVICE_ID, the id made at the first start, so
+            // the API sees one device across restarts
+            let device_id = match &sync_config.device_id {
+                Some(id) => id.clone(),
+                None => {
+                    db::MemoryRepo::new(self.db.clone())
+                        .sync_device_id(&format!("gw_{}", uuid::Uuid::new_v4()))
+                        .await?
+                }
+            };
+            let sync_client = crate::sync::SyncClient::new(
+                &sync_config.api_url,
+                &device_id,
+                &sync_config.user_id,
+            )
+            .with_auth_token(sync_config.token.clone());
             let sync_db = self.db.clone();
             let sync_interval = sync_config.interval_secs;
 
             tracing::info!(
                 api_url = %sync_config.api_url,
-                device_id = %sync_config.device_id,
+                device_id = %device_id,
                 interval_secs = sync_interval,
                 "memory sync enabled"
             );
@@ -461,6 +505,25 @@ impl Daemon {
                 }
             });
         }
+
+        // Remove memory tombstones once their window passes, sync or not.
+        // With sync configured, only pushed ones: the sync API still needs
+        // the others' deletes
+        let purge_db = self.db.clone();
+        let unpushed_days = self.config.sync.is_none().then_some(TOMBSTONE_MAX_DAYS);
+        tokio::spawn(async move {
+            let memories = db::MemoryRepo::new(purge_db);
+            let mut interval = tokio::time::interval(TOMBSTONE_PURGE_INTERVAL);
+            loop {
+                interval.tick().await;
+                if let Err(e) = memories
+                    .purge_tombstones(TOMBSTONE_PUSHED_DAYS, unpushed_days)
+                    .await
+                {
+                    tracing::warn!(error = %e, "purging memory tombstones failed");
+                }
+            }
+        });
 
         // Set up shutdown signal
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);

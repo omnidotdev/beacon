@@ -699,16 +699,68 @@ impl ReactionLevel {
 }
 
 /// Memory sync configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncConfig {
     /// Cloud API URL for memory sync
     pub api_url: String,
 
-    /// Unique device identifier for this gateway instance
-    pub device_id: String,
+    /// The device id this gateway syncs as, from `BEACON_DEVICE_ID`. Unset,
+    /// the gateway makes one once and keeps it in its database
+    pub device_id: Option<String>,
 
     /// Sync interval in seconds (default: 300 = 5 minutes)
     pub interval_secs: u64,
+
+    /// The Omni sign-in token the cloud API checks on every sync request
+    pub token: String,
+
+    /// The local user whose memories sync: `BEACON_SYNC_USER_ID`, or the
+    /// token's subject, the id a signed-in user has on this gateway
+    pub user_id: String,
+}
+
+crate::config::redact::redacted_debug!(SyncConfig {
+    api_url,
+    device_id,
+    interval_secs,
+    user_id,
+} secret {
+    token,
+});
+
+impl SyncConfig {
+    /// The sync settings read through `env`, or `None` (with a warning
+    /// saying why) when sync is off or cannot run
+    fn from_env(env: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let api_url = env("BEACON_SYNC_API_URL").and_then(|url| non_blank(&url))?;
+        let Some(token) = env("BEACON_SYNC_TOKEN").and_then(|token| non_blank(&token)) else {
+            tracing::warn!("BEACON_SYNC_TOKEN not set, memory sync disabled");
+            return None;
+        };
+        let Some(user_id) = env("BEACON_SYNC_USER_ID")
+            .and_then(|id| non_blank(&id))
+            .or_else(|| crate::sync::token_subject(&token))
+        else {
+            tracing::warn!(
+                "BEACON_SYNC_USER_ID not set and BEACON_SYNC_TOKEN names no user, \
+                 memory sync disabled"
+            );
+            return None;
+        };
+        let device_id = env("BEACON_DEVICE_ID").and_then(|id| non_blank(&id));
+        // At least a second: a zero interval would panic the sync timer
+        let interval_secs = env("BEACON_SYNC_INTERVAL")
+            .and_then(|secs| secs.trim().parse::<u64>().ok())
+            .unwrap_or(300)
+            .max(1);
+        Some(Self {
+            api_url,
+            device_id,
+            interval_secs,
+            token,
+            user_id,
+        })
+    }
 }
 
 /// `value` trimmed, `None` when blank, for secrets where a blank value
@@ -1079,19 +1131,7 @@ impl Config {
         );
 
         // Memory sync configuration (opt-in via env vars)
-        let sync = std::env::var("BEACON_SYNC_API_URL").ok().map(|api_url| {
-            let device_id = std::env::var("BEACON_DEVICE_ID")
-                .unwrap_or_else(|_| format!("gw_{}", uuid::Uuid::new_v4()));
-            let interval_secs = std::env::var("BEACON_SYNC_INTERVAL")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(300);
-            SyncConfig {
-                api_url,
-                device_id,
-                interval_secs,
-            }
-        });
+        let sync = SyncConfig::from_env(|name| std::env::var(name).ok());
 
         // Skills configuration (env > toml > default)
         let skills = {
@@ -1881,9 +1921,104 @@ impl Config {
 #[cfg(test)]
 mod secret_value_tests {
     use super::{
-        env_or_file, file, non_blank, retired_auth_settings, set_telegram_webhook_secret,
-        telegram_webhook_secret,
+        SyncConfig, env_or_file, file, non_blank, retired_auth_settings,
+        set_telegram_webhook_secret, telegram_webhook_secret,
     };
+
+    /// An env reader that knows only `vars`
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// A sign-in token whose subject is `sub` (unsigned: only the gateway
+    /// reads it, to name its sync user, and the cloud checks the real one)
+    fn token_for(sub: &str) -> String {
+        use base64::Engine;
+        let part = |json: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        format!(
+            "{}.{}.sig",
+            part(r#"{"alg":"RS256"}"#.to_string()),
+            part(format!(r#"{{"sub":"{sub}"}}"#))
+        )
+    }
+
+    #[test]
+    fn memory_sync_needs_a_token() {
+        let off = SyncConfig::from_env(env_of(&[("BEACON_SYNC_API_URL", "https://api.example")]));
+        assert!(off.is_none());
+        let blank = SyncConfig::from_env(env_of(&[
+            ("BEACON_SYNC_API_URL", "https://api.example"),
+            ("BEACON_SYNC_TOKEN", "  "),
+        ]));
+        assert!(blank.is_none());
+        assert!(SyncConfig::from_env(env_of(&[])).is_none());
+    }
+
+    #[test]
+    fn the_sync_interval_is_at_least_a_second() {
+        let token = token_for("user-7");
+        let interval = |value: Option<&str>| {
+            let mut vars = vec![
+                ("BEACON_SYNC_API_URL", "https://api.example"),
+                ("BEACON_SYNC_TOKEN", token.as_str()),
+            ];
+            if let Some(value) = value {
+                vars.push(("BEACON_SYNC_INTERVAL", value));
+            }
+            SyncConfig::from_env(env_of(&vars)).unwrap().interval_secs
+        };
+        assert_eq!(interval(Some("0")), 1);
+        assert_eq!(interval(Some(" 60 ")), 60);
+        assert_eq!(interval(Some("soon")), 300);
+        assert_eq!(interval(None), 300);
+    }
+
+    #[test]
+    fn memory_sync_belongs_to_the_tokens_user_unless_one_is_named() {
+        let token = token_for("user-7");
+        let from_token = SyncConfig::from_env(env_of(&[
+            ("BEACON_SYNC_API_URL", "https://api.example"),
+            ("BEACON_SYNC_TOKEN", &token),
+        ]))
+        .unwrap();
+        assert_eq!(from_token.user_id, "user-7");
+
+        let named = SyncConfig::from_env(env_of(&[
+            ("BEACON_SYNC_API_URL", "https://api.example"),
+            ("BEACON_SYNC_TOKEN", &token),
+            ("BEACON_SYNC_USER_ID", "telegram-42"),
+        ]))
+        .unwrap();
+        assert_eq!(named.user_id, "telegram-42");
+
+        // A token that names nobody, with no user given, leaves sync off
+        let opaque = SyncConfig::from_env(env_of(&[
+            ("BEACON_SYNC_API_URL", "https://api.example"),
+            ("BEACON_SYNC_TOKEN", "not-a-jwt"),
+        ]));
+        assert!(opaque.is_none());
+    }
+
+    #[test]
+    fn the_sync_token_never_shows_in_debug_output() {
+        let token = token_for("user-7");
+        let config = SyncConfig::from_env(env_of(&[
+            ("BEACON_SYNC_API_URL", "https://api.example"),
+            ("BEACON_SYNC_TOKEN", &token),
+        ]))
+        .unwrap();
+        let shown = format!("{config:?}");
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
 
     #[test]
     fn retired_auth_settings_are_named_when_still_set() {

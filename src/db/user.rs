@@ -138,9 +138,18 @@ impl UserRepo {
             &[id],
         )
         .await?;
-        // Every memory of the account, whatever it came from, with exactly
-        // its vector
-        super::MemoryRepo::delete_where(&mut tx, "user_id = $1", &[id]).await?;
+        // Every memory of the account, whatever it came from and tombstones
+        // too (they reference the account), with exactly its vector. Those
+        // the sync API may hold leave their deletes for the next push
+        super::MemoryRepo::purge_where(&mut tx, "user_id = $1", &[id]).await?;
+        // Where sync pulled to for the account (scoped `<api>#<user>`)
+        sqlx::query(
+            "DELETE FROM memory_sync_cursors \
+             WHERE substr(scope, length(scope) - length($1)) = '#' || $1",
+        )
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
         for statement in [
             "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
             "DELETE FROM usage_records WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
@@ -330,6 +339,62 @@ mod tests {
             .unwrap();
         assert_eq!(vectors, ["m5"]);
         assert!(repo.find("user-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_removes_its_memories_and_leaves_their_deletes_for_sync() {
+        let repo = setup().await;
+        repo.find_or_create("user-1").await.unwrap();
+        // A memory the sync API holds, a tombstone not pushed yet, one
+        // already pushed, and one that never left the gateway
+        sqlx::query(
+            "INSERT INTO memories (id, user_id, category, content, content_hash, updated_at, \
+                synced_at, synced_updated_at, cloud_id, deleted_at) \
+             VALUES ('synced', 'user-1', 'fact', 'likes tea', 'h1', '2026-01-01 00:00:00', \
+                     '2026-01-01 00:00:00', '2026-01-01 00:00:00', 'c1', NULL), \
+                    ('unpushed', 'user-1', 'fact', '', 'h2', '2026-01-02 00:00:00', \
+                     '2026-01-01 00:00:00', '2026-01-01 00:00:00', 'c2', '2026-01-02 00:00:00'), \
+                    ('pushed', 'user-1', 'fact', '', 'h3', '2026-01-03 00:00:00', \
+                     '2026-01-03 00:00:00', '2026-01-03 00:00:00', 'c3', '2026-01-03 00:00:00'), \
+                    ('local', 'user-1', 'fact', 'never synced', 'h4', '2026-01-04 00:00:00', \
+                     NULL, NULL, NULL, NULL)",
+        )
+        .execute(repo.pool.pool())
+        .await
+        .unwrap();
+        for scope in [
+            "https://api.example.com#user-1",
+            "https://api.example.com#user-10",
+        ] {
+            sqlx::query("INSERT INTO memory_sync_cursors (scope, cursor) VALUES ($1, 'c')")
+                .bind(scope)
+                .execute(repo.pool.pool())
+                .await
+                .unwrap();
+        }
+
+        repo.delete("user-1").await.unwrap();
+
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(repo.find("user-1").await.unwrap().is_none());
+
+        let deletes = super::super::MemoryRepo::new(repo.pool.clone())
+            .account_deletes("user-1")
+            .await
+            .unwrap();
+        let ids: Vec<&str> = deletes.iter().map(|d| d.memory_id.as_str()).collect();
+        assert_eq!(ids, ["synced", "unpushed"]);
+        assert_eq!(deletes[1].deleted_at, "2026-01-02 00:00:00");
+
+        let scopes: Vec<String> = sqlx::query_scalar("SELECT scope FROM memory_sync_cursors")
+            .fetch_all(repo.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(scopes, ["https://api.example.com#user-10"]);
     }
 
     #[tokio::test]

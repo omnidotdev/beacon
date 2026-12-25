@@ -42,7 +42,7 @@ pub use billing_workspace::BillingWorkspaceRepo;
 pub use embedder::{EMBEDDING_DIM, Embedder};
 pub use indexer::{ExtractedFact, ExtractionResponse, Indexer};
 pub use knowledge::{KnowledgePackRepo, KnowledgePackRow};
-pub use memory::{Memory, MemoryCategory, MemoryRepo};
+pub use memory::{AccountDelete, Memory, MemoryCategory, MemoryRepo};
 pub use memory_ai::{MemoryAi, MemoryAiError};
 pub use persona::{InstalledPersona, PersonaRepo};
 pub use refund_budget::RefundBudgetRepo;
@@ -106,6 +106,30 @@ pub fn now() -> String {
 #[must_use]
 pub fn format_timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
     at.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// `stamp` as a time: RFC 3339, or a stored timestamp (`YYYY-MM-DD
+/// HH:MM:SS`, UTC). Memories made here keep RFC 3339 and the database writes
+/// the other, so the two have to be compared as times, never as text
+#[must_use]
+pub fn parse_timestamp(stamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|at| at.and_utc())
+        })
+        .ok()
+}
+
+/// Whether the time `a` is after the time `b`; text order when either is
+/// not a time
+#[must_use]
+pub fn is_later(a: &str, b: &str) -> bool {
+    match (parse_timestamp(a), parse_timestamp(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => a > b,
+    }
 }
 
 static SQLITE_VEC_INIT: Once = Once::new();

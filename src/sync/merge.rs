@@ -9,7 +9,7 @@ use crate::db::Memory;
 /// - Soft-deletes propagate (if either side is deleted, the result is deleted)
 #[must_use]
 pub fn merge_memory(local: &Memory, remote: &Memory) -> Memory {
-    let local_wins = local.updated_at >= remote.updated_at;
+    let local_wins = !crate::db::is_later(&remote.updated_at, &local.updated_at);
 
     let (winner, loser) = if local_wins {
         (local, remote)
@@ -22,9 +22,15 @@ pub fn merge_memory(local: &Memory, remote: &Memory) -> Memory {
     // access_count: take the max to avoid inflation from summing
     merged.access_count = std::cmp::max(local.access_count, remote.access_count);
 
-    // Propagate soft-deletes: if either side has deleted_at, use the earliest
+    // Deletes always win, and a deleted memory never comes back under its id:
+    // relearned content becomes a new memory with a new id. beacon-api keeps
+    // the same rule. If either side has deleted_at, use the earliest
     merged.deleted_at = match (&local.deleted_at, &remote.deleted_at) {
-        (Some(l), Some(r)) => Some(std::cmp::min(l.clone(), r.clone())),
+        (Some(l), Some(r)) => Some(if crate::db::is_later(l, r) {
+            r.clone()
+        } else {
+            l.clone()
+        }),
         (Some(d), None) | (None, Some(d)) => Some(d.clone()),
         (None, None) => None,
     };
@@ -123,5 +129,16 @@ mod tests {
 
         let merged = merge_memory(&local, &remote);
         assert_eq!(merged.cloud_id.as_deref(), Some("cloud_123"));
+    }
+
+    #[test]
+    fn timestamps_compare_as_times_across_formats() {
+        // The same instant written both ways, then a later one in the
+        // format that sorts first as text
+        let local = make_memory("a", "2026-12-24T10:00:00+00:00");
+        let remote = make_memory("a", "2026-12-24 10:00:01");
+        assert_eq!(merge_memory(&local, &remote).updated_at, remote.updated_at);
+        let same = make_memory("a", "2026-12-24 10:00:00");
+        assert_eq!(merge_memory(&local, &same).updated_at, local.updated_at);
     }
 }

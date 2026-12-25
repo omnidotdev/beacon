@@ -7,5 +7,5 @@
 pub mod client;
 pub mod merge;
 
-pub use client::SyncClient;
+pub use client::{DOCUMENTS, PUSH_BATCH, SyncClient, token_subject};
 pub use merge::merge_memory;

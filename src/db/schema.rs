@@ -13,7 +13,7 @@ use super::{Backend, DbPool};
 use crate::Result;
 
 /// Current schema version
-pub const SCHEMA_VERSION: i32 = 23;
+pub const SCHEMA_VERSION: i32 = 24;
 
 /// Bring the database schema up to [`SCHEMA_VERSION`]
 ///
@@ -102,6 +102,9 @@ async fn init_sqlite(conn: &mut AnyConnection) -> Result<()> {
     }
     if version < 23 {
         migrate_v23(conn).await?;
+    }
+    if version < 24 {
+        migrate_v24(conn).await?;
     }
 
     Ok(())
@@ -788,6 +791,53 @@ async fn migrate_v23(conn: &mut AnyConnection) -> Result<()> {
     Ok(())
 }
 
+async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        -- Where memory sync last pulled to, per sync API and user, so each
+        -- sync pulls only what changed instead of every memory again
+        CREATE TABLE IF NOT EXISTS memory_sync_cursors (
+            scope TEXT PRIMARY KEY,
+            cursor TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        -- When a push last sent the memory, so a delete while the push is
+        -- still out leaves a tombstone instead of losing the delete
+        ALTER TABLE memories ADD COLUMN push_attempted_at TEXT;
+
+        -- The updated_at the sync API last has, so an edit in the same
+        -- second as a sync still counts as unsynced
+        ALTER TABLE memories ADD COLUMN synced_updated_at TEXT;
+        UPDATE memories SET synced_updated_at = updated_at
+         WHERE synced_at IS NOT NULL
+           AND substr(replace(updated_at, 'T', ' '), 1, 19) <= synced_at;
+
+        -- Deletes of a deleted account's synced memories, kept apart from
+        -- the account (nothing here references it) until a push sends them
+        CREATE TABLE IF NOT EXISTS memory_sync_deletes (
+            memory_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            deleted_at TEXT NOT NULL
+        );
+
+        -- Memory sync's own settings, such as the device id this gateway
+        -- syncs as when BEACON_DEVICE_ID is unset
+        CREATE TABLE IF NOT EXISTS memory_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        PRAGMA user_version = 24;
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    tracing::info!("migrated to schema v24 (memory sync cursors, push marks and account deletes)");
+    Ok(())
+}
+
 /// Postgres versions are tracked in a table rather than a pragma
 async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     sqlx::raw_sql(
@@ -811,6 +861,9 @@ async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     }
     if version < 23 {
         postgres_migrate_v23(conn).await?;
+    }
+    if version < 24 {
+        postgres_migrate_v24(conn).await?;
     }
 
     Ok(())
@@ -840,6 +893,50 @@ async fn postgres_migrate_v23(conn: &mut AnyConnection) -> Result<()> {
         .await?;
 
     tracing::info!("migrated postgres schema to v23 (workspace refunds)");
+    Ok(())
+}
+
+/// Postgres v24, the same table as `SQLite` [`migrate_v24`]
+async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        CREATE TABLE IF NOT EXISTS memory_sync_cursors (
+            scope TEXT PRIMARY KEY,
+            cursor TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD HH24:MI:SS')
+        );
+
+        ALTER TABLE memories ADD COLUMN IF NOT EXISTS push_attempted_at TEXT;
+
+        ALTER TABLE memories ADD COLUMN IF NOT EXISTS synced_updated_at TEXT;
+        UPDATE memories SET synced_updated_at = updated_at
+         WHERE synced_at IS NOT NULL
+           AND substr(replace(updated_at, 'T', ' '), 1, 19) <= synced_at;
+
+        CREATE TABLE IF NOT EXISTS memory_sync_deletes (
+            memory_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            deleted_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS memory_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
+        .bind(24_i64)
+        .bind(super::now())
+        .execute(&mut *conn)
+        .await?;
+
+    tracing::info!(
+        "migrated postgres schema to v24 (memory sync cursors, push marks and account deletes)"
+    );
     Ok(())
 }
 
