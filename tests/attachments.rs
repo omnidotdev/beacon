@@ -1,12 +1,15 @@
 //! Attachment AI (vision, transcription) runs only on the gateway client the
-//! caller passes for the turn, never on a client the processor holds
+//! caller passes for the turn, never on a client the processor holds, and no
+//! image reaches it without passing See Less screening
 
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use beacon_gateway::attachments::AttachmentProcessor;
+use beacon_gateway::attachments::{
+    AttachmentProcessor, ImageScreening, REFUSED_IMAGE_NOTE, SeeLessClient,
+};
 use beacon_gateway::channels::{Attachment, AttachmentKind};
 use synapse_client::SynapseClient;
 
@@ -30,8 +33,9 @@ fn audio() -> Attachment {
     }
 }
 
-/// Start a fake gateway that records the bearer token of every request
-async fn fake_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
+/// Start a fake gateway that records the bearer token of every request, and a
+/// fake See Less on the same address that answers `verdict` for every image
+async fn fake_gateway(verdict: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = |seen: Arc<Mutex<Vec<String>>>, headers: &HeaderMap| {
         let auth = headers
@@ -70,6 +74,12 @@ async fn fake_gateway() -> (String, Arc<Mutex<Vec<String>>>) {
                 record(Arc::clone(&stt_seen), &headers);
                 async { axum::Json(serde_json::json!({ "text": "hello there" })) }
             }),
+        )
+        .route(
+            "/v1/moderate/image",
+            post(move || async move {
+                axum::Json(serde_json::json!({ "verdict": verdict, "categories": [] }))
+            }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -83,30 +93,46 @@ async fn without_a_gateway_media_is_left_as_placeholders() {
     let processor =
         AttachmentProcessor::new("anthropic/claude-sonnet-5-5".into(), "whisper-1".into());
 
-    let text = processor
+    let processed = processor
         .process_attachments(&[image(), audio()], None)
         .await
         .unwrap();
+    let text = processed.text;
 
     assert!(text.contains("[Image: cat.png]"), "{text}");
     assert!(text.contains("[Audio: note.wav]"), "{text}");
+    assert!(!processed.refused);
+}
+
+fn turn_gateway(url: &str) -> Arc<SynapseClient> {
+    Arc::new(
+        SynapseClient::new(url)
+            .unwrap()
+            .with_api_key("synapse_user_product_key".to_string()),
+    )
+}
+
+fn processor(screening: ImageScreening) -> AttachmentProcessor {
+    AttachmentProcessor::new("anthropic/claude-sonnet-5-5".into(), "whisper-1".into())
+        .with_image_screening(screening)
+}
+
+fn see_less(url: &str) -> SeeLessClient {
+    SeeLessClient::new(url, "see-less-key".into())
 }
 
 #[tokio::test]
 async fn media_runs_on_the_turn_gateway_key() {
-    let (url, seen) = fake_gateway().await;
-    let turn = Arc::new(
-        SynapseClient::new(&url)
-            .unwrap()
-            .with_api_key("synapse_user_product_key".to_string()),
-    );
-    let processor =
-        AttachmentProcessor::new("anthropic/claude-sonnet-5-5".into(), "whisper-1".into());
+    let (url, seen) = fake_gateway("allow").await;
+    let turn = turn_gateway(&url);
+    let processor = processor(ImageScreening::new(Some(see_less(&url)), true));
 
-    let text = processor
+    let processed = processor
         .process_attachments(&[image(), audio()], Some(&turn))
         .await
         .unwrap();
+    assert!(!processed.refused);
+    let text = processed.text;
 
     assert!(text.contains("a cat"), "{text}");
     assert!(text.contains("hello there"), "{text}");
@@ -117,4 +143,65 @@ async fn media_runs_on_the_turn_gateway_key() {
             .all(|auth| auth == "Bearer synapse_user_product_key"),
         "{seen:?}"
     );
+}
+
+#[tokio::test]
+async fn a_refused_image_never_reaches_a_model() {
+    for verdict in ["block", "review", "maybe"] {
+        let (url, seen) = fake_gateway(verdict).await;
+        let turn = turn_gateway(&url);
+        let processor = processor(ImageScreening::new(Some(see_less(&url)), false));
+
+        let processed = processor
+            .process_attachments(&[image(), audio()], Some(&turn))
+            .await
+            .unwrap();
+
+        assert!(processed.refused, "{verdict}");
+        assert!(
+            processed.text.contains(REFUSED_IMAGE_NOTE),
+            "{}",
+            processed.text
+        );
+        assert!(!processed.text.contains("a cat"), "{}", processed.text);
+        // Only the transcription ran; the image was never sent to the model
+        assert!(processed.text.contains("hello there"), "{}", processed.text);
+        assert_eq!(seen.lock().unwrap().len(), 1, "{verdict}");
+    }
+}
+
+#[tokio::test]
+async fn without_see_less_cloud_refuses_every_image() {
+    let (url, seen) = fake_gateway("allow").await;
+    let turn = turn_gateway(&url);
+
+    for processor in [
+        processor(ImageScreening::new(None, true)),
+        // A processor never told how to screen refuses too
+        AttachmentProcessor::new("anthropic/claude-sonnet-5-5".into(), "whisper-1".into()),
+    ] {
+        let processed = processor
+            .process_attachments(&[image()], Some(&turn))
+            .await
+            .unwrap();
+        assert!(processed.refused);
+        assert_eq!(processed.text, REFUSED_IMAGE_NOTE);
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_see_less_self_hosted_takes_images_unscreened() {
+    let (url, seen) = fake_gateway("block").await;
+    let turn = turn_gateway(&url);
+    let processor = processor(ImageScreening::new(None, false));
+
+    let processed = processor
+        .process_attachments(&[image()], Some(&turn))
+        .await
+        .unwrap();
+
+    assert!(!processed.refused);
+    assert!(processed.text.contains("a cat"), "{}", processed.text);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

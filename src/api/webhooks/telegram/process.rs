@@ -391,14 +391,26 @@ pub async fn process_telegram_message(
     let content_with_attachments = if msg.attachments.is_empty() {
         content.clone()
     } else if let Some(ref ap) = state.attachment_processor {
-        let attachment_text = ap
+        let processed = ap
             .process_attachments(&msg.attachments, gateway.as_ref())
             .await
             .unwrap_or_default();
-        if attachment_text.is_empty() {
+
+        // Tell the sender straight away when screening left something out
+        if processed.refused {
+            let _ = telegram
+                .send_message(
+                    message.chat.id,
+                    crate::attachments::REFUSED_REPLY,
+                    Some(message.message_id),
+                )
+                .await;
+        }
+
+        if processed.text.is_empty() {
             content.clone()
         } else {
-            format!("{content}\n\n{attachment_text}")
+            format!("{content}\n\n{}", processed.text)
         }
     } else {
         content.clone()

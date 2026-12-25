@@ -742,7 +742,10 @@ impl Daemon {
                 self.config.voice.stt_model.clone(),
             )
             .with_max_video_frames(self.config.media.max_video_frames)
-            .with_operator_gateway(operator_gateway),
+            .with_operator_gateway(operator_gateway)
+            .with_image_screening(crate::attachments::ImageScreening::from_env(
+                self.config.cloud_mode,
+            )),
         );
 
         // Construct local key store for self-hosted provider management
@@ -2603,15 +2606,27 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
             msg.content.clone()
         } else {
             // Process attachments (images via vision, audio via STT)
-            let attachment_text = attachment_processor
+            let processed = attachment_processor
                 .process_attachments(&msg.attachments, attachment_processor.operator_gateway())
                 .await
                 .unwrap_or_default();
 
-            if attachment_text.is_empty() {
+            // Tell the sender straight away when screening left something out
+            if processed.refused {
+                let notice = OutgoingMessage::reply(
+                    msg.channel_id.clone(),
+                    crate::attachments::REFUSED_REPLY.to_string(),
+                    msg.id.clone(),
+                );
+                if let Err(e) = channel.send(notice).await {
+                    tracing::warn!(error = %e, "refused attachment notice send error");
+                }
+            }
+
+            if processed.text.is_empty() {
                 msg.content.clone()
             } else {
-                format!("{}\n\n{attachment_text}", msg.content)
+                format!("{}\n\n{}", msg.content, processed.text)
             }
         };
 

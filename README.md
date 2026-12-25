@@ -103,6 +103,8 @@ Memory embeddings, fact extraction, and query rewriting always go through a Syna
 
 Image descriptions (config `[media] vision_model`, default `anthropic/claude-sonnet-5-5`), video keyframe descriptions, and audio transcription (config `[voice] stt_model`) also go only through a Synapse gateway, on the same client as memory: the user's product-scoped key in cloud mode, the operator's gateway (`SYNAPSE_URL`) when self-hosted. Beacon never calls a vision or speech-to-text provider directly. Without a gateway, attachments stay as placeholders.
 
+Images and video keyframes from messaging channels are checked by See Less (`SEE_LESS_URL`, `SEE_LESS_API_KEY`) before they are described. Only an explicit `allow` passes: a blocked, flagged, or unchecked image is left out, the sender is told it could not be processed, and a video is left out whole if any keyframe is. Without See Less configured, a cloud gateway refuses every channel image and a self-hosted gateway passes them unscreened, logging a warning at boot. Web chat images are screened by the app before they are sent.
+
 ## Agents and tool servers
 
 On a self-hosted gateway, `[[mcp_servers]]` in `config.toml` adds Model Context Protocol tool servers; their tools reach the model as `mcp_<server>__<tool>`. Each `[[agents]]` entry can set its own `persona_id`, `skill_filter`, `model_override` and `mcp_servers` (the server names it may use; unset means all). Chat channels offer MCP tools only to an agent that names its servers. Without Vortex, the local scheduler runs `agent_run` jobs as the person who scheduled them, optionally as a named `agent`, until the gateway restarts. Details: [Beacon docs](https://docs.omni.dev/products/beacon/skills-and-hooks).
