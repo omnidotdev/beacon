@@ -259,7 +259,9 @@ impl BuiltinMemoryTools {
         let args: ForgetArgs = serde_json::from_str(arguments)
             .map_err(|e| Error::Tool(format!("memory_forget: invalid arguments: {e}")))?;
 
-        let deleted = self.memory_repo.delete(&args.id).await?;
+        // Only this user's: another user's memory is not found, and copies
+        // of it are never touched
+        let deleted = self.memory_repo.delete_for(&self.user_id, &args.id).await?;
 
         let response = if deleted {
             serde_json::json!({ "status": "forgotten", "id": args.id })
@@ -399,6 +401,55 @@ mod tests {
             .await
             .unwrap();
         assert!(result.contains("forgotten"), "result: {result}");
+    }
+
+    /// Store a memory through `tools`, returning its id
+    async fn store_tea(tools: &BuiltinMemoryTools) -> String {
+        let stored = tools
+            .execute("memory_store", r#"{"content":"User prefers tea"}"#)
+            .await
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        stored["id"].as_str().unwrap().to_string()
+    }
+
+    /// Whether `user`'s memory `id` is there and not deleted
+    async fn live(repo: &MemoryRepo, user: &str, id: &str) -> bool {
+        repo.get_without_access_update(user, id)
+            .await
+            .unwrap()
+            .is_some_and(|memory| memory.deleted_at.is_none())
+    }
+
+    #[tokio::test]
+    async fn memory_forget_reaches_only_the_callers_memories() {
+        let pool = crate::db::init_memory().await.unwrap();
+        let users = crate::db::UserRepo::new(pool.clone());
+        users.find_or_create("alice").await.unwrap();
+        users.find_or_create("bob").await.unwrap();
+        let repo = MemoryRepo::new(pool.clone());
+        let alice = BuiltinMemoryTools::new(repo.clone(), None, "alice".into());
+        let bob = BuiltinMemoryTools::new(repo.clone(), None, "bob".into());
+        let alices = store_tea(&alice).await;
+        let bobs = store_tea(&bob).await;
+        let forget = |id: &str| format!(r#"{{"id":"{id}"}}"#);
+
+        // Another user's memory is not found, and stays
+        let result = alice
+            .execute("memory_forget", &forget(&bobs))
+            .await
+            .unwrap();
+        assert!(result.contains("not_found"), "result: {result}");
+        assert!(live(&repo, "bob", &bobs).await);
+
+        // Forgetting one's own leaves another user's with the same content
+        let result = alice
+            .execute("memory_forget", &forget(&alices))
+            .await
+            .unwrap();
+        assert!(result.contains("forgotten"), "result: {result}");
+        assert!(!live(&repo, "alice", &alices).await);
+        assert!(live(&repo, "bob", &bobs).await);
     }
 
     #[tokio::test]

@@ -912,26 +912,52 @@ impl MemoryRepo {
     ///
     /// Returns error if database operation fails
     pub async fn delete(&self, id: &str) -> Result<bool> {
+        self.delete_copies(id, None).await
+    }
+
+    /// [`Self::delete`], for `user_id` only: a memory of another user's is
+    /// not found, and nothing of theirs is touched. For callers acting as a
+    /// user, such as the memory tools
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn delete_for(&self, user_id: &str, id: &str) -> Result<bool> {
+        self.delete_copies(id, Some(user_id)).await
+    }
+
+    /// Delete memory `id` (of `user_id`, when given) and every live copy of
+    /// it its user has
+    async fn delete_copies(&self, id: &str, user_id: Option<&str>) -> Result<bool> {
         let mut tx = self.pool.pool().begin().await?;
+        // The lookup is a write that changes nothing, so the transaction
+        // takes the write lock first: a read first would make SQLite fail
+        // the later writes with "database is locked" when another
+        // connection writes in between, instead of waiting its turn
         let target = sqlx::query(
-            "SELECT user_id, content_hash FROM memories WHERE id = $1 AND deleted_at IS NULL",
+            "UPDATE memories SET content_hash = content_hash \
+             WHERE id = $1 AND deleted_at IS NULL AND user_id = COALESCE($2, user_id) \
+             RETURNING user_id, content_hash",
         )
         .bind(id.to_string())
+        .bind(user_id.map(str::to_string))
         .fetch_optional(&mut *tx)
         .await?;
-        let copies: Option<(String, Option<String>)> = target
-            .map(|row| Ok::<_, sqlx::Error>((row.try_get(0)?, row.try_get(1)?)))
-            .transpose()?;
-        let deleted = match copies {
-            Some((user_id, Some(hash))) => {
+        let Some(row) = target else {
+            return Ok(false);
+        };
+        let owner: String = row.try_get(0)?;
+        let hash: Option<String> = row.try_get(1)?;
+        let deleted = match hash {
+            Some(hash) => {
                 Self::delete_where(
                     &mut tx,
                     "user_id = $1 AND (id = $2 OR content_hash = $3)",
-                    &[&user_id, id, &hash],
+                    &[&owner, id, &hash],
                 )
                 .await?
             }
-            _ => Self::delete_where(&mut tx, "id = $1", &[id]).await?,
+            None => Self::delete_where(&mut tx, "user_id = $1 AND id = $2", &[&owner, id]).await?,
         };
         tx.commit().await?;
         Ok(deleted > 0)
@@ -1098,10 +1124,8 @@ impl MemoryRepo {
     /// Mark the pushed `sent` memories as synced at the `updated_at` they
     /// were sent with, each only if it is still exactly as it was sent: one
     /// edited or deleted while the push was out stays unsynced, so the next
-    /// push sends the change. Each also records the id the sync API keeps it
-    /// under (`cloud_ids`, by memory id), which is another memory's when the
-    /// API merged it into one with the same content, so a delete of that
-    /// memory from any device finds this one
+    /// push sends the change. The sync API keeps each memory under its own
+    /// id, so there is nothing else to record
     ///
     /// # Errors
     ///
