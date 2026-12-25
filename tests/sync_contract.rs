@@ -142,8 +142,14 @@ impl Cloud {
             .position(|row| !row.deleted && row.hash == hash)
     }
 
-    /// Apply one pushed memory
-    fn push(&mut self, item: &Value) {
+    /// The API's id for the memory first pushed as `id`
+    fn cloud_id_of(id: &str) -> String {
+        format!("cloud-{id}")
+    }
+
+    /// Apply one pushed memory, and say where it went: the API id of the
+    /// memory it is kept as, unless it was a delete of one never stored
+    fn push(&mut self, item: &Value) -> Option<String> {
         let id = item["gatewayMemoryId"].as_str().unwrap_or_default();
         let content = item["content"].as_str().unwrap_or_default();
         let deleted = !item["deletedAt"].is_null();
@@ -160,14 +166,17 @@ impl Cloud {
             self.rows[i].aliases.push(id.to_string());
         }
         match found {
-            None if deleted => {}
-            None => self.rows.push(CloudRow {
-                id: id.to_string(),
-                aliases: Vec::new(),
-                content: content.to_string(),
-                hash: hash.unwrap_or_default(),
-                deleted: false,
-            }),
+            None if deleted => return None,
+            None => {
+                self.rows.push(CloudRow {
+                    id: id.to_string(),
+                    aliases: Vec::new(),
+                    content: content.to_string(),
+                    hash: hash.unwrap_or_default(),
+                    deleted: false,
+                });
+                return Some(Self::cloud_id_of(id));
+            }
             Some(i) if self.rows[i].deleted => {}
             Some(i) if deleted => {
                 let row = &mut self.rows[i];
@@ -181,6 +190,7 @@ impl Cloud {
                 row.hash = hash.unwrap_or_default();
             }
         }
+        found.map(|i| Self::cloud_id_of(&self.rows[i].id))
     }
 
     /// The row a gateway knows as `id`
@@ -251,13 +261,20 @@ async fn graphql(
         }
         "PushMemories" => {
             let input = variables["input"].as_array().cloned().unwrap_or_default();
-            {
+            let placed: Vec<Value> = {
                 let mut cloud = api.cloud.lock().unwrap();
-                for item in &input {
-                    cloud.push(item);
-                }
-            }
-            json!({ "pushMemories": { "pushed": input.len(), "updated": 0, "duplicates": 0 } })
+                input
+                    .iter()
+                    .filter_map(|item| {
+                        cloud.push(item).map(
+                            |id| json!({ "gatewayMemoryId": item["gatewayMemoryId"], "id": id }),
+                        )
+                    })
+                    .collect()
+            };
+            json!({ "pushMemories": {
+                "pushed": input.len(), "updated": 0, "duplicates": 0, "memories": placed,
+            } })
         }
         "MemoriesSince" if api.signed_out => json!({ "observer": null }),
         "MemoriesSince" => {
@@ -536,6 +553,17 @@ async fn pushed_memory(db: &DbPool, content: &str) -> Memory {
     memory
 }
 
+/// `memory` under the id the stand-in gave its gateway id when that was
+/// pushed, as the real API sends its own memory back
+fn as_pushed(mut memory: Value) -> Value {
+    let gateway_id = memory["gatewayMemoryId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    memory["id"] = json!(format!("cloud-{gateway_id}"));
+    memory
+}
+
 /// A page holding `memories`, the last one
 fn last_page(memories: &[Value]) -> Value {
     json!({ "memories": memories, "cursor": "2026-12-10T00:00:00.000Z|end", "hasMore": false })
@@ -571,7 +599,7 @@ async fn a_delete_made_elsewhere_does_not_wedge_the_pull() {
     let mut tombstone = remote(1, &memory.id, "", "2999-01-01T00:00:00.000Z");
     tombstone["contentHash"] = json!("deleted:0b6f2b8e-2f43-4f7e-9d43-000000000001");
     tombstone["deletedAt"] = json!("2999-01-01T00:00:00.000Z");
-    let (_, addr) = serve(vec![last_page(&[tombstone])], false).await;
+    let (_, addr) = serve(vec![last_page(&[as_pushed(tombstone)])], false).await;
 
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
     let repo = MemoryRepo::new(db.clone());
@@ -736,7 +764,11 @@ async fn a_delete_goes_out_by_id_and_a_pull_never_brings_it_back() {
 async fn a_delete_made_elsewhere_is_applied_here() {
     let db = database().await;
     let memory = pushed_memory(&db, "Shared detail").await;
-    let page = last_page(&[deleted_remote(1, &memory.id, "2999-01-01T00:00:00.000Z")]);
+    let page = last_page(&[as_pushed(deleted_remote(
+        1,
+        &memory.id,
+        "2999-01-01T00:00:00.000Z",
+    ))]);
     let (_, addr) = serve(vec![page], false).await;
     client(addr).pull_changes(&db).await.unwrap();
 
@@ -774,9 +806,19 @@ async fn a_memory_learned_again_survives_the_old_delete() {
 
 #[tokio::test]
 async fn a_delete_of_a_memory_two_devices_share_is_applied_here() {
-    // Learned here too, so the API merged this copy into another device's
+    // Learned here too, before this gateway pushed it: the pull finds this
+    // copy by its content
     let db = database().await;
-    let mine = pushed_memory(&db, "Shared fact").await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let mine = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Shared fact".to_string(),
+    );
+    MemoryRepo::new(db.clone()).add(&mine).await.unwrap();
     let theirs = remote(
         1,
         "mem_other_device",
@@ -1078,5 +1120,103 @@ async fn a_deleted_accounts_memories_are_deleted_in_the_cloud() {
     assert!(
         repo.account_deletes(OWNER).await.unwrap().is_empty(),
         "sent once"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_under_a_third_devices_id_reaches_the_copy_merged_here() {
+    // Device A stored the memory as a1; this gateway learned it as b1, and
+    // its push merged into a1's memory
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let repo = MemoryRepo::new(db.clone());
+    let b1 = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Known three ways".to_string(),
+    );
+    repo.add(&b1).await.unwrap();
+
+    let tombstone = {
+        let mut memory = deleted_remote(1, "mem_a1", "2999-01-01T00:00:00.000Z");
+        memory["id"] = json!("cloud-mem_a1");
+        memory
+    };
+    let (api, addr) = serve(vec![last_page(&[tombstone])], false).await;
+    api.cloud.lock().unwrap().push(&json!({
+        "gatewayMemoryId": "mem_a1",
+        "content": "Known three ways",
+        "deletedAt": null,
+    }));
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(
+        row(&db, &b1.id).await.unwrap().cloud_id.as_deref(),
+        Some("cloud-mem_a1"),
+        "the push answer names the memory it merged into"
+    );
+
+    // Device C learned it as c1 too and deletes it there: the API deletes
+    // a1's memory, and its tombstone names a1, neither id this gateway has
+    let a1_deleted = {
+        let mut cloud = api.cloud.lock().unwrap();
+        cloud.push(&json!({ "gatewayMemoryId": "mem_c1", "content": "Known three ways", "deletedAt": null }));
+        cloud.push(&json!({ "gatewayMemoryId": "mem_c1", "content": "", "deletedAt": "2999-01-01T00:00:00.000Z" }));
+        cloud.row("mem_a1").unwrap().deleted
+    };
+    assert!(a1_deleted);
+    client(addr).pull_changes(&db).await.unwrap();
+
+    let gone = row(&db, &b1.id).await.unwrap();
+    assert!(gone.deleted_at.is_some(), "b1 is deleted here too");
+    assert_eq!(gone.content, "");
+    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_deleted_accounts_memories_are_not_pulled_back_before_their_deletes_go_out() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Account gone").await;
+    let users = UserRepo::new(db.clone());
+    users.delete(OWNER).await.unwrap();
+    // The same user signs up again before the deletes went out
+    users.find_or_create(OWNER).await.unwrap();
+
+    let live = remote(1, &memory.id, "Account gone", "2999-01-01T00:00:00.000Z");
+    let (api, addr) = serve_with(
+        vec![last_page(std::slice::from_ref(&live))],
+        false,
+        None,
+        true,
+    )
+    .await;
+    assert!(
+        client(addr).full_sync(&db).await.is_err(),
+        "the push failed"
+    );
+    assert!(
+        !received(&api)
+            .iter()
+            .any(|r| r.operation == "MemoriesSince"),
+        "no pull while the deletes wait"
+    );
+    assert!(row(&db, &memory.id).await.is_none());
+
+    // A pull for another user skips the deleted account's ids too
+    users.find_or_create("someone-else").await.unwrap();
+    let (_, addr) = serve(vec![last_page(&[live])], false).await;
+    SyncClient::new(&format!("http://{addr}/"), DEVICE, "someone-else")
+        .with_auth_token(TOKEN.to_string())
+        .pull_changes(&db)
+        .await
+        .unwrap();
+    assert!(
+        MemoryRepo::new(db.clone())
+            .get_any_without_access_update(&memory.id)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

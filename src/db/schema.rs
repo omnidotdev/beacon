@@ -822,6 +822,13 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             deleted_at TEXT NOT NULL
         );
 
+        -- Memory sync's own settings, such as the device id this gateway
+        -- syncs as when BEACON_DEVICE_ID is unset
+        CREATE TABLE IF NOT EXISTS memory_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         PRAGMA user_version = 24;
         ",
     )
@@ -912,6 +919,11 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             user_id TEXT NOT NULL,
             content_hash TEXT,
             deleted_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS memory_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
         ",
     )

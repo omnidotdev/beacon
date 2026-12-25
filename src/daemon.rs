@@ -466,9 +466,19 @@ impl Daemon {
             sync_config = None;
         }
         if let Some(sync_config) = sync_config {
+            // Without BEACON_DEVICE_ID, the id made at the first start, so
+            // the API sees one device across restarts
+            let device_id = match &sync_config.device_id {
+                Some(id) => id.clone(),
+                None => {
+                    db::MemoryRepo::new(self.db.clone())
+                        .sync_device_id(&format!("gw_{}", uuid::Uuid::new_v4()))
+                        .await?
+                }
+            };
             let sync_client = crate::sync::SyncClient::new(
                 &sync_config.api_url,
-                &sync_config.device_id,
+                &device_id,
                 &sync_config.user_id,
             )
             .with_auth_token(sync_config.token.clone());
@@ -477,7 +487,7 @@ impl Daemon {
 
             tracing::info!(
                 api_url = %sync_config.api_url,
-                device_id = %sync_config.device_id,
+                device_id = %device_id,
                 interval_secs = sync_interval,
                 "memory sync enabled"
             );

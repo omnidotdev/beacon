@@ -704,8 +704,9 @@ pub struct SyncConfig {
     /// Cloud API URL for memory sync
     pub api_url: String,
 
-    /// Unique device identifier for this gateway instance
-    pub device_id: String,
+    /// The device id this gateway syncs as, from `BEACON_DEVICE_ID`. Unset,
+    /// the gateway makes one once and keeps it in its database
+    pub device_id: Option<String>,
 
     /// Sync interval in seconds (default: 300 = 5 minutes)
     pub interval_secs: u64,
@@ -746,9 +747,7 @@ impl SyncConfig {
             );
             return None;
         };
-        let device_id = env("BEACON_DEVICE_ID")
-            .and_then(|id| non_blank(&id))
-            .unwrap_or_else(|| format!("gw_{}", uuid::Uuid::new_v4()));
+        let device_id = env("BEACON_DEVICE_ID").and_then(|id| non_blank(&id));
         // At least a second: a zero interval would panic the sync timer
         let interval_secs = env("BEACON_SYNC_INTERVAL")
             .and_then(|secs| secs.trim().parse::<u64>().ok())

@@ -1,5 +1,8 @@
 //! HTTP client for syncing memories with the cloud API
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::db::{AccountDelete, DbPool, Memory, MemoryCategory, MemoryRepo, UserRepo};
@@ -20,8 +23,18 @@ pub struct SyncClient {
 
 /// The `pushMemories` mutation, sent with its input as a variable
 const PUSH_MUTATION: &str = "mutation PushMemories($input: [PushMemoryInput!]!) {
-  pushMemories(input: $input) { pushed updated duplicates }
+  pushMemories(input: $input) { pushed updated duplicates memories { gatewayMemoryId id } }
 }";
+
+/// Longest one sync request may take, so a stalled API cannot hang the
+/// sync loop
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest connecting to the sync API may take
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much of an API error's body goes into the error and the log
+const ERROR_BODY_CHARS: usize = 500;
 
 /// The signed-in user's memories changed since a cursor
 const PULL_QUERY: &str = "query MemoriesSince($since: String!, $deviceId: String!) {
@@ -85,6 +98,17 @@ struct PushResult {
     pushed: usize,
     updated: usize,
     duplicates: usize,
+    /// Where each pushed memory went
+    #[serde(default)]
+    memories: Vec<PushedMemory>,
+}
+
+/// The id the API keeps a pushed memory under, by the id it was pushed as
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushedMemory {
+    gateway_memory_id: String,
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,17 +258,18 @@ fn push_input(memory: &Memory, device_id: &str) -> Option<PushMemoryInput> {
     })
 }
 
-/// A deleted account's memory delete as the API's push input, or `None`
-/// when its delete time is unreadable
-fn account_delete_input(delete: &AccountDelete, device_id: &str) -> Option<PushMemoryInput> {
-    let Some(deleted_at) = utc_rfc3339(&delete.deleted_at) else {
+/// A deleted account's memory delete as the API's push input. One with a
+/// delete time the API cannot read goes out with the current time: the
+/// account and its memories are gone, so the delete must still reach the API
+fn account_delete_input(delete: &AccountDelete, device_id: &str) -> PushMemoryInput {
+    let deleted_at = utc_rfc3339(&delete.deleted_at).unwrap_or_else(|| {
         tracing::warn!(
             memory_id = %delete.memory_id,
-            "account delete has a time the sync API cannot read; not sent"
+            "account delete has a time the sync API cannot read; sent with the current time"
         );
-        return None;
-    };
-    Some(PushMemoryInput {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    });
+    PushMemoryInput {
         gateway_memory_id: delete.memory_id.clone(),
         category: MemoryCategory::Fact.to_string(),
         content: String::new(),
@@ -258,7 +283,15 @@ fn account_delete_input(delete: &AccountDelete, device_id: &str) -> Option<PushM
         created_at: deleted_at.clone(),
         updated_at: deleted_at.clone(),
         deleted_at: Some(deleted_at),
-    })
+    }
+}
+
+/// At most [`ERROR_BODY_CHARS`] of `body`, marked when cut
+fn capped(body: &str) -> String {
+    match body.char_indices().nth(ERROR_BODY_CHARS) {
+        Some((end, _)) => format!("{}...", &body[..end]),
+        None => body.to_string(),
+    }
 }
 
 impl SyncClient {
@@ -270,7 +303,14 @@ impl SyncClient {
             api_url: api_url.trim_end_matches('/').to_string(),
             device_id: device_id.to_string(),
             user_id: user_id.to_string(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "memory sync HTTP client without timeouts");
+                    reqwest::Client::new()
+                }),
             auth_token: None,
         }
     }
@@ -304,7 +344,7 @@ impl SyncClient {
         for batch in account.chunks(PUSH_BATCH) {
             let input: Vec<PushMemoryInput> = batch
                 .iter()
-                .filter_map(|delete| account_delete_input(delete, &self.device_id))
+                .map(|delete| account_delete_input(delete, &self.device_id))
                 .collect();
             self.push(&input).await?;
             let ids: Vec<String> = batch.iter().map(|d| d.memory_id.clone()).collect();
@@ -320,8 +360,8 @@ impl SyncClient {
                 .iter()
                 .filter_map(|m| push_input(m, &self.device_id).map(|input| (input, (*m).clone())))
                 .unzip();
-            self.push(&input).await?;
-            repo.mark_synced(&ready).await?;
+            let cloud_ids = self.push(&input).await?;
+            repo.mark_synced(&ready, &cloud_ids).await?;
             sent += ready.len();
         }
 
@@ -331,10 +371,11 @@ impl SyncClient {
         Ok(sent)
     }
 
-    /// Send one `pushMemories` request, unless `input` is empty
-    async fn push(&self, input: &[PushMemoryInput]) -> Result<()> {
+    /// Send one `pushMemories` request, unless `input` is empty, and read
+    /// the id the API keeps each memory under, by the id it was pushed as
+    async fn push(&self, input: &[PushMemoryInput]) -> Result<HashMap<String, String>> {
         if input.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         let result = self
             .graphql::<PushMemoriesData>(
@@ -350,7 +391,11 @@ impl SyncClient {
             duplicates = result.duplicates,
             "pushed memory changes to cloud"
         );
-        Ok(())
+        Ok(result
+            .memories
+            .into_iter()
+            .map(|memory| (memory.gateway_memory_id, memory.id))
+            .collect())
     }
 
     /// Pull changes from the cloud API
@@ -367,6 +412,12 @@ impl SyncClient {
     /// did not accept the sign-in token
     pub async fn pull_changes(&self, db: &DbPool) -> Result<usize> {
         let repo = MemoryRepo::new(db.clone());
+        // A deleted account's deletes go out first: until then, a pull would
+        // bring its memories back from the API
+        if !repo.account_deletes(&self.user_id).await?.is_empty() {
+            tracing::info!("memory sync pull waits for a deleted account's deletes to go out");
+            return Ok(0);
+        }
         // Pulled memories belong to the sync user, who has to be a user of
         // this gateway already
         if UserRepo::new(db.clone())
@@ -405,39 +456,32 @@ impl SyncClient {
 
             for remote in &result.memories {
                 let memory = remote_to_memory(remote, &self.user_id, &self.device_id);
-                let local = repo
-                    .get_without_access_update(&self.user_id, &memory.id)
-                    .await?;
-                match (local, memory.deleted_at.as_deref()) {
-                    // Deleted elsewhere: delete it here too. A deleted
+                // A deleted account's memory, its delete not out yet
+                if repo.is_account_delete(&memory.id).await? {
+                    continue;
+                }
+                if let Some(deleted_at) = memory.deleted_at.as_deref() {
+                    // Deleted elsewhere: delete every copy here, by its id
+                    // or by the API memory it went into (a delete under
+                    // another device's id names that memory). A deleted
                     // memory stays deleted for its id (beacon-api keeps the
                     // same rule); content learned again has a new id
-                    (Some(local), Some(deleted_at)) => {
-                        if local.deleted_at.is_none() {
-                            repo.apply_remote_delete(&self.user_id, &local.id, deleted_at)
-                                .await?;
-                        }
-                    }
+                    repo.apply_remote_delete_of(&self.user_id, &memory.id, &remote.id, deleted_at)
+                        .await?;
+                    total_pulled += 1;
+                    continue;
+                }
+                match repo
+                    .get_without_access_update(&self.user_id, &memory.id)
+                    .await?
+                {
                     // Deleted here and not pushed yet: the delete wins
-                    (Some(local), None) if local.deleted_at.is_some() => {}
-                    (Some(local), None) => {
+                    Some(local) if local.deleted_at.is_some() => {}
+                    Some(local) => {
                         repo.upsert_from_remote(&merge_memory(&local, &memory))
                             .await?;
                     }
-                    // A delete under another device's id: this gateway's
-                    // copy, if the API merged one into that memory, is the
-                    // one that pulled it as its `cloud_id`
-                    (None, Some(deleted_at)) => {
-                        if let Some(local) = repo
-                            .find_by_cloud_id(&self.user_id, &remote.id)
-                            .await?
-                            .filter(|local| local.deleted_at.is_none())
-                        {
-                            repo.apply_remote_delete(&self.user_id, &local.id, deleted_at)
-                                .await?;
-                        }
-                    }
-                    (None, None) => {
+                    None => {
                         repo.upsert_from_remote(&memory).await?;
                     }
                 }
@@ -469,8 +513,8 @@ impl SyncClient {
     }
 
     /// The key the pull cursor is kept under: the sync API and the sync
-    /// user, whose memories the cursor walks. Not the device id, which is
-    /// made fresh at each start when `BEACON_DEVICE_ID` is unset
+    /// user, whose memories the cursor walks. Not the device id, which
+    /// changes when `BEACON_DEVICE_ID` does
     fn cursor_scope(&self) -> String {
         format!("{}#{}", self.api_url, self.user_id)
     }
@@ -521,7 +565,10 @@ impl SyncClient {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::Database(format!("sync API error {status}: {body}")));
+            return Err(Error::Database(format!(
+                "sync API error {status}: {}",
+                capped(&body)
+            )));
         }
 
         response.json::<GraphQlResponse<T>>().await?.into_data(what)
@@ -657,6 +704,28 @@ mod tests {
         memory.updated_at = "2026-12-24 10:00:00".to_string();
         memory.deleted_at = Some("soon".to_string());
         assert!(push_input(&memory, "device-a").is_none());
+    }
+
+    #[test]
+    fn an_account_delete_with_an_unreadable_time_still_goes_out() {
+        let delete = crate::db::AccountDelete {
+            memory_id: "mem_gone".to_string(),
+            content_hash: Some("h".to_string()),
+            deleted_at: "soon".to_string(),
+        };
+        let input = super::account_delete_input(&delete, "device-a");
+        let sent = input.deleted_at.expect("a delete time");
+        assert!(crate::db::parse_timestamp(&sent).is_some(), "{sent}");
+        assert_eq!(input.content_hash.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn an_api_error_body_is_cut_short() {
+        let long = "é".repeat(600);
+        let cut = super::capped(&long);
+        assert_eq!(cut.chars().count(), super::ERROR_BODY_CHARS + 3);
+        assert!(cut.ends_with("..."));
+        assert_eq!(super::capped("short"), "short");
     }
 
     #[test]
