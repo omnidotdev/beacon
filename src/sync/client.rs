@@ -1,10 +1,8 @@
 //! HTTP client for syncing memories with the cloud API
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
-use crate::db::{DbPool, Memory, MemoryCategory, MemoryRepo, UserRepo};
+use crate::db::{AccountDelete, DbPool, Memory, MemoryCategory, MemoryRepo, UserRepo};
 use crate::{Error, Result};
 
 use super::merge::merge_memory;
@@ -39,32 +37,12 @@ const PULL_QUERY: &str = "query MemoriesSince($since: String!, $deviceId: String
   }
 }";
 
-/// How many deletes one request carries
-const DELETE_BATCH: usize = 50;
+/// How many memories one push request carries: under the API's limit of
+/// 500 a push, and small enough that a failed request costs little
+pub const PUSH_BATCH: usize = 200;
 
-/// One `deleteMemory` per memory in `batch`, aliased `d0`, `d1`, ... with
-/// their ids as variables
-fn delete_mutation(batch: &[&Memory]) -> (String, serde_json::Value) {
-    let params: Vec<String> = (0..batch.len())
-        .map(|i| format!("$id{i}: String!"))
-        .collect();
-    let fields: Vec<String> = (0..batch.len())
-        .map(|i| format!("d{i}: deleteMemory(gatewayMemoryId: $id{i})"))
-        .collect();
-    let variables: serde_json::Map<String, serde_json::Value> = batch
-        .iter()
-        .enumerate()
-        .map(|(i, memory)| (format!("id{i}"), memory.id.clone().into()))
-        .collect();
-    (
-        format!(
-            "mutation DeleteMemories({}) {{ {} }}",
-            params.join(", "),
-            fields.join(" ")
-        ),
-        variables.into(),
-    )
-}
+/// The documents the client sends, for checks against the API's limits
+pub const DOCUMENTS: [&str; 2] = [PUSH_MUTATION, PULL_QUERY];
 
 /// One memory as the API's `PushMemoryInput` takes it
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +51,10 @@ struct PushMemoryInput {
     gateway_memory_id: String,
     category: String,
     content: String,
+    /// For a delete, the hash of the content the memory had, so the API can
+    /// find a copy it holds under another device's id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_hash: Option<String>,
     /// A JSON array, encoded as a string
     tags: String,
     pinned: bool,
@@ -185,20 +167,98 @@ pub fn token_subject(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `stamp` as RFC 3339 in UTC; the database writes `YYYY-MM-DD HH:MM:SS`
-/// (UTC, no zone), which the API would otherwise read as its local time
-fn utc_rfc3339(stamp: &str) -> String {
-    use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+/// `stamp` as RFC 3339 in UTC, or `None` when it is not a time; the
+/// database writes `YYYY-MM-DD HH:MM:SS` (UTC, no zone), which the API would
+/// otherwise read as its local time
+fn utc_rfc3339(stamp: &str) -> Option<String> {
+    crate::db::parse_timestamp(stamp)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
 
-    DateTime::parse_from_rfc3339(stamp)
-        .map(|at| at.with_timezone(&Utc))
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.f").map(|at| at.and_utc())
-        })
-        .map_or_else(
-            |_| stamp.to_string(),
-            |at| at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        )
+/// `memory` as the API's push input, or `None` (with a warning) when one of
+/// its times is unreadable: the API would refuse the whole push for it. A
+/// deleted memory goes out with no content, only the hash it had
+fn push_input(memory: &Memory, device_id: &str) -> Option<PushMemoryInput> {
+    let deleted_at = memory.deleted_at.as_deref().map(utc_rfc3339);
+    let (Some(updated_at), false) = (
+        utc_rfc3339(&memory.updated_at),
+        matches!(deleted_at, Some(None)),
+    ) else {
+        tracing::warn!(
+            memory_id = %memory.id,
+            "memory has a time the sync API cannot read; not sent"
+        );
+        return None;
+    };
+    let deleted_at = deleted_at.flatten();
+    let deleted = deleted_at.is_some();
+    Some(PushMemoryInput {
+        gateway_memory_id: memory.id.clone(),
+        category: memory.category.to_string(),
+        content: if deleted {
+            String::new()
+        } else {
+            memory.content.clone()
+        },
+        content_hash: if deleted {
+            memory.content_hash.clone()
+        } else {
+            None
+        },
+        tags: if deleted {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&memory.tags).unwrap_or_else(|_| "[]".to_string())
+        },
+        pinned: memory.pinned,
+        access_count: memory.access_count,
+        source_session_id: if deleted {
+            None
+        } else {
+            memory.source_session_id.clone()
+        },
+        source_channel: if deleted {
+            None
+        } else {
+            memory.source_channel.clone()
+        },
+        origin_device_id: memory
+            .origin_device_id
+            .clone()
+            .or_else(|| Some(device_id.to_string())),
+        created_at: memory
+            .created_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        updated_at,
+        deleted_at,
+    })
+}
+
+/// A deleted account's memory delete as the API's push input, or `None`
+/// when its delete time is unreadable
+fn account_delete_input(delete: &AccountDelete, device_id: &str) -> Option<PushMemoryInput> {
+    let Some(deleted_at) = utc_rfc3339(&delete.deleted_at) else {
+        tracing::warn!(
+            memory_id = %delete.memory_id,
+            "account delete has a time the sync API cannot read; not sent"
+        );
+        return None;
+    };
+    Some(PushMemoryInput {
+        gateway_memory_id: delete.memory_id.clone(),
+        category: MemoryCategory::Fact.to_string(),
+        content: String::new(),
+        content_hash: delete.content_hash.clone(),
+        tags: "[]".to_string(),
+        pinned: false,
+        access_count: 0,
+        source_session_id: None,
+        source_channel: None,
+        origin_device_id: Some(device_id.to_string()),
+        created_at: deleted_at.clone(),
+        updated_at: deleted_at.clone(),
+        deleted_at: Some(deleted_at),
+    })
 }
 
 impl SyncClient {
@@ -224,82 +284,73 @@ impl SyncClient {
 
     /// Push the sync user's local changes to the cloud API
     ///
-    /// Sends the user's memories where `updated_at > synced_at` (or
-    /// `synced_at` is NULL): live ones through `pushMemories`, deleted ones
-    /// by id through `deleteMemory`, which needs none of their content and
-    /// stamps the delete with the API's clock. Each is marked synced only if
-    /// nothing changed it while the push was out. Other users' memories
-    /// never leave the gateway
+    /// Takes the user's unsynced memories (never synced, or changed since)
+    /// and sends them through `pushMemories`, at most [`PUSH_BATCH`] a
+    /// request: deletes first, then live memories. In the other order, a
+    /// memory deleted and learned again before a sync would go out live
+    /// first, merge into the cloud copy of the deleted one, and be removed
+    /// by its delete right after. Each is marked synced only if nothing
+    /// changed it while the push was out. A deleted account's deletes go
+    /// first of all. Other users' memories never leave the gateway
     ///
     /// # Errors
     ///
     /// Returns error if database query or API call fails
     pub async fn push_changes(&self, db: &DbPool) -> Result<usize> {
         let repo = MemoryRepo::new(db.clone());
-        let unsynced = repo.unsynced_for(&self.user_id).await?;
+        let mut sent = 0;
 
-        if unsynced.is_empty() {
-            tracing::debug!("no unsynced memories to push");
-            return Ok(0);
-        }
-
-        // From here the API may hold a copy, so a delete must leave a
-        // tombstone even if this push never reports back
-        let ids: Vec<&str> = unsynced.iter().map(|m| m.id.as_str()).collect();
-        repo.mark_push_attempted(&ids).await?;
-
-        let (deleted, live): (Vec<&Memory>, Vec<&Memory>) =
-            unsynced.iter().partition(|m| m.deleted_at.is_some());
-
-        if !live.is_empty() {
-            let input: Vec<PushMemoryInput> = live
+        let account = repo.account_deletes(&self.user_id).await?;
+        for batch in account.chunks(PUSH_BATCH) {
+            let input: Vec<PushMemoryInput> = batch
                 .iter()
-                .map(|m| PushMemoryInput {
-                    gateway_memory_id: m.id.clone(),
-                    category: m.category.to_string(),
-                    content: m.content.clone(),
-                    tags: serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string()),
-                    pinned: m.pinned,
-                    access_count: m.access_count,
-                    source_session_id: m.source_session_id.clone(),
-                    source_channel: m.source_channel.clone(),
-                    origin_device_id: m
-                        .origin_device_id
-                        .clone()
-                        .or_else(|| Some(self.device_id.clone())),
-                    created_at: utc_rfc3339(&m.created_at.to_rfc3339()),
-                    updated_at: utc_rfc3339(&m.updated_at),
-                    deleted_at: None,
-                })
+                .filter_map(|delete| account_delete_input(delete, &self.device_id))
                 .collect();
-            let result = self
-                .graphql::<PushMemoriesData>(
-                    PUSH_MUTATION,
-                    serde_json::json!({ "input": input }),
-                    "push",
-                )
-                .await?
-                .push_memories;
-            tracing::info!(
-                pushed = result.pushed,
-                updated = result.updated,
-                duplicates = result.duplicates,
-                "pushed memory changes to cloud"
-            );
+            self.push(&input).await?;
+            let ids: Vec<String> = batch.iter().map(|d| d.memory_id.clone()).collect();
+            repo.clear_account_deletes(&ids).await?;
+            sent += input.len();
         }
 
-        for batch in deleted.chunks(DELETE_BATCH) {
-            let (mutation, variables) = delete_mutation(batch);
-            // Whether the API held each one; either way it now has the delete
-            self.graphql::<HashMap<String, bool>>(&mutation, variables, "delete")
-                .await?;
-        }
-        if !deleted.is_empty() {
-            tracing::info!(count = deleted.len(), "pushed memory deletes to cloud");
+        let claimed = repo.claim_unsynced(&self.user_id).await?;
+        let (deleted, live): (Vec<&Memory>, Vec<&Memory>) =
+            claimed.iter().partition(|m| m.deleted_at.is_some());
+        for batch in deleted.chunks(PUSH_BATCH).chain(live.chunks(PUSH_BATCH)) {
+            let (input, ready): (Vec<PushMemoryInput>, Vec<Memory>) = batch
+                .iter()
+                .filter_map(|m| push_input(m, &self.device_id).map(|input| (input, (*m).clone())))
+                .unzip();
+            self.push(&input).await?;
+            repo.mark_synced(&ready).await?;
+            sent += ready.len();
         }
 
-        repo.mark_synced(&unsynced).await?;
-        Ok(unsynced.len())
+        if sent == 0 {
+            tracing::debug!("no unsynced memories to push");
+        }
+        Ok(sent)
+    }
+
+    /// Send one `pushMemories` request, unless `input` is empty
+    async fn push(&self, input: &[PushMemoryInput]) -> Result<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let result = self
+            .graphql::<PushMemoriesData>(
+                PUSH_MUTATION,
+                serde_json::json!({ "input": input }),
+                "push",
+            )
+            .await?
+            .push_memories;
+        tracing::info!(
+            pushed = result.pushed,
+            updated = result.updated,
+            duplicates = result.duplicates,
+            "pushed memory changes to cloud"
+        );
+        Ok(())
     }
 
     /// Pull changes from the cloud API
@@ -354,14 +405,17 @@ impl SyncClient {
 
             for remote in &result.memories {
                 let memory = remote_to_memory(remote, &self.user_id, &self.device_id);
-                let local = repo.get_without_access_update(&memory.id).await?;
+                let local = repo
+                    .get_without_access_update(&self.user_id, &memory.id)
+                    .await?;
                 match (local, memory.deleted_at.as_deref()) {
                     // Deleted elsewhere: delete it here too. A deleted
                     // memory stays deleted for its id (beacon-api keeps the
                     // same rule); content learned again has a new id
                     (Some(local), Some(deleted_at)) => {
                         if local.deleted_at.is_none() {
-                            repo.apply_remote_delete(&local.id, deleted_at).await?;
+                            repo.apply_remote_delete(&self.user_id, &local.id, deleted_at)
+                                .await?;
                         }
                     }
                     // Deleted here and not pushed yet: the delete wins
@@ -379,7 +433,8 @@ impl SyncClient {
                             .await?
                             .filter(|local| local.deleted_at.is_none())
                         {
-                            repo.apply_remote_delete(&local.id, deleted_at).await?;
+                            repo.apply_remote_delete(&self.user_id, &local.id, deleted_at)
+                                .await?;
                         }
                     }
                     (None, None) => {
@@ -426,8 +481,13 @@ impl SyncClient {
     ///
     /// Returns error if push or pull fails
     pub async fn full_sync(&self, db: &DbPool) -> Result<()> {
-        let pushed = self.push_changes(db).await?;
+        // A failed push still lets this sync pull what changed elsewhere
+        let pushed = self.push_changes(db).await;
+        if let Err(error) = &pushed {
+            tracing::warn!(%error, "memory sync push failed; pulling anyway");
+        }
         let pulled = self.pull_changes(db).await?;
+        let pushed = pushed?;
 
         if pushed > 0 || pulled > 0 {
             tracing::info!(pushed, pulled, "memory sync complete");
@@ -516,7 +576,7 @@ fn remote_to_memory(remote: &RemoteMemory, user_id: &str, device_id: &str) -> Me
 #[cfg(test)]
 mod tests {
     use super::{
-        Memory, MemoryCategory, RemoteMemory, SyncClient, delete_mutation, remote_to_memory,
+        Memory, MemoryCategory, PUSH_BATCH, RemoteMemory, SyncClient, push_input, remote_to_memory,
         token_subject, utc_rfc3339,
     };
 
@@ -563,30 +623,60 @@ mod tests {
     }
 
     #[test]
-    fn deletes_go_out_as_one_aliased_mutation() {
-        let a = Memory::new("user".to_string(), MemoryCategory::Fact, "a".to_string());
-        let b = Memory::new("user".to_string(), MemoryCategory::Fact, "b".to_string());
-        let (mutation, variables) = delete_mutation(&[&a, &b]);
-        assert_eq!(
-            mutation,
-            "mutation DeleteMemories($id0: String!, $id1: String!) { \
-             d0: deleteMemory(gatewayMemoryId: $id0) d1: deleteMemory(gatewayMemoryId: $id1) }"
+    fn a_deleted_memory_goes_out_with_only_its_hash() {
+        let mut memory = Memory::new(
+            "user".to_string(),
+            MemoryCategory::Fact,
+            "private".to_string(),
         );
-        assert_eq!(variables["id0"], a.id.as_str());
-        assert_eq!(variables["id1"], b.id.as_str());
+        memory.tags = vec!["secret".to_string()];
+        memory.source_channel = Some("web".to_string());
+        memory.deleted_at = Some("2026-12-24 10:00:00".to_string());
+        let input = serde_json::to_value(push_input(&memory, "device-a").unwrap()).unwrap();
+        assert_eq!(input["content"], "");
+        assert_eq!(input["tags"], "[]");
+        assert_eq!(input["sourceChannel"], serde_json::Value::Null);
+        assert_eq!(
+            input["contentHash"],
+            Memory::compute_content_hash("private").as_str()
+        );
+        assert_eq!(input["deletedAt"], "2026-12-24T10:00:00.000Z");
+
+        // A live memory leaves the hash to the API
+        memory.deleted_at = None;
+        let input = serde_json::to_value(push_input(&memory, "device-a").unwrap()).unwrap();
+        assert!(input.get("contentHash").is_none());
+        assert_eq!(input["content"], "private");
+    }
+
+    #[test]
+    fn a_memory_with_an_unreadable_time_is_not_sent() {
+        let mut memory = Memory::new("user".to_string(), MemoryCategory::Fact, "x".to_string());
+        memory.updated_at = "yesterday".to_string();
+        assert!(push_input(&memory, "device-a").is_none());
+        memory.updated_at = "2026-12-24 10:00:00".to_string();
+        memory.deleted_at = Some("soon".to_string());
+        assert!(push_input(&memory, "device-a").is_none());
+    }
+
+    #[test]
+    fn a_push_batch_fits_the_apis_push_limit() {
+        // beacon-api refuses a push of more than 500 memories
+        const API_MAX_PUSH: usize = 500;
+        assert!((1..=API_MAX_PUSH).contains(&PUSH_BATCH));
     }
 
     #[test]
     fn database_timestamps_go_out_as_utc() {
         assert_eq!(
-            utc_rfc3339("2026-12-24 10:00:00"),
-            "2026-12-24T10:00:00.000Z"
+            utc_rfc3339("2026-12-24 10:00:00").as_deref(),
+            Some("2026-12-24T10:00:00.000Z")
         );
         assert_eq!(
-            utc_rfc3339("2026-12-24T12:00:00.5+02:00"),
-            "2026-12-24T10:00:00.500Z"
+            utc_rfc3339("2026-12-24T12:00:00.5+02:00").as_deref(),
+            Some("2026-12-24T10:00:00.500Z")
         );
-        assert_eq!(utc_rfc3339("not a time"), "not a time");
+        assert_eq!(utc_rfc3339("not a time"), None);
     }
 
     #[test]

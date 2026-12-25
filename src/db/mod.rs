@@ -42,7 +42,7 @@ pub use billing_workspace::BillingWorkspaceRepo;
 pub use embedder::{EMBEDDING_DIM, Embedder};
 pub use indexer::{ExtractedFact, ExtractionResponse, Indexer};
 pub use knowledge::{KnowledgePackRepo, KnowledgePackRow};
-pub use memory::{Memory, MemoryCategory, MemoryRepo};
+pub use memory::{AccountDelete, Memory, MemoryCategory, MemoryRepo};
 pub use memory_ai::{MemoryAi, MemoryAiError};
 pub use persona::{InstalledPersona, PersonaRepo};
 pub use refund_budget::RefundBudgetRepo;

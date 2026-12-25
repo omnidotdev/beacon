@@ -43,8 +43,9 @@ const TOMBSTONE_PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Days a pushed tombstone is kept: the sync API has its delete
 const TOMBSTONE_PUSHED_DAYS: u32 = 7;
 
-/// Days any tombstone is kept, pushed or not, so one on a gateway whose
-/// sync is off or failing does not stay forever (it holds no content)
+/// Days any tombstone is kept with memory sync off, pushed or not, so one
+/// on a gateway that stopped syncing does not stay forever (it holds no
+/// content). With sync configured, an unpushed one stays until pushed
 const TOMBSTONE_MAX_DAYS: u32 = 30;
 
 /// The Beacon daemon - orchestrates voice and messaging
@@ -444,13 +445,18 @@ impl Daemon {
             tracing::info!("running in setup mode - chat unavailable until Synapse is reachable");
         }
 
-        // Spawn periodic memory sync if configured, for a user this gateway has
+        // Spawn periodic memory sync if configured, for a user this gateway
+        // has, or a deleted one whose deletes still have to go out
         let mut sync_config = self.config.sync.as_ref();
         if let Some(config) = sync_config
             && UserRepo::new(self.db.clone())
                 .find(&config.user_id)
                 .await?
                 .is_none()
+            && db::MemoryRepo::new(self.db.clone())
+                .account_deletes(&config.user_id)
+                .await?
+                .is_empty()
         {
             tracing::warn!(
                 user_id = %config.user_id,
@@ -490,15 +496,18 @@ impl Daemon {
             });
         }
 
-        // Remove memory tombstones once their window passes, sync or not
+        // Remove memory tombstones once their window passes, sync or not.
+        // With sync configured, only pushed ones: the sync API still needs
+        // the others' deletes
         let purge_db = self.db.clone();
+        let unpushed_days = self.config.sync.is_none().then_some(TOMBSTONE_MAX_DAYS);
         tokio::spawn(async move {
             let memories = db::MemoryRepo::new(purge_db);
             let mut interval = tokio::time::interval(TOMBSTONE_PURGE_INTERVAL);
             loop {
                 interval.tick().await;
                 if let Err(e) = memories
-                    .purge_tombstones(TOMBSTONE_PUSHED_DAYS, TOMBSTONE_MAX_DAYS)
+                    .purge_tombstones(TOMBSTONE_PUSHED_DAYS, unpushed_days)
                     .await
                 {
                     tracing::warn!(error = %e, "purging memory tombstones failed");

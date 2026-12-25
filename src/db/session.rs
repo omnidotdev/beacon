@@ -1458,6 +1458,7 @@ mod tests {
         ] {
             sqlx::query(
                 "UPDATE memories SET synced_at = CASE WHEN $1 = 1 THEN '2026-01-01 00:00:00' END, \
+                 synced_updated_at = CASE WHEN $1 = 1 THEN updated_at END, \
                  cloud_id = CASE WHEN $2 = 1 THEN 'cloud-' || id END, origin_device_id = $3 \
                  WHERE id = $4",
             )
@@ -1476,19 +1477,18 @@ mod tests {
 
         // The never-synced memory is gone; the synced ones stay as tombstones
         // the next push sends; the other device's memory is untouched
-        let rows: Vec<(String, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT id, deleted_at, synced_at FROM memories ORDER BY id")
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, deleted_at FROM memories ORDER BY id")
                 .fetch_all(repo.pool.pool())
                 .await
                 .unwrap();
         let ids: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
         assert_eq!(ids, ["other-device", "pulled-back", "pushed"]);
-        for (id, deleted_at, synced_at) in &rows {
+        for (id, deleted_at) in &rows {
             if id == "other-device" {
                 assert!(deleted_at.is_none(), "{id} kept");
             } else {
                 assert!(deleted_at.is_some(), "{id} is a tombstone");
-                assert!(synced_at.is_none(), "{id} waits for the next push");
             }
         }
         let vectors: Vec<String> = sqlx::query_scalar("SELECT memory_id FROM memories_vec")
@@ -1504,8 +1504,10 @@ mod tests {
             .into_iter()
             .map(|memory| memory.id)
             .collect();
+        // Both tombstones wait for the next push; the kept memory does not
         assert!(pending.contains(&"pushed".to_string()));
         assert!(pending.contains(&"pulled-back".to_string()));
+        assert!(!pending.contains(&"other-device".to_string()));
     }
 
     #[tokio::test]

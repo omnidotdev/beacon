@@ -1964,6 +1964,25 @@ mod secret_value_tests {
     }
 
     #[test]
+    fn the_sync_interval_is_at_least_a_second() {
+        let token = token_for("user-7");
+        let interval = |value: Option<&str>| {
+            let mut vars = vec![
+                ("BEACON_SYNC_API_URL", "https://api.example"),
+                ("BEACON_SYNC_TOKEN", token.as_str()),
+            ];
+            if let Some(value) = value {
+                vars.push(("BEACON_SYNC_INTERVAL", value));
+            }
+            SyncConfig::from_env(env_of(&vars)).unwrap().interval_secs
+        };
+        assert_eq!(interval(Some("0")), 1);
+        assert_eq!(interval(Some(" 60 ")), 60);
+        assert_eq!(interval(Some("soon")), 300);
+        assert_eq!(interval(None), 300);
+    }
+
+    #[test]
     fn memory_sync_belongs_to_the_tokens_user_unless_one_is_named() {
         let token = token_for("user-7");
         let from_token = SyncConfig::from_env(env_of(&[

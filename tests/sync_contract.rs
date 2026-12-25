@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -48,12 +49,144 @@ struct Api {
     pages: Mutex<VecDeque<Value>>,
     /// Answer `observer: null`, as the API does for a token it rejects
     signed_out: bool,
-    /// Hold the answer to this operation until the test releases it
+    /// Hold the answer to the first request for this operation until the
+    /// test releases it; later ones answer at once
     hold: Option<&'static str>,
+    /// Whether the held request has come
+    held: AtomicBool,
     /// Told when the held operation arrives
     arrived: Notify,
     /// Lets the held operation answer
     release: Notify,
+    /// Refuse every push, as the API does when it is down
+    fail_push: bool,
+    /// What the API holds, kept by its rules for pushes
+    cloud: Mutex<Cloud>,
+}
+
+/// beacon-api's request limits: lexical tokens a document may hold, and
+/// memories a push may carry
+const API_MAX_TOKENS: usize = 1000;
+const API_MAX_PUSH: usize = 500;
+
+/// The lexical tokens in a GraphQL document, as the API's parser counts
+/// them for its token limit
+fn tokens(document: &str) -> usize {
+    let mut count = 0;
+    let mut chars = document.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() || c == ',' => {}
+            '#' => while chars.next_if(|c| *c != '\n').is_some() {},
+            '"' => {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+                count += 1;
+            }
+            '.' => {
+                chars.next();
+                chars.next();
+                count += 1;
+            }
+            c if c.is_alphanumeric() || c == '_' || c == '-' => {
+                while chars
+                    .next_if(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                    .is_some()
+                {}
+                count += 1;
+            }
+            _ => count += 1,
+        }
+    }
+    count
+}
+
+/// One memory the API holds
+#[derive(Debug, Clone)]
+struct CloudRow {
+    /// The gateway id it was first pushed under
+    id: String,
+    /// Other gateway ids pushes merged into it under
+    aliases: Vec<String>,
+    content: String,
+    hash: String,
+    deleted: bool,
+}
+
+/// What the API holds for the sync user, by the rules beacon-api keeps: a
+/// memory is found by its gateway id or an alias, else a live one by its
+/// content hash (a delete sends the hash of the content it had); a copy
+/// found by hash makes its id an alias; deletes are final
+#[derive(Debug, Default)]
+struct Cloud {
+    rows: Vec<CloudRow>,
+}
+
+impl Cloud {
+    fn by_id(&self, id: &str) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| row.id == id || row.aliases.iter().any(|alias| alias == id))
+    }
+
+    fn live_by_hash(&self, hash: &str) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| !row.deleted && row.hash == hash)
+    }
+
+    /// Apply one pushed memory
+    fn push(&mut self, item: &Value) {
+        let id = item["gatewayMemoryId"].as_str().unwrap_or_default();
+        let content = item["content"].as_str().unwrap_or_default();
+        let deleted = !item["deletedAt"].is_null();
+        let hash = if deleted {
+            item["contentHash"].as_str().map(str::to_string)
+        } else {
+            Some(Memory::compute_content_hash(content))
+        };
+        let by_id = self.by_id(id);
+        let found = by_id.or_else(|| hash.as_deref().and_then(|h| self.live_by_hash(h)));
+        if by_id.is_none()
+            && let Some(i) = found
+        {
+            self.rows[i].aliases.push(id.to_string());
+        }
+        match found {
+            None if deleted => {}
+            None => self.rows.push(CloudRow {
+                id: id.to_string(),
+                aliases: Vec::new(),
+                content: content.to_string(),
+                hash: hash.unwrap_or_default(),
+                deleted: false,
+            }),
+            Some(i) if self.rows[i].deleted => {}
+            Some(i) if deleted => {
+                let row = &mut self.rows[i];
+                row.deleted = true;
+                row.content.clear();
+                row.hash = format!("deleted:{}", row.id);
+            }
+            Some(i) => {
+                let row = &mut self.rows[i];
+                row.content = content.to_string();
+                row.hash = hash.unwrap_or_default();
+            }
+        }
+    }
+
+    /// The row a gateway knows as `id`
+    fn row(&self, id: &str) -> Option<CloudRow> {
+        self.by_id(id).map(|i| self.rows[i].clone())
+    }
 }
 
 /// The name of the operation in `query`, if the real API would run it with
@@ -68,6 +201,16 @@ fn check(schema: &Valid<Schema>, query: &str, variables: &Value) -> Result<Strin
     let variables: JsonMap =
         serde_json::from_value(variables.clone()).map_err(|error| error.to_string())?;
     coerce_variable_values(schema, operation, &variables).map_err(|error| format!("{error:?}"))?;
+    if tokens(query) > API_MAX_TOKENS {
+        return Err(format!("document over {API_MAX_TOKENS} tokens"));
+    }
+    if variables
+        .get("input")
+        .and_then(|input| input.as_array())
+        .is_some_and(|input| input.len() > API_MAX_PUSH)
+    {
+        return Err(format!("a push takes at most {API_MAX_PUSH} memories"));
+    }
     Ok(operation
         .name
         .as_ref()
@@ -97,26 +240,24 @@ async fn graphql(
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
     });
-    if api.hold == Some(operation.as_str()) {
+    if api.hold == Some(operation.as_str()) && !api.held.swap(true, Ordering::SeqCst) {
         api.arrived.notify_one();
         api.release.notified().await;
     }
 
     let data = match operation.as_str() {
-        "PushMemories" => {
-            let pushed = variables["input"].as_array().map_or(0, Vec::len);
-            json!({ "pushMemories": { "pushed": pushed, "updated": 0, "duplicates": 0 } })
+        "PushMemories" if api.fail_push => {
+            return Json(json!({ "errors": [{ "message": "unavailable" }] }));
         }
-        "DeleteMemories" => {
-            let answers: serde_json::Map<String, Value> = variables
-                .as_object()
-                .map(|vars| {
-                    vars.keys()
-                        .map(|name| (name.replacen("id", "d", 1), Value::Bool(true)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Value::Object(answers)
+        "PushMemories" => {
+            let input = variables["input"].as_array().cloned().unwrap_or_default();
+            {
+                let mut cloud = api.cloud.lock().unwrap();
+                for item in &input {
+                    cloud.push(item);
+                }
+            }
+            json!({ "pushMemories": { "pushed": input.len(), "updated": 0, "duplicates": 0 } })
         }
         "MemoriesSince" if api.signed_out => json!({ "observer": null }),
         "MemoriesSince" => {
@@ -141,6 +282,16 @@ async fn serve_holding(
     signed_out: bool,
     hold: Option<&'static str>,
 ) -> (Arc<Api>, SocketAddr) {
+    serve_with(pages, signed_out, hold, false).await
+}
+
+/// Serve a stand-in API, refusing every push when `fail_push`
+async fn serve_with(
+    pages: Vec<Value>,
+    signed_out: bool,
+    hold: Option<&'static str>,
+    fail_push: bool,
+) -> (Arc<Api>, SocketAddr) {
     let schema = Schema::parse_and_validate(SCHEMA, "beacon_api_schema.graphql")
         .expect("the schema snapshot is valid");
     let api = Arc::new(Api {
@@ -150,8 +301,11 @@ async fn serve_holding(
         pages: Mutex::new(pages.into()),
         signed_out,
         hold,
+        held: AtomicBool::new(false),
         arrived: Notify::new(),
         release: Notify::new(),
+        fail_push,
+        cloud: Mutex::default(),
     });
     let router = Router::new()
         .route("/graphql", post(graphql))
@@ -219,7 +373,7 @@ async fn the_stand_in_refuses_what_the_real_api_refuses() {
         "mutation P($input: [PushMemoryInput!]!) { pushMemories(input: $input) { pushed } }",
         &json!({ "input": [{
             "gatewayMemoryId": "m", "category": "fact", "content": "c",
-            "createdAt": "t", "updatedAt": "t", "contentHash": "h",
+            "createdAt": "t", "updatedAt": "t", "embedding": [0.1],
         }] }),
     );
     assert!(extra_field.is_err());
@@ -319,7 +473,7 @@ async fn a_pull_stores_every_page_as_the_sync_users_memories() {
 
     let repo = MemoryRepo::new(db.clone());
     let pulled = repo
-        .get_without_access_update("mem_one")
+        .get_without_access_update(OWNER, "mem_one")
         .await
         .unwrap()
         .unwrap();
@@ -398,7 +552,7 @@ async fn an_edit_made_elsewhere_updates_the_memory_here() {
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
     let repo = MemoryRepo::new(db.clone());
     let row = repo
-        .get_without_access_update(&memory.id)
+        .get_without_access_update(OWNER, &memory.id)
         .await
         .unwrap()
         .unwrap();
@@ -422,7 +576,7 @@ async fn a_delete_made_elsewhere_does_not_wedge_the_pull() {
     assert_eq!(client(addr).pull_changes(&db).await.unwrap(), 1);
     let repo = MemoryRepo::new(db.clone());
     let row = repo
-        .get_without_access_update(&memory.id)
+        .get_without_access_update(OWNER, &memory.id)
         .await
         .unwrap()
         .unwrap();
@@ -453,8 +607,11 @@ async fn a_deleted_memory_goes_out_without_its_content() {
     assert!(
         received(&api)
             .iter()
-            .all(|r| r.operation != "PushMemories" && !r.variables.to_string().contains("Private"))
+            .all(|r| !r.variables.to_string().contains("Private"))
     );
+    let sent = &pushed(&api)[0];
+    assert_eq!(sent["content"], "");
+    assert_eq!(sent["tags"], "[]");
 }
 
 #[tokio::test]
@@ -520,26 +677,26 @@ fn deleted_remote(n: u8, gateway_id: &str, deleted_at: &str) -> Value {
 /// The stored row for `id`, tombstones included
 async fn row(db: &DbPool, id: &str) -> Option<Memory> {
     MemoryRepo::new(db.clone())
-        .get_without_access_update(id)
+        .get_without_access_update(OWNER, id)
         .await
         .unwrap()
 }
 
 /// The ids the stand-in was asked to delete, in order
 fn deletes(api: &Api) -> Vec<String> {
+    pushed(api)
+        .into_iter()
+        .filter(|item| !item["deletedAt"].is_null())
+        .filter_map(|item| item["gatewayMemoryId"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Every memory the stand-in was pushed, in order
+fn pushed(api: &Api) -> Vec<Value> {
     received(api)
         .into_iter()
-        .filter(|r| r.operation == "DeleteMemories")
-        .flat_map(|r| {
-            r.variables
-                .as_object()
-                .map(|vars| {
-                    vars.values()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
+        .filter(|r| r.operation == "PushMemories")
+        .flat_map(|r| r.variables["input"].as_array().cloned().unwrap_or_default())
         .collect()
 }
 
@@ -737,5 +894,189 @@ async fn the_next_pull_starts_where_the_last_one_stopped() {
     assert_eq!(
         requests[1].variables["since"],
         format!("2026-12-02T10:00:00.000Z|{}", cloud_id(1))
+    );
+}
+
+#[test]
+fn every_document_fits_the_apis_token_limit() {
+    for document in beacon_gateway::sync::DOCUMENTS {
+        assert!(tokens(document) <= API_MAX_TOKENS, "{document}");
+    }
+    // The count matches the parser's on a document of known size
+    assert_eq!(tokens("query Q($a: Int!) { x(a: $a) { ...F } }"), 22);
+}
+
+#[tokio::test]
+async fn a_memory_deleted_and_learned_again_before_a_sync_stays_live_in_the_cloud() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let repo = MemoryRepo::new(db.clone());
+    let (api, addr) = serve(Vec::new(), false).await;
+    let first = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Lives in Oslo".to_string(),
+    );
+    repo.add(&first).await.unwrap();
+    client(addr).push_changes(&db).await.unwrap();
+
+    // Deleted, then learned again under a new id, before the next sync
+    assert!(repo.delete(&first.id).await.unwrap());
+    let again = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Lives in Oslo".to_string(),
+    );
+    repo.add(&again).await.unwrap();
+    client(addr).push_changes(&db).await.unwrap();
+
+    let (gone, live) = {
+        let cloud = api.cloud.lock().unwrap();
+        (cloud.row(&first.id), cloud.row(&again.id))
+    };
+    assert!(gone.unwrap().deleted);
+    let live = live.expect("the relearned memory reached the cloud");
+    assert!(!live.deleted);
+    assert_eq!(live.content, "Lives in Oslo");
+    assert_eq!(refused(&api), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_delete_finds_a_copy_the_cloud_holds_under_another_id() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let (api, addr) = serve(Vec::new(), false).await;
+    // Another device pushed the same memory under its own id
+    api.cloud.lock().unwrap().push(&json!({
+        "gatewayMemoryId": "mem_other_device",
+        "content": "Shared fact",
+        "deletedAt": null,
+    }));
+    // This device's copy went out in a push that never reported back
+    let repo = MemoryRepo::new(db.clone());
+    let mine = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Shared fact".to_string(),
+    );
+    repo.add(&mine).await.unwrap();
+    repo.claim_unsynced(OWNER).await.unwrap();
+    assert!(repo.delete(&mine.id).await.unwrap());
+
+    client(addr).push_changes(&db).await.unwrap();
+    assert!(
+        api.cloud
+            .lock()
+            .unwrap()
+            .row("mem_other_device")
+            .unwrap()
+            .deleted
+    );
+    let sent = &pushed(&api)[0];
+    assert_eq!(sent["content"], "");
+    assert_eq!(
+        sent["contentHash"],
+        Memory::compute_content_hash("Shared fact").as_str()
+    );
+}
+
+#[tokio::test]
+async fn a_large_push_goes_out_in_batches_the_api_takes() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let repo = MemoryRepo::new(db.clone());
+    for n in 0..450 {
+        let memory = Memory::new(OWNER.to_string(), MemoryCategory::Fact, format!("Fact {n}"));
+        repo.add(&memory).await.unwrap();
+    }
+    let (api, addr) = serve(Vec::new(), false).await;
+    assert_eq!(client(addr).push_changes(&db).await.unwrap(), 450);
+
+    let sizes: Vec<usize> = received(&api)
+        .iter()
+        .map(|r| r.variables["input"].as_array().map_or(0, Vec::len))
+        .collect();
+    assert_eq!(sizes, [200, 200, 50]);
+    assert_eq!(refused(&api), Vec::<String>::new());
+    assert!(repo.unsynced_for(OWNER).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_push_still_pulls() {
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let memory = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Not sent".to_string(),
+    );
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+    let page = last_page(&[remote(
+        1,
+        "mem_elsewhere",
+        "From elsewhere",
+        "2026-12-02T10:00:00.000Z",
+    )]);
+    let (api, addr) = serve_with(vec![page], false, None, true).await;
+
+    assert!(
+        client(addr).full_sync(&db).await.is_err(),
+        "the push failure is reported"
+    );
+    assert!(
+        received(&api)
+            .iter()
+            .any(|r| r.operation == "MemoriesSince")
+    );
+    let repo = MemoryRepo::new(db.clone());
+    assert!(
+        repo.get_without_access_update(OWNER, "mem_elsewhere")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        repo.unsynced_for(OWNER).await.unwrap().len(),
+        1,
+        "sent next time"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_accounts_memories_are_deleted_in_the_cloud() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "About to go").await;
+    let (api, addr) = serve(Vec::new(), false).await;
+    api.cloud.lock().unwrap().push(&json!({
+        "gatewayMemoryId": memory.id,
+        "content": "About to go",
+        "deletedAt": null,
+    }));
+
+    UserRepo::new(db.clone()).delete(OWNER).await.unwrap();
+    client(addr).push_changes(&db).await.unwrap();
+
+    assert!(api.cloud.lock().unwrap().row(&memory.id).unwrap().deleted);
+    assert!(
+        !pushed(&api)
+            .iter()
+            .any(|item| item.to_string().contains("About to go"))
+    );
+    let repo = MemoryRepo::new(db.clone());
+    assert!(
+        repo.account_deletes(OWNER).await.unwrap().is_empty(),
+        "sent once"
     );
 }

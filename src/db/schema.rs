@@ -806,13 +806,29 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         -- still out leaves a tombstone instead of losing the delete
         ALTER TABLE memories ADD COLUMN push_attempted_at TEXT;
 
+        -- The updated_at the sync API last has, so an edit in the same
+        -- second as a sync still counts as unsynced
+        ALTER TABLE memories ADD COLUMN synced_updated_at TEXT;
+        UPDATE memories SET synced_updated_at = updated_at
+         WHERE synced_at IS NOT NULL
+           AND substr(replace(updated_at, 'T', ' '), 1, 19) <= synced_at;
+
+        -- Deletes of a deleted account's synced memories, kept apart from
+        -- the account (nothing here references it) until a push sends them
+        CREATE TABLE IF NOT EXISTS memory_sync_deletes (
+            memory_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            content_hash TEXT,
+            deleted_at TEXT NOT NULL
+        );
+
         PRAGMA user_version = 24;
         ",
     )
     .execute(&mut *conn)
     .await?;
 
-    tracing::info!("migrated to schema v24 (memory sync cursors and push marks)");
+    tracing::info!("migrated to schema v24 (memory sync cursors, push marks and account deletes)");
     Ok(())
 }
 
@@ -885,6 +901,18 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         );
 
         ALTER TABLE memories ADD COLUMN IF NOT EXISTS push_attempted_at TEXT;
+
+        ALTER TABLE memories ADD COLUMN IF NOT EXISTS synced_updated_at TEXT;
+        UPDATE memories SET synced_updated_at = updated_at
+         WHERE synced_at IS NOT NULL
+           AND substr(replace(updated_at, 'T', ' '), 1, 19) <= synced_at;
+
+        CREATE TABLE IF NOT EXISTS memory_sync_deletes (
+            memory_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            content_hash TEXT,
+            deleted_at TEXT NOT NULL
+        );
         ",
     )
     .execute(&mut *conn)
@@ -896,7 +924,9 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         .execute(&mut *conn)
         .await?;
 
-    tracing::info!("migrated postgres schema to v24 (memory sync cursors and push marks)");
+    tracing::info!(
+        "migrated postgres schema to v24 (memory sync cursors, push marks and account deletes)"
+    );
     Ok(())
 }
 

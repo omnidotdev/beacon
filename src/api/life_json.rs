@@ -447,7 +447,7 @@ async fn delete_memory(
     let db_error = |e: crate::Error| failed(&e, "db_error", "Could not delete the memory");
     let memory = state
         .memory_repo
-        .get_without_access_update(&id)
+        .get_any_without_access_update(&id)
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
