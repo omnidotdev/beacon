@@ -819,6 +819,7 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             memory_id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
             content_hash TEXT,
+            cloud_id TEXT,
             deleted_at TEXT NOT NULL
         );
 
@@ -918,6 +919,7 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
             memory_id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
             content_hash TEXT,
+            cloud_id TEXT,
             deleted_at TEXT NOT NULL
         );
 

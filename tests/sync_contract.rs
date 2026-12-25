@@ -67,7 +67,7 @@ struct Api {
 /// beacon-api's request limits: lexical tokens a document may hold, and
 /// memories a push may carry
 const API_MAX_TOKENS: usize = 1000;
-const API_MAX_PUSH: usize = 500;
+const API_MAX_PUSH: usize = 200;
 
 /// The lexical tokens in a GraphQL document, as the API's parser counts
 /// them for its token limit
@@ -148,8 +148,9 @@ impl Cloud {
     }
 
     /// Apply one pushed memory, and say where it went: the API id of the
-    /// memory it is kept as, unless it was a delete of one never stored
-    fn push(&mut self, item: &Value) -> Option<String> {
+    /// memory it is kept as and whether that is deleted, unless it was a
+    /// delete of one never stored
+    fn push(&mut self, item: &Value) -> Option<(String, bool)> {
         let id = item["gatewayMemoryId"].as_str().unwrap_or_default();
         let content = item["content"].as_str().unwrap_or_default();
         let deleted = !item["deletedAt"].is_null();
@@ -175,7 +176,7 @@ impl Cloud {
                     hash: hash.unwrap_or_default(),
                     deleted: false,
                 });
-                return Some(Self::cloud_id_of(id));
+                return Some((Self::cloud_id_of(id), false));
             }
             Some(i) if self.rows[i].deleted => {}
             Some(i) if deleted => {
@@ -190,7 +191,7 @@ impl Cloud {
                 row.hash = hash.unwrap_or_default();
             }
         }
-        found.map(|i| Self::cloud_id_of(&self.rows[i].id))
+        found.map(|i| (Self::cloud_id_of(&self.rows[i].id), self.rows[i].deleted))
     }
 
     /// The row a gateway knows as `id`
@@ -266,9 +267,13 @@ async fn graphql(
                 input
                     .iter()
                     .filter_map(|item| {
-                        cloud.push(item).map(
-                            |id| json!({ "gatewayMemoryId": item["gatewayMemoryId"], "id": id }),
-                        )
+                        cloud.push(item).map(|(id, deleted)| {
+                            json!({
+                                "gatewayMemoryId": item["gatewayMemoryId"],
+                                "id": id,
+                                "deleted": deleted,
+                            })
+                        })
                     })
                     .collect()
             };
@@ -1219,4 +1224,84 @@ async fn a_deleted_accounts_memories_are_not_pulled_back_before_their_deletes_go
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_push_answered_with_a_deleted_memory_deletes_it_here() {
+    // a1 merged into the API's memory M, but the answer never came back, so
+    // a1 has no cloud id; then M was deleted elsewhere
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let a1 = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Lost answer".to_string(),
+    );
+    MemoryRepo::new(db.clone()).add(&a1).await.unwrap();
+    let (api, addr) = serve(Vec::new(), false).await;
+    {
+        let mut cloud = api.cloud.lock().unwrap();
+        cloud.push(
+            &json!({ "gatewayMemoryId": "mem_m", "content": "Lost answer", "deletedAt": null }),
+        );
+        cloud.push(
+            &json!({ "gatewayMemoryId": a1.id, "content": "Lost answer", "deletedAt": null }),
+        );
+        cloud.push(&json!({ "gatewayMemoryId": "mem_m", "content": "", "deletedAt": "2026-12-20T00:00:00.000Z" }));
+        drop(cloud);
+    }
+
+    // The retry is answered with M, deleted
+    client(addr).push_changes(&db).await.unwrap();
+    let gone = row(&db, &a1.id).await.unwrap();
+    assert!(gone.deleted_at.is_some());
+    assert_eq!(gone.content, "");
+    assert!(
+        MemoryRepo::new(db.clone())
+            .unsynced_for(OWNER)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing to send back"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_elsewhere_updates_the_copy_merged_here() {
+    // a1 learned here merged into the API's memory M
+    let db = database().await;
+    UserRepo::new(db.clone())
+        .find_or_create(OWNER)
+        .await
+        .unwrap();
+    let repo = MemoryRepo::new(db.clone());
+    let a1 = Memory::new(
+        OWNER.to_string(),
+        MemoryCategory::Fact,
+        "Before the edit".to_string(),
+    );
+    repo.add(&a1).await.unwrap();
+    let mut edited = remote(1, "mem_m", "After the edit", "2999-01-01T00:00:00.000Z");
+    edited["contentHash"] = json!(Memory::compute_content_hash("After the edit"));
+    let (api, addr) = serve(vec![last_page(&[as_pushed(edited)])], false).await;
+    api.cloud.lock().unwrap().push(&json!({
+        "gatewayMemoryId": "mem_m",
+        "content": "Before the edit",
+        "deletedAt": null,
+    }));
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(
+        row(&db, &a1.id).await.unwrap().cloud_id.as_deref(),
+        Some("cloud-mem_m")
+    );
+
+    // M is edited elsewhere: the pull updates a1, adding nothing beside it
+    client(addr).pull_changes(&db).await.unwrap();
+    let live = repo.list(OWNER, None).await.unwrap();
+    assert_eq!(live.len(), 1, "no second copy");
+    assert_eq!(live[0].id, a1.id);
+    assert_eq!(live[0].content, "After the edit");
 }

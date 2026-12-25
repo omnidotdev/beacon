@@ -23,7 +23,7 @@ pub struct SyncClient {
 
 /// The `pushMemories` mutation, sent with its input as a variable
 const PUSH_MUTATION: &str = "mutation PushMemories($input: [PushMemoryInput!]!) {
-  pushMemories(input: $input) { pushed updated duplicates memories { gatewayMemoryId id } }
+  pushMemories(input: $input) { pushed updated duplicates memories { gatewayMemoryId id deleted } }
 }";
 
 /// Longest one sync request may take, so a stalled API cannot hang the
@@ -50,8 +50,8 @@ const PULL_QUERY: &str = "query MemoriesSince($since: String!, $deviceId: String
   }
 }";
 
-/// How many memories one push request carries: under the API's limit of
-/// 500 a push, and small enough that a failed request costs little
+/// How many memories one push request carries: the API's limit of 200 a
+/// push, which it can store inside one write's time limit
 pub const PUSH_BATCH: usize = 200;
 
 /// The documents the client sends, for checks against the API's limits
@@ -68,6 +68,9 @@ struct PushMemoryInput {
     /// find a copy it holds under another device's id
     #[serde(skip_serializing_if = "Option::is_none")]
     content_hash: Option<String>,
+    /// For a delete, the id of the API memory it went into, when known
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cloud_id: Option<String>,
     /// A JSON array, encoded as a string
     tags: String,
     pinned: bool,
@@ -109,6 +112,16 @@ struct PushResult {
 struct PushedMemory {
     gateway_memory_id: String,
     id: String,
+    /// Whether that API memory is deleted
+    deleted: bool,
+}
+
+/// Where the API keeps a pushed memory: its id there, and whether it is
+/// deleted
+#[derive(Debug, Clone)]
+struct Placed {
+    cloud_id: String,
+    deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,7 +177,7 @@ impl<T> GraphQlResponse<T> {
             let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
             return Err(Error::Database(format!(
                 "{what} sync errors: {}",
-                messages.join(", ")
+                capped(&messages.join(", "))
             )));
         }
         self.data
@@ -224,6 +237,11 @@ fn push_input(memory: &Memory, device_id: &str) -> Option<PushMemoryInput> {
         } else {
             memory.content.clone()
         },
+        cloud_id: if deleted {
+            memory.cloud_id.clone()
+        } else {
+            None
+        },
         content_hash: if deleted {
             memory.content_hash.clone()
         } else {
@@ -274,6 +292,7 @@ fn account_delete_input(delete: &AccountDelete, device_id: &str) -> PushMemoryIn
         category: MemoryCategory::Fact.to_string(),
         content: String::new(),
         content_hash: delete.content_hash.clone(),
+        cloud_id: delete.cloud_id.clone(),
         tags: "[]".to_string(),
         pinned: false,
         access_count: 0,
@@ -360,8 +379,21 @@ impl SyncClient {
                 .iter()
                 .filter_map(|m| push_input(m, &self.device_id).map(|input| (input, (*m).clone())))
                 .unzip();
-            let cloud_ids = self.push(&input).await?;
+            let placed = self.push(&input).await?;
+            let cloud_ids: HashMap<String, String> = placed
+                .iter()
+                .map(|(id, at)| (id.clone(), at.cloud_id.clone()))
+                .collect();
             repo.mark_synced(&ready, &cloud_ids).await?;
+            // Sent live, but the API's memory is deleted (a delete made
+            // elsewhere, which this gateway may have missed while an
+            // earlier answer was lost): delete it here too
+            for memory in ready.iter().filter(|m| m.deleted_at.is_none()) {
+                if placed.get(&memory.id).is_some_and(|at| at.deleted) {
+                    repo.apply_remote_delete(&self.user_id, &memory.id, &crate::db::now())
+                        .await?;
+                }
+            }
             sent += ready.len();
         }
 
@@ -373,7 +405,7 @@ impl SyncClient {
 
     /// Send one `pushMemories` request, unless `input` is empty, and read
     /// the id the API keeps each memory under, by the id it was pushed as
-    async fn push(&self, input: &[PushMemoryInput]) -> Result<HashMap<String, String>> {
+    async fn push(&self, input: &[PushMemoryInput]) -> Result<HashMap<String, Placed>> {
         if input.is_empty() {
             return Ok(HashMap::new());
         }
@@ -394,7 +426,15 @@ impl SyncClient {
         Ok(result
             .memories
             .into_iter()
-            .map(|memory| (memory.gateway_memory_id, memory.id))
+            .map(|memory| {
+                (
+                    memory.gateway_memory_id,
+                    Placed {
+                        cloud_id: memory.id,
+                        deleted: memory.deleted,
+                    },
+                )
+            })
             .collect())
     }
 
@@ -471,15 +511,24 @@ impl SyncClient {
                     total_pulled += 1;
                     continue;
                 }
-                match repo
+                // By its id, else the copy this gateway merged into it, which
+                // carries it as its `cloud_id`: an edit elsewhere updates that
+                // copy instead of adding the memory beside it
+                let local = match repo
                     .get_without_access_update(&self.user_id, &memory.id)
                     .await?
                 {
+                    Some(local) => Some(local),
+                    None => repo.find_by_cloud_id(&self.user_id, &remote.id).await?,
+                };
+                match local {
                     // Deleted here and not pushed yet: the delete wins
                     Some(local) if local.deleted_at.is_some() => {}
                     Some(local) => {
-                        repo.upsert_from_remote(&merge_memory(&local, &memory))
-                            .await?;
+                        let mut merged = merge_memory(&local, &memory);
+                        merged.id.clone_from(&local.id);
+                        merged.cloud_id = Some(remote.id.clone());
+                        repo.upsert_from_remote(&merged).await?;
                     }
                     None => {
                         repo.upsert_from_remote(&memory).await?;
@@ -711,12 +760,14 @@ mod tests {
         let delete = crate::db::AccountDelete {
             memory_id: "mem_gone".to_string(),
             content_hash: Some("h".to_string()),
+            cloud_id: Some("cloud-1".to_string()),
             deleted_at: "soon".to_string(),
         };
         let input = super::account_delete_input(&delete, "device-a");
         let sent = input.deleted_at.expect("a delete time");
         assert!(crate::db::parse_timestamp(&sent).is_some(), "{sent}");
         assert_eq!(input.content_hash.as_deref(), Some("h"));
+        assert_eq!(input.cloud_id.as_deref(), Some("cloud-1"));
     }
 
     #[test]
@@ -730,8 +781,8 @@ mod tests {
 
     #[test]
     fn a_push_batch_fits_the_apis_push_limit() {
-        // beacon-api refuses a push of more than 500 memories
-        const API_MAX_PUSH: usize = 500;
+        // beacon-api refuses a push of more than 200 memories
+        const API_MAX_PUSH: usize = 200;
         assert!((1..=API_MAX_PUSH).contains(&PUSH_BATCH));
     }
 

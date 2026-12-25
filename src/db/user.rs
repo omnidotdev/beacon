@@ -391,6 +391,8 @@ mod tests {
             .map(|d| (d.memory_id.as_str(), d.content_hash.as_deref()))
             .collect();
         assert_eq!(ids, [("synced", Some("h1")), ("unpushed", Some("h2"))]);
+        let cloud_ids: Vec<Option<&str>> = deletes.iter().map(|d| d.cloud_id.as_deref()).collect();
+        assert_eq!(cloud_ids, [Some("c1"), Some("c2")]);
         assert_eq!(deletes[1].deleted_at, "2026-01-02 00:00:00");
 
         let scopes: Vec<String> = sqlx::query_scalar("SELECT scope FROM memory_sync_cursors")

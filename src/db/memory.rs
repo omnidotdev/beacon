@@ -341,6 +341,9 @@ pub struct AccountDelete {
     /// The hash of the content it had, so the API can also find a copy it
     /// holds under another device's id
     pub content_hash: Option<String>,
+    /// The id of the API memory it went into, when known, so the API finds
+    /// that memory even after its content changed
+    pub cloud_id: Option<String>,
     /// When it was deleted
     pub deleted_at: String,
 }
@@ -452,8 +455,8 @@ impl MemoryRepo {
         // The sync API may hold copies of some: their deletes wait, apart
         // from the account, for the next push
         let outbox = format!(
-            "INSERT INTO memory_sync_deletes (memory_id, user_id, content_hash, deleted_at) \
-             SELECT id, user_id, content_hash, COALESCE(deleted_at, ${}) FROM memories \
+            "INSERT INTO memory_sync_deletes (memory_id, user_id, content_hash, cloud_id, deleted_at) \
+             SELECT id, user_id, content_hash, cloud_id, COALESCE(deleted_at, ${}) FROM memories \
              WHERE ({condition}) AND (synced_at IS NOT NULL OR synced_updated_at IS NOT NULL \
              OR cloud_id IS NOT NULL OR push_attempted_at IS NOT NULL) \
              AND NOT (deleted_at IS NOT NULL AND {UNSYNCED_NOT}) \
@@ -1090,7 +1093,7 @@ impl MemoryRepo {
     /// Returns error if database operation fails
     pub async fn account_deletes(&self, user_id: &str) -> Result<Vec<AccountDelete>> {
         let rows = sqlx::query(
-            "SELECT memory_id, content_hash, deleted_at FROM memory_sync_deletes \
+            "SELECT memory_id, content_hash, cloud_id, deleted_at FROM memory_sync_deletes \
              WHERE user_id = $1 ORDER BY memory_id",
         )
         .bind(user_id.to_string())
@@ -1101,7 +1104,8 @@ impl MemoryRepo {
                 Ok(AccountDelete {
                     memory_id: row.try_get(0)?,
                     content_hash: row.try_get(1)?,
-                    deleted_at: row.try_get(2)?,
+                    cloud_id: row.try_get(2)?,
+                    deleted_at: row.try_get(3)?,
                 })
             })
             .collect()
@@ -1323,8 +1327,8 @@ impl MemoryRepo {
         memory: &Memory,
     ) -> Result<(Option<sqlx::any::AnyRow>, bool)> {
         let by_id = sqlx::query(
-            "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
-             WHERE id = $1 AND user_id = $2",
+            "SELECT id, COALESCE(updated_at, created_at), access_count, synced_updated_at
+             FROM memories WHERE id = $1 AND user_id = $2",
         )
         .bind(memory.id.clone())
         .bind(memory.user_id.clone())
@@ -1334,20 +1338,19 @@ impl MemoryRepo {
         // never have been pushed, so its sync marks stay as they are and the
         // next push still sends it
         let by_hash = by_id.is_none();
-        let existing = match (by_id, &memory.content_hash) {
-            (Some(row), _) => Some(row),
-            (None, Some(content_hash)) => {
-                sqlx::query(
-                    "SELECT id, COALESCE(updated_at, created_at), access_count FROM memories
-                     WHERE user_id = $1 AND content_hash = $2 AND deleted_at IS NULL",
+        let existing =
+            match (by_id, &memory.content_hash) {
+                (Some(row), _) => Some(row),
+                (None, Some(content_hash)) => sqlx::query(
+                    "SELECT id, COALESCE(updated_at, created_at), access_count, synced_updated_at
+                     FROM memories WHERE user_id = $1 AND content_hash = $2 AND deleted_at IS NULL",
                 )
                 .bind(memory.user_id.clone())
                 .bind(content_hash.clone())
                 .fetch_optional(&mut **tx)
-                .await?
-            }
-            (None, None) => None,
-        };
+                .await?,
+                (None, None) => None,
+            };
         Ok((existing, by_hash))
     }
 
@@ -1372,11 +1375,13 @@ impl MemoryRepo {
 
         // A deleted memory stays deleted for its id: a pull never brings it
         // back, and its delete goes out with the next push
-        let tombstoned: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM memories WHERE id = $1 AND deleted_at IS NOT NULL")
-                .bind(memory.id.clone())
-                .fetch_optional(&mut *tx)
-                .await?;
+        let tombstoned: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM memories WHERE id = $1 AND user_id = $2 AND deleted_at IS NOT NULL",
+        )
+        .bind(memory.id.clone())
+        .bind(memory.user_id.clone())
+        .fetch_optional(&mut *tx)
+        .await?;
         if tombstoned.is_some() {
             return Ok(false);
         }
@@ -1387,19 +1392,22 @@ impl MemoryRepo {
             let existing_id: String = row.try_get(0)?;
             let existing_updated: String = row.try_get(1)?;
             let existing_count = u32::try_from(row.try_get::<i64, _>(2)?).unwrap_or(0);
+            let existing_synced: Option<String> = row.try_get(3)?;
             let merged_count = std::cmp::max(memory.access_count, existing_count);
 
             // LWW merge: only update if remote is newer. A row deleted since
             // it was read stays deleted
             if super::is_later(&memory.updated_at, &existing_updated) {
-                sqlx::query(
+                let applied = sqlx::query(
                     r"UPDATE memories SET
                         content = $1, tags = $2, pinned = $3, access_count = $4,
                         updated_at = $5, deleted_at = $6, cloud_id = CASE WHEN $11 = 1 THEN COALESCE(cloud_id, $7) ELSE $7 END,
                         content_hash = $9,
                         synced_at = CASE WHEN $11 = 1 THEN synced_at ELSE $8 END,
                         synced_updated_at = CASE WHEN $11 = 1 THEN synced_updated_at ELSE $5 END
-                      WHERE id = $10 AND deleted_at IS NULL",
+                      WHERE id = $10 AND deleted_at IS NULL
+                        AND COALESCE(updated_at, created_at) = $12
+                        AND synced_updated_at IS NOT DISTINCT FROM $13",
                 )
                 .bind(memory.content.clone())
                 .bind(tags_json)
@@ -1412,11 +1420,16 @@ impl MemoryRepo {
                 .bind(memory.content_hash.clone())
                 .bind(existing_id)
                 .bind(i64::from(by_hash))
+                .bind(existing_updated)
+                .bind(existing_synced)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
 
+                // Not applied when the row changed since it was read (a local
+                // edit or delete): that change goes out with the next push
                 tx.commit().await?;
-                return Ok(true);
+                return Ok(applied > 0);
             }
 
             // Remote is older, only merge access_count. This copy is not the
