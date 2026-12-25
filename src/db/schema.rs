@@ -818,8 +818,6 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS memory_sync_deletes (
             memory_id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
-            content_hash TEXT,
-            cloud_id TEXT,
             deleted_at TEXT NOT NULL
         );
 
@@ -918,8 +916,6 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS memory_sync_deletes (
             memory_id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
-            content_hash TEXT,
-            cloud_id TEXT,
             deleted_at TEXT NOT NULL
         );
 

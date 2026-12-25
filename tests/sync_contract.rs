@@ -111,92 +111,46 @@ fn tokens(document: &str) -> usize {
 /// One memory the API holds
 #[derive(Debug, Clone)]
 struct CloudRow {
-    /// The gateway id it was first pushed under
+    /// The gateway id it was pushed under, which with the user is the
+    /// memory: nothing is matched by content
     id: String,
-    /// Other gateway ids pushes merged into it under
-    aliases: Vec<String>,
     content: String,
-    hash: String,
     deleted: bool,
 }
 
 /// What the API holds for the sync user, by the rules beacon-api keeps: a
-/// memory is found by its gateway id or an alias, else a live one by its
-/// content hash (a delete sends the hash of the content it had); a copy
-/// found by hash makes its id an alias; deletes are final
+/// memory is its gateway id, the newest push of it wins, and deletes are
+/// final for their id
 #[derive(Debug, Default)]
 struct Cloud {
     rows: Vec<CloudRow>,
 }
 
 impl Cloud {
-    fn by_id(&self, id: &str) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|row| row.id == id || row.aliases.iter().any(|alias| alias == id))
-    }
-
-    fn live_by_hash(&self, hash: &str) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|row| !row.deleted && row.hash == hash)
-    }
-
-    /// The API's id for the memory first pushed as `id`
-    fn cloud_id_of(id: &str) -> String {
-        format!("cloud-{id}")
-    }
-
-    /// Apply one pushed memory, and say where it went: the API id of the
-    /// memory it is kept as and whether that is deleted, unless it was a
-    /// delete of one never stored
-    fn push(&mut self, item: &Value) -> Option<(String, bool)> {
+    /// Apply one pushed memory
+    fn push(&mut self, item: &Value) {
         let id = item["gatewayMemoryId"].as_str().unwrap_or_default();
         let content = item["content"].as_str().unwrap_or_default();
         let deleted = !item["deletedAt"].is_null();
-        let hash = if deleted {
-            item["contentHash"].as_str().map(str::to_string)
-        } else {
-            Some(Memory::compute_content_hash(content))
-        };
-        let by_id = self.by_id(id);
-        let found = by_id.or_else(|| hash.as_deref().and_then(|h| self.live_by_hash(h)));
-        if by_id.is_none()
-            && let Some(i) = found
-        {
-            self.rows[i].aliases.push(id.to_string());
-        }
-        match found {
-            None if deleted => return None,
-            None => {
-                self.rows.push(CloudRow {
-                    id: id.to_string(),
-                    aliases: Vec::new(),
-                    content: content.to_string(),
-                    hash: hash.unwrap_or_default(),
-                    deleted: false,
-                });
-                return Some((Self::cloud_id_of(id), false));
-            }
-            Some(i) if self.rows[i].deleted => {}
-            Some(i) if deleted => {
-                let row = &mut self.rows[i];
+        match self.rows.iter_mut().find(|row| row.id == id) {
+            None if deleted => {}
+            None => self.rows.push(CloudRow {
+                id: id.to_string(),
+                content: content.to_string(),
+                deleted: false,
+            }),
+            Some(row) if row.deleted => {}
+            Some(row) if deleted => {
                 row.deleted = true;
                 row.content.clear();
-                row.hash = format!("deleted:{}", row.id);
             }
-            Some(i) => {
-                let row = &mut self.rows[i];
-                row.content = content.to_string();
-                row.hash = hash.unwrap_or_default();
-            }
+            Some(row) => row.content = content.to_string(),
         }
-        found.map(|i| (Self::cloud_id_of(&self.rows[i].id), self.rows[i].deleted))
     }
 
-    /// The row a gateway knows as `id`
+    /// The memory pushed as `id`
     fn row(&self, id: &str) -> Option<CloudRow> {
-        self.by_id(id).map(|i| self.rows[i].clone())
+        self.rows.iter().find(|row| row.id == id).cloned()
     }
 }
 
@@ -262,23 +216,14 @@ async fn graphql(
         }
         "PushMemories" => {
             let input = variables["input"].as_array().cloned().unwrap_or_default();
-            let placed: Vec<Value> = {
+            {
                 let mut cloud = api.cloud.lock().unwrap();
-                input
-                    .iter()
-                    .filter_map(|item| {
-                        cloud.push(item).map(|(id, deleted)| {
-                            json!({
-                                "gatewayMemoryId": item["gatewayMemoryId"],
-                                "id": id,
-                                "deleted": deleted,
-                            })
-                        })
-                    })
-                    .collect()
-            };
+                for item in &input {
+                    cloud.push(item);
+                }
+            }
             json!({ "pushMemories": {
-                "pushed": input.len(), "updated": 0, "duplicates": 0, "memories": placed,
+                "pushed": input.len(), "updated": 0, "duplicates": 0,
             } })
         }
         "MemoriesSince" if api.signed_out => json!({ "observer": null }),
@@ -602,7 +547,7 @@ async fn a_delete_made_elsewhere_does_not_wedge_the_pull() {
     let db = database().await;
     let memory = pushed_memory(&db, "Lives in Oslo").await;
     let mut tombstone = remote(1, &memory.id, "", "2999-01-01T00:00:00.000Z");
-    tombstone["contentHash"] = json!("deleted:0b6f2b8e-2f43-4f7e-9d43-000000000001");
+    tombstone["contentHash"] = Value::Null;
     tombstone["deletedAt"] = json!("2999-01-01T00:00:00.000Z");
     let (_, addr) = serve(vec![last_page(&[as_pushed(tombstone)])], false).await;
 
@@ -702,7 +647,7 @@ async fn a_page_that_does_not_move_the_cursor_ends_the_pull() {
 fn deleted_remote(n: u8, gateway_id: &str, deleted_at: &str) -> Value {
     let mut memory = remote(n, gateway_id, "", deleted_at);
     memory["deletedAt"] = json!(deleted_at);
-    memory["contentHash"] = json!(format!("deleted:{n}"));
+    memory["contentHash"] = Value::Null;
     memory["tags"] = json!("[]");
     memory
 }
@@ -807,48 +752,6 @@ async fn a_memory_learned_again_survives_the_old_delete() {
     client(addr).pull_changes(&db).await.unwrap();
     assert!(row(&db, &old.id).await.unwrap().deleted_at.is_some());
     assert!(row(&db, &again.id).await.unwrap().deleted_at.is_none());
-}
-
-#[tokio::test]
-async fn a_delete_of_a_memory_two_devices_share_is_applied_here() {
-    // Learned here too, before this gateway pushed it: the pull finds this
-    // copy by its content
-    let db = database().await;
-    UserRepo::new(db.clone())
-        .find_or_create(OWNER)
-        .await
-        .unwrap();
-    let mine = Memory::new(
-        OWNER.to_string(),
-        MemoryCategory::Fact,
-        "Shared fact".to_string(),
-    );
-    MemoryRepo::new(db.clone()).add(&mine).await.unwrap();
-    let theirs = remote(
-        1,
-        "mem_other_device",
-        "Shared fact",
-        "2026-12-02T10:00:00.000Z",
-    );
-    let mut theirs_hash = theirs.clone();
-    theirs_hash["contentHash"] = json!(mine.content_hash.clone().unwrap());
-    let (_, addr) = serve(vec![last_page(&[theirs_hash])], false).await;
-    client(addr).pull_changes(&db).await.unwrap();
-    let repo = MemoryRepo::new(db.clone());
-    assert_eq!(repo.list(OWNER, None).await.unwrap().len(), 1, "one copy");
-
-    // The other device deletes it; the delete names its id, not this one's
-    let page = last_page(&[deleted_remote(
-        1,
-        "mem_other_device",
-        "2999-01-01T00:00:00.000Z",
-    )]);
-    let (_, addr) = serve(vec![page], false).await;
-    client(addr).pull_changes(&db).await.unwrap();
-    let row = row(&db, &mine.id).await.unwrap();
-    assert!(row.deleted_at.is_some());
-    assert_eq!(row.content, "");
-    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -992,48 +895,6 @@ async fn a_memory_deleted_and_learned_again_before_a_sync_stays_live_in_the_clou
 }
 
 #[tokio::test]
-async fn a_delete_finds_a_copy_the_cloud_holds_under_another_id() {
-    let db = database().await;
-    UserRepo::new(db.clone())
-        .find_or_create(OWNER)
-        .await
-        .unwrap();
-    let (api, addr) = serve(Vec::new(), false).await;
-    // Another device pushed the same memory under its own id
-    api.cloud.lock().unwrap().push(&json!({
-        "gatewayMemoryId": "mem_other_device",
-        "content": "Shared fact",
-        "deletedAt": null,
-    }));
-    // This device's copy went out in a push that never reported back
-    let repo = MemoryRepo::new(db.clone());
-    let mine = Memory::new(
-        OWNER.to_string(),
-        MemoryCategory::Fact,
-        "Shared fact".to_string(),
-    );
-    repo.add(&mine).await.unwrap();
-    repo.claim_unsynced(OWNER).await.unwrap();
-    assert!(repo.delete(&mine.id).await.unwrap());
-
-    client(addr).push_changes(&db).await.unwrap();
-    assert!(
-        api.cloud
-            .lock()
-            .unwrap()
-            .row("mem_other_device")
-            .unwrap()
-            .deleted
-    );
-    let sent = &pushed(&api)[0];
-    assert_eq!(sent["content"], "");
-    assert_eq!(
-        sent["contentHash"],
-        Memory::compute_content_hash("Shared fact").as_str()
-    );
-}
-
-#[tokio::test]
 async fn a_large_push_goes_out_in_batches_the_api_takes() {
     let db = database().await;
     UserRepo::new(db.clone())
@@ -1129,58 +990,6 @@ async fn a_deleted_accounts_memories_are_deleted_in_the_cloud() {
 }
 
 #[tokio::test]
-async fn a_delete_under_a_third_devices_id_reaches_the_copy_merged_here() {
-    // Device A stored the memory as a1; this gateway learned it as b1, and
-    // its push merged into a1's memory
-    let db = database().await;
-    UserRepo::new(db.clone())
-        .find_or_create(OWNER)
-        .await
-        .unwrap();
-    let repo = MemoryRepo::new(db.clone());
-    let b1 = Memory::new(
-        OWNER.to_string(),
-        MemoryCategory::Fact,
-        "Known three ways".to_string(),
-    );
-    repo.add(&b1).await.unwrap();
-
-    let tombstone = {
-        let mut memory = deleted_remote(1, "mem_a1", "2999-01-01T00:00:00.000Z");
-        memory["id"] = json!("cloud-mem_a1");
-        memory
-    };
-    let (api, addr) = serve(vec![last_page(&[tombstone])], false).await;
-    api.cloud.lock().unwrap().push(&json!({
-        "gatewayMemoryId": "mem_a1",
-        "content": "Known three ways",
-        "deletedAt": null,
-    }));
-    client(addr).push_changes(&db).await.unwrap();
-    assert_eq!(
-        row(&db, &b1.id).await.unwrap().cloud_id.as_deref(),
-        Some("cloud-mem_a1"),
-        "the push answer names the memory it merged into"
-    );
-
-    // Device C learned it as c1 too and deletes it there: the API deletes
-    // a1's memory, and its tombstone names a1, neither id this gateway has
-    let a1_deleted = {
-        let mut cloud = api.cloud.lock().unwrap();
-        cloud.push(&json!({ "gatewayMemoryId": "mem_c1", "content": "Known three ways", "deletedAt": null }));
-        cloud.push(&json!({ "gatewayMemoryId": "mem_c1", "content": "", "deletedAt": "2999-01-01T00:00:00.000Z" }));
-        cloud.row("mem_a1").unwrap().deleted
-    };
-    assert!(a1_deleted);
-    client(addr).pull_changes(&db).await.unwrap();
-
-    let gone = row(&db, &b1.id).await.unwrap();
-    assert!(gone.deleted_at.is_some(), "b1 is deleted here too");
-    assert_eq!(gone.content, "");
-    assert!(repo.list(OWNER, None).await.unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn a_deleted_accounts_memories_are_not_pulled_back_before_their_deletes_go_out() {
     let db = database().await;
     let memory = pushed_memory(&db, "Account gone").await;
@@ -1226,82 +1035,128 @@ async fn a_deleted_accounts_memories_are_not_pulled_back_before_their_deletes_go
     );
 }
 
-#[tokio::test]
-async fn a_push_answered_with_a_deleted_memory_deletes_it_here() {
-    // a1 merged into the API's memory M, but the answer never came back, so
-    // a1 has no cloud id; then M was deleted elsewhere
-    let db = database().await;
+/// The sync user, with one memory of `content` learned here
+async fn learned_here(db: &DbPool, content: &str) -> Memory {
     UserRepo::new(db.clone())
         .find_or_create(OWNER)
         .await
         .unwrap();
-    let a1 = Memory::new(
-        OWNER.to_string(),
-        MemoryCategory::Fact,
-        "Lost answer".to_string(),
-    );
-    MemoryRepo::new(db.clone()).add(&a1).await.unwrap();
-    let (api, addr) = serve(Vec::new(), false).await;
-    {
-        let mut cloud = api.cloud.lock().unwrap();
-        cloud.push(
-            &json!({ "gatewayMemoryId": "mem_m", "content": "Lost answer", "deletedAt": null }),
-        );
-        cloud.push(
-            &json!({ "gatewayMemoryId": a1.id, "content": "Lost answer", "deletedAt": null }),
-        );
-        cloud.push(&json!({ "gatewayMemoryId": "mem_m", "content": "", "deletedAt": "2026-12-20T00:00:00.000Z" }));
-        drop(cloud);
-    }
-
-    // The retry is answered with M, deleted
-    client(addr).push_changes(&db).await.unwrap();
-    let gone = row(&db, &a1.id).await.unwrap();
-    assert!(gone.deleted_at.is_some());
-    assert_eq!(gone.content, "");
-    assert!(
-        MemoryRepo::new(db.clone())
-            .unsynced_for(OWNER)
-            .await
-            .unwrap()
-            .is_empty(),
-        "nothing to send back"
-    );
+    let memory = Memory::new(OWNER.to_string(), MemoryCategory::Fact, content.to_string());
+    MemoryRepo::new(db.clone()).add(&memory).await.unwrap();
+    memory
 }
 
 #[tokio::test]
-async fn an_edit_elsewhere_updates_the_copy_merged_here() {
-    // a1 learned here merged into the API's memory M
+async fn a_chat_cleared_on_another_device_leaves_the_copy_learned_here() {
+    // Both devices learned the same fact, each under its own id
     let db = database().await;
-    UserRepo::new(db.clone())
-        .find_or_create(OWNER)
-        .await
-        .unwrap();
+    let mine = learned_here(&db, "Shared fact").await;
+    let theirs = as_pushed(remote(
+        1,
+        "mem_other_device",
+        "Shared fact",
+        "2026-12-02T10:00:00.000Z",
+    ));
+    let (api, addr) = serve(vec![last_page(&[theirs])], false).await;
+    client(addr).full_sync(&db).await.unwrap();
     let repo = MemoryRepo::new(db.clone());
-    let a1 = Memory::new(
-        OWNER.to_string(),
-        MemoryCategory::Fact,
-        "Before the edit".to_string(),
+    assert!(
+        row(&db, "mem_other_device").await.is_some(),
+        "kept as its own memory"
     );
-    repo.add(&a1).await.unwrap();
-    let mut edited = remote(1, "mem_m", "After the edit", "2999-01-01T00:00:00.000Z");
-    edited["contentHash"] = json!(Memory::compute_content_hash("After the edit"));
-    let (api, addr) = serve(vec![last_page(&[as_pushed(edited)])], false).await;
+    assert_eq!(repo.list(OWNER, None).await.unwrap().len(), 1, "shown once");
+    assert!(!api.cloud.lock().unwrap().row(&mine.id).unwrap().deleted);
+
+    // The other device clears the chat it learned it in: only its memory goes
+    let page = last_page(&[deleted_remote(
+        1,
+        "mem_other_device",
+        "2999-01-01T00:00:00.000Z",
+    )]);
+    let (_, addr) = serve(vec![page], false).await;
+    client(addr).pull_changes(&db).await.unwrap();
+    assert!(
+        row(&db, "mem_other_device")
+            .await
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    let kept = row(&db, &mine.id).await.unwrap();
+    assert!(kept.deleted_at.is_none());
+    assert_eq!(kept.content, "Shared fact");
+    assert_eq!(repo.list(OWNER, None).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_memory_here_deletes_every_devices_copy_in_the_cloud() {
+    let db = database().await;
+    let mine = learned_here(&db, "Forget this").await;
+    let theirs = as_pushed(remote(
+        1,
+        "mem_other_device",
+        "Forget this",
+        "2026-12-02T10:00:00.000Z",
+    ));
+    let (api, addr) = serve(vec![last_page(&[theirs])], false).await;
     api.cloud.lock().unwrap().push(&json!({
-        "gatewayMemoryId": "mem_m",
-        "content": "Before the edit",
+        "gatewayMemoryId": "mem_other_device",
+        "content": "Forget this",
         "deletedAt": null,
     }));
+    client(addr).full_sync(&db).await.unwrap();
+
+    // The user deletes it here: both copies go, each by its own id
+    assert!(MemoryRepo::new(db.clone()).delete(&mine.id).await.unwrap());
     client(addr).push_changes(&db).await.unwrap();
-    assert_eq!(
-        row(&db, &a1.id).await.unwrap().cloud_id.as_deref(),
-        Some("cloud-mem_m")
+    let mut sent = deletes(&api);
+    sent.sort();
+    let mut both = vec![mine.id.clone(), "mem_other_device".to_string()];
+    both.sort();
+    assert_eq!(sent, both);
+    let cloud = api.cloud.lock().unwrap();
+    assert!(cloud.row(&mine.id).unwrap().deleted);
+    assert!(cloud.row("mem_other_device").unwrap().deleted);
+    drop(cloud);
+    for sent in pushed(&api).iter().filter(|m| !m["deletedAt"].is_null()) {
+        assert_eq!(sent["content"], "");
+        assert!(sent.get("contentHash").is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_edit_elsewhere_racing_a_delete_here_leaves_the_memory_deleted() {
+    let db = database().await;
+    let memory = pushed_memory(&db, "Before the edit").await;
+    assert!(
+        MemoryRepo::new(db.clone())
+            .delete(&memory.id)
+            .await
+            .unwrap()
     );
 
-    // M is edited elsewhere: the pull updates a1, adding nothing beside it
+    // The edit made elsewhere is newer than anything here, and arrives
+    // before this gateway's delete went out
+    let mut edited = as_pushed(remote(
+        1,
+        &memory.id,
+        "After the edit",
+        "2999-01-01T00:00:00.000Z",
+    ));
+    edited["contentHash"] = json!(Memory::compute_content_hash("After the edit"));
+    let (api, addr) = serve(vec![last_page(&[edited])], false).await;
+    api.cloud.lock().unwrap().push(&json!({
+        "gatewayMemoryId": memory.id,
+        "content": "After the edit",
+        "deletedAt": null,
+    }));
     client(addr).pull_changes(&db).await.unwrap();
-    let live = repo.list(OWNER, None).await.unwrap();
-    assert_eq!(live.len(), 1, "no second copy");
-    assert_eq!(live[0].id, a1.id);
-    assert_eq!(live[0].content, "After the edit");
+    let here = row(&db, &memory.id).await.unwrap();
+    assert!(here.deleted_at.is_some());
+    assert_eq!(here.content, "");
+
+    // The delete still goes out, and wins in the cloud
+    client(addr).push_changes(&db).await.unwrap();
+    assert_eq!(deletes(&api), std::slice::from_ref(&memory.id));
+    assert!(api.cloud.lock().unwrap().row(&memory.id).unwrap().deleted);
 }

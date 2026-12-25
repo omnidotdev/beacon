@@ -1,6 +1,5 @@
 //! HTTP client for syncing memories with the cloud API
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -23,7 +22,7 @@ pub struct SyncClient {
 
 /// The `pushMemories` mutation, sent with its input as a variable
 const PUSH_MUTATION: &str = "mutation PushMemories($input: [PushMemoryInput!]!) {
-  pushMemories(input: $input) { pushed updated duplicates memories { gatewayMemoryId id deleted } }
+  pushMemories(input: $input) { pushed updated duplicates }
 }";
 
 /// Longest one sync request may take, so a stalled API cannot hang the
@@ -64,13 +63,6 @@ struct PushMemoryInput {
     gateway_memory_id: String,
     category: String,
     content: String,
-    /// For a delete, the hash of the content the memory had, so the API can
-    /// find a copy it holds under another device's id
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_hash: Option<String>,
-    /// For a delete, the id of the API memory it went into, when known
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cloud_id: Option<String>,
     /// A JSON array, encoded as a string
     tags: String,
     pinned: bool,
@@ -101,27 +93,6 @@ struct PushResult {
     pushed: usize,
     updated: usize,
     duplicates: usize,
-    /// Where each pushed memory went
-    #[serde(default)]
-    memories: Vec<PushedMemory>,
-}
-
-/// The id the API keeps a pushed memory under, by the id it was pushed as
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PushedMemory {
-    gateway_memory_id: String,
-    id: String,
-    /// Whether that API memory is deleted
-    deleted: bool,
-}
-
-/// Where the API keeps a pushed memory: its id there, and whether it is
-/// deleted
-#[derive(Debug, Clone)]
-struct Placed {
-    cloud_id: String,
-    deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,7 +185,7 @@ fn utc_rfc3339(stamp: &str) -> Option<String> {
 
 /// `memory` as the API's push input, or `None` (with a warning) when one of
 /// its times is unreadable: the API would refuse the whole push for it. A
-/// deleted memory goes out with no content, only the hash it had
+/// deleted memory goes out by its id alone, with no content
 fn push_input(memory: &Memory, device_id: &str) -> Option<PushMemoryInput> {
     let deleted_at = memory.deleted_at.as_deref().map(utc_rfc3339);
     let (Some(updated_at), false) = (
@@ -236,16 +207,6 @@ fn push_input(memory: &Memory, device_id: &str) -> Option<PushMemoryInput> {
             String::new()
         } else {
             memory.content.clone()
-        },
-        cloud_id: if deleted {
-            memory.cloud_id.clone()
-        } else {
-            None
-        },
-        content_hash: if deleted {
-            memory.content_hash.clone()
-        } else {
-            None
         },
         tags: if deleted {
             "[]".to_string()
@@ -291,8 +252,6 @@ fn account_delete_input(delete: &AccountDelete, device_id: &str) -> PushMemoryIn
         gateway_memory_id: delete.memory_id.clone(),
         category: MemoryCategory::Fact.to_string(),
         content: String::new(),
-        content_hash: delete.content_hash.clone(),
-        cloud_id: delete.cloud_id.clone(),
         tags: "[]".to_string(),
         pinned: false,
         access_count: 0,
@@ -345,12 +304,10 @@ impl SyncClient {
     ///
     /// Takes the user's unsynced memories (never synced, or changed since)
     /// and sends them through `pushMemories`, at most [`PUSH_BATCH`] a
-    /// request: deletes first, then live memories. In the other order, a
-    /// memory deleted and learned again before a sync would go out live
-    /// first, merge into the cloud copy of the deleted one, and be removed
-    /// by its delete right after. Each is marked synced only if nothing
-    /// changed it while the push was out. A deleted account's deletes go
-    /// first of all. Other users' memories never leave the gateway
+    /// request: deletes first, then live memories, each by its own id. Each
+    /// is marked synced only if nothing changed it while the push was out.
+    /// A deleted account's deletes go first of all. Other users' memories
+    /// never leave the gateway
     ///
     /// # Errors
     ///
@@ -379,21 +336,8 @@ impl SyncClient {
                 .iter()
                 .filter_map(|m| push_input(m, &self.device_id).map(|input| (input, (*m).clone())))
                 .unzip();
-            let placed = self.push(&input).await?;
-            let cloud_ids: HashMap<String, String> = placed
-                .iter()
-                .map(|(id, at)| (id.clone(), at.cloud_id.clone()))
-                .collect();
-            repo.mark_synced(&ready, &cloud_ids).await?;
-            // Sent live, but the API's memory is deleted (a delete made
-            // elsewhere, which this gateway may have missed while an
-            // earlier answer was lost): delete it here too
-            for memory in ready.iter().filter(|m| m.deleted_at.is_none()) {
-                if placed.get(&memory.id).is_some_and(|at| at.deleted) {
-                    repo.apply_remote_delete(&self.user_id, &memory.id, &crate::db::now())
-                        .await?;
-                }
-            }
+            self.push(&input).await?;
+            repo.mark_synced(&ready).await?;
             sent += ready.len();
         }
 
@@ -403,11 +347,10 @@ impl SyncClient {
         Ok(sent)
     }
 
-    /// Send one `pushMemories` request, unless `input` is empty, and read
-    /// the id the API keeps each memory under, by the id it was pushed as
-    async fn push(&self, input: &[PushMemoryInput]) -> Result<HashMap<String, Placed>> {
+    /// Send one `pushMemories` request, unless `input` is empty
+    async fn push(&self, input: &[PushMemoryInput]) -> Result<()> {
         if input.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(());
         }
         let result = self
             .graphql::<PushMemoriesData>(
@@ -423,28 +366,16 @@ impl SyncClient {
             duplicates = result.duplicates,
             "pushed memory changes to cloud"
         );
-        Ok(result
-            .memories
-            .into_iter()
-            .map(|memory| {
-                (
-                    memory.gateway_memory_id,
-                    Placed {
-                        cloud_id: memory.id,
-                        deleted: memory.deleted,
-                    },
-                )
-            })
-            .collect())
+        Ok(())
     }
 
     /// Pull changes from the cloud API
     ///
     /// Calls the API's `memoriesSince` query for the signed-in user from
     /// where the last pull stopped, stores new and changed memories as the
-    /// sync user's (LWW merge), and applies deletes made elsewhere. A memory
-    /// deleted here is never brought back by a pull: its delete goes out
-    /// with the next push
+    /// sync user's (last writer wins, by id), and applies deletes made
+    /// elsewhere, each to the memory with its id. A memory deleted here is
+    /// never brought back by a pull: its delete goes out with the next push
     ///
     /// # Errors
     ///
@@ -501,33 +432,23 @@ impl SyncClient {
                     continue;
                 }
                 if let Some(deleted_at) = memory.deleted_at.as_deref() {
-                    // Deleted elsewhere: delete every copy here, by its id
-                    // or by the API memory it went into (a delete under
-                    // another device's id names that memory). A deleted
-                    // memory stays deleted for its id (beacon-api keeps the
-                    // same rule); content learned again has a new id
-                    repo.apply_remote_delete_of(&self.user_id, &memory.id, &remote.id, deleted_at)
+                    // Deleted elsewhere: the memory with its id is deleted
+                    // here too, and stays deleted for that id (beacon-api
+                    // keeps the same rule). Another memory with the same
+                    // content is another memory, and stays
+                    repo.apply_remote_delete(&self.user_id, &memory.id, deleted_at)
                         .await?;
                     total_pulled += 1;
                     continue;
                 }
-                // By its id, else the copy this gateway merged into it, which
-                // carries it as its `cloud_id`: an edit elsewhere updates that
-                // copy instead of adding the memory beside it
-                let local = match repo
+                let local = repo
                     .get_without_access_update(&self.user_id, &memory.id)
-                    .await?
-                {
-                    Some(local) => Some(local),
-                    None => repo.find_by_cloud_id(&self.user_id, &remote.id).await?,
-                };
+                    .await?;
                 match local {
                     // Deleted here and not pushed yet: the delete wins
                     Some(local) if local.deleted_at.is_some() => {}
                     Some(local) => {
-                        let mut merged = merge_memory(&local, &memory);
-                        merged.id.clone_from(&local.id);
-                        merged.cloud_id = Some(remote.id.clone());
+                        let merged = merge_memory(&local, &memory);
                         repo.upsert_from_remote(&merged).await?;
                     }
                     None => {
@@ -719,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_memory_goes_out_with_only_its_hash() {
+    fn a_deleted_memory_goes_out_by_its_id_alone() {
         let mut memory = Memory::new(
             "user".to_string(),
             MemoryCategory::Fact,
@@ -732,16 +653,14 @@ mod tests {
         assert_eq!(input["content"], "");
         assert_eq!(input["tags"], "[]");
         assert_eq!(input["sourceChannel"], serde_json::Value::Null);
-        assert_eq!(
-            input["contentHash"],
-            Memory::compute_content_hash("private").as_str()
-        );
+        assert_eq!(input["gatewayMemoryId"], memory.id.as_str());
         assert_eq!(input["deletedAt"], "2026-12-24T10:00:00.000Z");
+        // Nothing derived from its content, and nothing naming another memory
+        assert!(input.get("contentHash").is_none());
+        assert!(input.get("cloudId").is_none());
 
-        // A live memory leaves the hash to the API
         memory.deleted_at = None;
         let input = serde_json::to_value(push_input(&memory, "device-a").unwrap()).unwrap();
-        assert!(input.get("contentHash").is_none());
         assert_eq!(input["content"], "private");
     }
 
@@ -759,15 +678,12 @@ mod tests {
     fn an_account_delete_with_an_unreadable_time_still_goes_out() {
         let delete = crate::db::AccountDelete {
             memory_id: "mem_gone".to_string(),
-            content_hash: Some("h".to_string()),
-            cloud_id: Some("cloud-1".to_string()),
             deleted_at: "soon".to_string(),
         };
         let input = super::account_delete_input(&delete, "device-a");
+        assert_eq!(input.gateway_memory_id, "mem_gone");
         let sent = input.deleted_at.expect("a delete time");
         assert!(crate::db::parse_timestamp(&sent).is_some(), "{sent}");
-        assert_eq!(input.content_hash.as_deref(), Some("h"));
-        assert_eq!(input.cloud_id.as_deref(), Some("cloud-1"));
     }
 
     #[test]
