@@ -7,6 +7,29 @@ use synapse_config::llm::{LlmProviderConfig, LlmProviderType, ModelConfig};
 use synapse_config::stt::{SttProviderConfig, SttProviderType};
 use synapse_config::tts::{TtsProviderConfig, TtsProviderType};
 
+/// Provider name for the user's own model server (`[llm] base_url`)
+pub const LOCAL_PROVIDER: &str = "local";
+
+/// An OpenAI-compatible provider for the user's own model server. It sends no
+/// API key, and `None` (with a warning) when the URL does not parse
+fn local_provider(base_url: &str) -> Option<LlmProviderConfig> {
+    match base_url.parse() {
+        Ok(base_url) => Some(LlmProviderConfig {
+            provider_type: LlmProviderType::Openai,
+            api_key: None,
+            base_url: Some(base_url),
+            models: ModelConfig::default(),
+            headers: vec![],
+            forward_authorization: false,
+            rate_limit: None,
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, "llm base_url is not a valid URL, local models disabled");
+            None
+        }
+    }
+}
+
 /// Build a `synapse_config::Config` from beacon's config
 ///
 /// Maps API keys to LLM/STT/TTS providers:
@@ -65,6 +88,13 @@ pub fn build_synapse_config(config: &super::Config) -> synapse_config::Config {
         );
     }
 
+    // A model server the user runs themselves, addressed as `local/<model>`
+    if let Some(provider) = config.llm_base_url.as_deref().and_then(local_provider) {
+        sc.llm
+            .providers
+            .insert(LOCAL_PROVIDER.to_string(), provider);
+    }
+
     // STT providers
     if let Some(ref key) = config.api_keys.openai {
         sc.stt.providers.insert(
@@ -112,4 +142,25 @@ pub fn build_synapse_config(config: &super::Config) -> synapse_config::Config {
     }
 
     sc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_provider_points_at_the_given_server_without_a_key() {
+        let provider = local_provider("http://127.0.0.1:8080/v1").expect("valid url");
+        assert!(matches!(provider.provider_type, LlmProviderType::Openai));
+        assert!(provider.api_key.is_none());
+        assert_eq!(
+            provider.base_url.map(|url| url.to_string()).as_deref(),
+            Some("http://127.0.0.1:8080/v1")
+        );
+    }
+
+    #[test]
+    fn local_provider_rejects_an_invalid_url() {
+        assert!(local_provider("not a url").is_none());
+    }
 }

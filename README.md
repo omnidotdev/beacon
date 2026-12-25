@@ -44,7 +44,7 @@ beacon setup
 cp .env.local.template .env.local
 ```
 
-At minimum you need one AI provider key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`).
+At minimum you need one AI provider key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), or a model server you run yourself: set `BEACON_LLM_BASE_URL` (or `[llm] base_url` in `config.toml`) to its OpenAI-compatible address and pick its models as `local/<model>`. No key is sent to it.
 
 ### 2. Run
 

@@ -79,6 +79,10 @@ pub struct Config {
     /// LLM model identifier for chat completions
     pub llm_model: String,
 
+    /// OpenAI-compatible model server you run yourself, served as the
+    /// `local` provider (set via `BEACON_LLM_BASE_URL` or `[llm] base_url`)
+    pub llm_base_url: Option<String>,
+
     /// Cloud mode: requires JWT auth, enables rate limiting
     pub cloud_mode: bool,
 
@@ -152,6 +156,7 @@ crate::config::redact::redacted_debug!(Config {
     synapse_api_url,
     synapse_url,
     llm_model,
+    llm_base_url,
     cloud_mode,
     knowledge_cache_dir,
     sync,
@@ -1106,6 +1111,10 @@ impl Config {
             .ok()
             .or(fc.llm.model)
             .unwrap_or_else(|| "anthropic/claude-sonnet-5-5".to_string());
+        let llm_base_url = std::env::var("BEACON_LLM_BASE_URL")
+            .ok()
+            .or(fc.llm.base_url)
+            .filter(|url| !url.trim().is_empty());
 
         let cloud_mode = std::env::var("BEACON_CLOUD_MODE")
             .ok()
@@ -1515,6 +1524,7 @@ impl Config {
             synapse_gateway_secret,
             synapse_url,
             llm_model,
+            llm_base_url,
             cloud_mode,
             knowledge_cache_dir,
             sync,
