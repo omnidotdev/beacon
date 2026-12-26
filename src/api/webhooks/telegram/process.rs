@@ -14,6 +14,17 @@ use crate::db::MessageRole;
 use crate::hooks::{HookAction, HookEvent};
 
 /// Build an `IncomingMessage` from a Telegram webhook message
+/// Whether the sender wrote text or a caption themselves. The text a turn
+/// reads also carries what the gateway fills in (a sticker's emoji, who a
+/// forward came from), which is not something to answer on its own
+fn sender_wrote_text(message: &TelegramMessage) -> bool {
+    message
+        .text
+        .as_deref()
+        .or(message.caption.as_deref())
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
 fn telegram_to_incoming(message: &TelegramMessage, content: &str) -> IncomingMessage {
     let sender_id = message
         .from
@@ -66,7 +77,7 @@ pub async fn process_telegram_message(
     let media_refs = extract_media_file_refs(&message);
 
     // Whether the sender wrote anything besides what they attached
-    let has_text = !text.trim().is_empty();
+    let has_text = sender_wrote_text(&message);
 
     // Build content with attachment metadata
     let content = if has_media {
@@ -767,4 +778,50 @@ pub async fn process_telegram_message(
     ));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sender_text_tests {
+    use super::{TelegramMessage, sender_wrote_text};
+
+    fn message(extra: serde_json::Value) -> TelegramMessage {
+        let mut json = serde_json::json!({
+            "message_id": 1,
+            "chat": { "id": 10, "type": "private" },
+            "date": 0
+        });
+        if let (Some(json), serde_json::Value::Object(extra)) = (json.as_object_mut(), extra) {
+            json.extend(extra);
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_sticker_or_forward_alone_is_not_text_from_the_sender() {
+        let sticker = message(serde_json::json!({
+            "sticker": { "file_id": "s", "file_unique_id": "s", "width": 512, "height": 512, "emoji": "\u{1f600}" }
+        }));
+        assert!(!sender_wrote_text(&sticker));
+
+        let forward = message(serde_json::json!({
+            "photo": [{ "file_id": "p", "file_unique_id": "p", "width": 1, "height": 1 }],
+            "forward_origin": { "type": "user", "sender_user_name": "Alex" }
+        }));
+        assert!(!sender_wrote_text(&forward));
+    }
+
+    #[test]
+    fn a_caption_or_text_is() {
+        let captioned = message(serde_json::json!({
+            "photo": [{ "file_id": "p", "file_unique_id": "p", "width": 1, "height": 1 }],
+            "caption": "what is this?"
+        }));
+        assert!(sender_wrote_text(&captioned));
+        assert!(sender_wrote_text(&message(
+            serde_json::json!({ "text": "hi" })
+        )));
+        assert!(!sender_wrote_text(&message(
+            serde_json::json!({ "caption": "  " })
+        )));
+    }
 }

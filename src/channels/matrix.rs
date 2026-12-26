@@ -68,6 +68,8 @@ struct RoomEvent {
 #[derive(Debug, Deserialize)]
 struct EventContent {
     body: Option<String>,
+    /// A media file's name, when `body` is its caption instead
+    filename: Option<String>,
     msgtype: Option<String>,
     /// Media URL (mxc://...)
     url: Option<String>,
@@ -78,6 +80,17 @@ struct EventContent {
     info: Option<MediaInfo>,
     #[serde(rename = "m.relates_to")]
     relates_to: Option<RelatesTo>,
+}
+
+/// A media message's caption (empty without one) and file name. A media
+/// event's `body` is its caption when a different `filename` is given, and
+/// otherwise its file name, which the sender did not write
+fn media_caption_and_name(content: &EventContent) -> (String, String) {
+    let body = content.body.clone().unwrap_or_default();
+    match content.filename.as_deref() {
+        Some(filename) if !filename.is_empty() && filename != body => (body, filename.to_string()),
+        _ => (String::new(), body),
+    }
 }
 
 /// Media info for Matrix media messages
@@ -359,7 +372,10 @@ impl MatrixChannel {
                                         (event.content.body.unwrap_or_default(), Vec::new())
                                     }
                                     Some("m.image" | "m.audio" | "m.video" | "m.file") => {
-                                        let body = event.content.body.clone().unwrap_or_default();
+                                        // The message's text is only what the sender
+                                        // wrote, so a captionless file reads as none
+                                        let (caption, filename) =
+                                            media_caption_and_name(&event.content);
                                         let mut atts = Vec::new();
 
                                         if let Some(mxc_url) = &event.content.url {
@@ -390,11 +406,15 @@ impl MatrixChannel {
                                                 url: download_url,
                                                 data: None,
                                                 mime_type: mime,
-                                                filename: Some(body.clone()),
+                                                filename: Some(filename.clone()),
                                             });
                                         }
 
-                                        (body, atts)
+                                        if atts.is_empty() {
+                                            (filename, atts)
+                                        } else {
+                                            (caption, atts)
+                                        }
                                     }
                                     _ => continue, // Skip other event types
                                 };
@@ -702,4 +722,47 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod media_caption_tests {
+    use super::{EventContent, media_caption_and_name};
+
+    fn content(json: serde_json::Value) -> EventContent {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_captionless_image_has_no_text_from_the_sender() {
+        let image = content(serde_json::json!({
+            "msgtype": "m.image",
+            "body": "cat.png",
+            "url": "mxc://example.org/abc"
+        }));
+        assert_eq!(
+            media_caption_and_name(&image),
+            (String::new(), "cat.png".to_string())
+        );
+
+        // A filename the same as the body is no caption either
+        let same = content(serde_json::json!({
+            "msgtype": "m.image",
+            "body": "cat.png",
+            "filename": "cat.png"
+        }));
+        assert_eq!(media_caption_and_name(&same).0, "");
+    }
+
+    #[test]
+    fn a_captioned_image_keeps_its_caption() {
+        let image = content(serde_json::json!({
+            "msgtype": "m.image",
+            "body": "what is this?",
+            "filename": "cat.png"
+        }));
+        assert_eq!(
+            media_caption_and_name(&image),
+            ("what is this?".to_string(), "cat.png".to_string())
+        );
+    }
 }

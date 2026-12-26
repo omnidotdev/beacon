@@ -20,8 +20,9 @@ pub const URL_VAR: &str = "SEE_LESS_URL";
 /// Env var holding the gateway's See Less client key (`x-api-key`)
 pub const API_KEY_VAR: &str = "SEE_LESS_API_KEY";
 
-/// Longest one attachment's screening may take, its retries and every
-/// keyframe together, so an outage cannot hold a channel's messages for long
+/// Longest one message's screening may take, every image and keyframe and
+/// their retries together, so an outage cannot hold a channel's messages for
+/// long
 const SCREENING_DEADLINE: Duration = Duration::from_secs(25);
 
 /// Generous per-attempt timeout: See Less carries a CLIP model and can cold
@@ -242,11 +243,17 @@ impl ImageScreening {
         }
     }
 
-    /// Use a different deadline for one attachment's screening
+    /// Use a different deadline for one message's screening
     #[must_use]
     pub const fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self
+    }
+
+    /// When screening that starts now must be done by
+    #[must_use]
+    pub fn deadline_from_now(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.deadline
     }
 
     /// Screening as `SEE_LESS_URL` and `SEE_LESS_API_KEY` configure it,
@@ -298,6 +305,17 @@ impl ImageScreening {
     /// Whether every one of these images (a video's keyframes) may be sent
     /// to a model, screened at once and within one deadline
     pub async fn allows_all(&self, images: &[&[u8]], mime_type: &str) -> bool {
+        self.allows_all_before(images, mime_type, self.deadline_from_now())
+            .await
+    }
+
+    /// [`Self::allows_all`] by a deadline shared with the rest of a message
+    pub async fn allows_all_before(
+        &self,
+        images: &[&[u8]],
+        mime_type: &str,
+        deadline: tokio::time::Instant,
+    ) -> bool {
         if let Some(decision) = self.unscreened() {
             return decision;
         }
@@ -310,7 +328,7 @@ impl ImageScreening {
                 .iter()
                 .map(|bytes| client.check_image(bytes, mime_type)),
         );
-        let Ok(results) = tokio::time::timeout(self.deadline, checks).await else {
+        let Ok(results) = tokio::time::timeout_at(deadline, checks).await else {
             tracing::warn!(verdict = "unavailable", "channel image screening timed out");
             return false;
         };
