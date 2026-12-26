@@ -478,8 +478,10 @@ async fn handle_socket(
     let closures = state.account_closures.subscribe();
     if let Some(user_id) = &gatekeeper_user_id {
         // Fails closed: an unanswered check closes the socket too, with the
-        // plain internal error, so the app neither asks for a sign-in nor
-        // stops reconnecting
+        // plain internal error rather than `auth_required`. A send waiting on
+        // the socket retries once with a fresh token; otherwise the app stops
+        // reconnecting this conversation until its next send opens a new
+        // socket, which checks again
         let refusal = match state.user_repo.is_deleted_identity(user_id).await {
             Ok(false) => None,
             Ok(true) => Some(auth_required(SIGN_IN_MESSAGE)),

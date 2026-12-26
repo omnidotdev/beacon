@@ -494,3 +494,62 @@ async fn an_expired_socket_that_keeps_sending_still_closes() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+#[tokio::test]
+async fn ending_an_account_again_removes_a_row_a_racing_first_chat_left() {
+    let db = setup_test_db().await;
+    let (_addr, state, _) = serve(db.clone(), true, false).await;
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+
+    // A first chat's insert that lost the race lands beside the record
+    sqlx::query("INSERT INTO users (id, created_at, updated_at) VALUES ($1, $2, $2)")
+        .bind(VICTIM)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    // The deletion's last pass is the same idempotent delete, and takes it
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+        .bind(VICTIM)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn the_admin_api_answers_creating_a_deleted_account_with_gone() {
+    let db = setup_test_db().await;
+    // The admin API takes the operator's key
+    let mut keyed = Arc::try_unwrap(build_state(db.clone(), &model_gateway().await, None, false))
+        .ok()
+        .unwrap();
+    keyed.api_key = Some("operator-key".to_string());
+    let state = Arc::new(keyed);
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+
+    let app = beacon_gateway::api::admin::router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/users"))
+        .bearer_auth("operator-key")
+        .json(&serde_json::json!({ "id": VICTIM }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::GONE);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "account_deleted", "{body}");
+    assert!(state.user_repo.find(VICTIM).await.unwrap().is_none());
+}

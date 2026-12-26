@@ -82,12 +82,20 @@ async fn create_user(
 ) -> Result<(StatusCode, Json<UserResponse>), (StatusCode, Json<ErrorResponse>)> {
     let user_repo = UserRepo::new(state.db.clone());
 
-    let user = user_repo.find_or_create(&req.id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error_response("db_error", &e.to_string()),
-        )
-    })?;
+    let user = user_repo
+        .find_or_create(&req.id)
+        .await
+        .map_err(|e| match e {
+            // A deleted account is gone for good, not a server fault
+            crate::Error::AccountDeleted => (
+                StatusCode::GONE,
+                error_response("account_deleted", "This account was deleted."),
+            ),
+            e => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_response("db_error", &e.to_string()),
+            ),
+        })?;
 
     // Set life.json path if provided
     if let Some(path) = &req.life_json_path {

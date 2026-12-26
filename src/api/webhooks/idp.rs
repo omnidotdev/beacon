@@ -70,18 +70,21 @@ fn verify(
 /// End a deleted account on this gateway
 ///
 /// Closes its open chat sockets, deletes everything kept for it and records
-/// it as deleted, then closes any socket that opened meanwhile. Sockets are
-/// closed first so no turn in flight writes for the account while it is
-/// deleted
+/// it as deleted, then closes any socket that opened meanwhile and deletes
+/// once more. Sockets are closed first so no turn in flight writes for the
+/// account while it is deleted, and the deletion runs again after the second
+/// close so a `users` row a racing first chat inserted does not outlive it
 ///
 /// # Errors
 ///
-/// Returns error if the deletion fails; the sockets are closed regardless
+/// Returns error if either deletion fails; the sockets are closed regardless
 pub async fn end_account(state: &ApiState, user_id: &str) -> crate::Result<()> {
     state.account_closures.close(user_id);
     let deleted = state.user_repo.delete_account(user_id).await;
     state.account_closures.close(user_id);
-    deleted
+    // Idempotent, so running it again is harmless
+    let swept = state.user_repo.delete_account(user_id).await;
+    deleted.and(swept)
 }
 
 /// Handle an identity event. A failure is answered with an error so Vortex
