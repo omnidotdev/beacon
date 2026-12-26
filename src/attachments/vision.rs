@@ -109,7 +109,7 @@ impl VisionClient {
 }
 
 /// Normalize MIME type for vision APIs
-fn normalize_mime_type(mime_type: &str) -> &'static str {
+pub(super) fn normalize_mime_type(mime_type: &str) -> &'static str {
     match mime_type.to_lowercase().as_str() {
         "image/png" => "image/png",
         "image/gif" => "image/gif",

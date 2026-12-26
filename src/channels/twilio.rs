@@ -13,6 +13,7 @@ use axum::routing::post;
 use tokio::sync::mpsc;
 
 use super::{Channel, IncomingMessage, OutgoingMessage};
+use crate::error::without_url;
 use crate::{Error, Result};
 
 /// Twilio connection configuration
@@ -243,7 +244,12 @@ impl Channel for TwilioChannel {
             .basic_auth(&self.config.account_sid, Some(&self.config.auth_token))
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Twilio credential validation failed: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!(
+                    "Twilio credential validation failed: {}",
+                    without_url(e)
+                ))
+            })?;
 
         if !resp.status().is_success() {
             return Err(Error::Channel(format!(
@@ -322,7 +328,7 @@ impl Channel for TwilioChannel {
             .form(&form)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Twilio SMS send failed: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Twilio SMS send failed: {}", without_url(e))))?;
 
         if !resp.status().is_success() {
             let status = resp.status();

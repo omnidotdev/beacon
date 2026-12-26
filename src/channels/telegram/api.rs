@@ -8,6 +8,7 @@ use super::types::{
     SetMessageReactionRequest, SetMyCommandsRequest, SetWebhookRequest, TelegramFile,
     TelegramResponse,
 };
+use crate::error::without_url;
 use crate::{Error, Result};
 
 impl super::TelegramChannel {
@@ -44,7 +45,7 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram API error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram API error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             // If HTML parse fails, retry with plain text
@@ -78,7 +79,7 @@ impl super::TelegramChannel {
                 .json(&fallback_request)
                 .send()
                 .await
-                .map_err(|e| Error::Channel(format!("Telegram API error: {e}")))?;
+                .map_err(|e| Error::Channel(format!("Telegram API error: {}", without_url(e))))?;
 
             if !fallback_response.status().is_success() {
                 let fallback_body = fallback_response.text().await.unwrap_or_default();
@@ -122,7 +123,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram setWebhook error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram setWebhook error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -144,12 +147,9 @@ impl super::TelegramChannel {
     pub async fn delete_webhook(&self) -> Result<()> {
         let url = format!("{API_BASE}{}/deleteWebhook", self.token);
 
-        let response = self
-            .client
-            .post(&url)
-            .send()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram deleteWebhook error: {e}")))?;
+        let response = self.client.post(&url).send().await.map_err(|e| {
+            Error::Channel(format!("Telegram deleteWebhook error: {}", without_url(e)))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -195,12 +195,11 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram API error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram API error: {}", without_url(e))))?;
 
-        let body = response
-            .text()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram response read error: {e}")))?;
+        let body = response.text().await.map_err(|e| {
+            Error::Channel(format!("Telegram response read error: {}", without_url(e)))
+        })?;
 
         let parsed: TelegramResponse<SentMessage> = serde_json::from_str(&body)
             .map_err(|e| Error::Channel(format!("Telegram response parse error: {e}")))?;
@@ -239,12 +238,13 @@ impl super::TelegramChannel {
                     .json(&retry_request)
                     .send()
                     .await
-                    .map_err(|e| Error::Channel(format!("Telegram API error: {e}")))?;
+                    .map_err(|e| {
+                        Error::Channel(format!("Telegram API error: {}", without_url(e)))
+                    })?;
 
-                let retry_body = retry_response
-                    .text()
-                    .await
-                    .map_err(|e| Error::Channel(format!("Telegram response read error: {e}")))?;
+                let retry_body = retry_response.text().await.map_err(|e| {
+                    Error::Channel(format!("Telegram response read error: {}", without_url(e)))
+                })?;
 
                 let retry_parsed: TelegramResponse<SentMessage> = serde_json::from_str(&retry_body)
                     .map_err(|e| Error::Channel(format!("Telegram response parse error: {e}")))?;
@@ -291,7 +291,12 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram editMessageText error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!(
+                    "Telegram editMessageText error: {}",
+                    without_url(e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -316,7 +321,12 @@ impl super::TelegramChannel {
                 .json(&fallback)
                 .send()
                 .await
-                .map_err(|e| Error::Channel(format!("Telegram editMessageText error: {e}")))?;
+                .map_err(|e| {
+                    Error::Channel(format!(
+                        "Telegram editMessageText error: {}",
+                        without_url(e)
+                    ))
+                })?;
 
             if fallback_resp.status().as_u16() == 429 {
                 self.rate_limiter.backoff(&chat_id.to_string());
@@ -361,7 +371,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram deleteMessage error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram deleteMessage error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -373,15 +385,23 @@ impl super::TelegramChannel {
         Ok(())
     }
 
-    /// Download a file from Telegram by `file_id`.
+    /// Download a file from Telegram by `file_id`, at most `cap` bytes and
+    /// within `budget`
     ///
     /// Calls `getFile` to get the file path, then downloads from
-    /// `https://api.telegram.org/file/bot{token}/{file_path}`.
+    /// `https://api.telegram.org/file/bot{token}/{file_path}` through the
+    /// capped, timed attachment download.
     ///
     /// # Errors
     ///
-    /// Returns error if the API request or download fails
-    pub async fn download_file(&self, file_id: &str) -> Result<(Vec<u8>, String)> {
+    /// Returns error if the API request or download fails, or the file is
+    /// over `cap` or past `budget`
+    pub async fn download_file(
+        &self,
+        file_id: &str,
+        cap: usize,
+        budget: &crate::attachments::download::Budget,
+    ) -> Result<(Vec<u8>, String)> {
         let url = format!("{API_BASE}{}/getFile", self.token);
 
         let request = GetFileRequest {
@@ -389,17 +409,19 @@ impl super::TelegramChannel {
         };
 
         let response = self
-            .client
+            .media_client
             .post(&url)
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram getFile error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram getFile error: {}", without_url(e))))?;
 
-        let body = response
-            .text()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram getFile response read error: {e}")))?;
+        let body = response.text().await.map_err(|e| {
+            Error::Channel(format!(
+                "Telegram getFile response read error: {}",
+                without_url(e)
+            ))
+        })?;
 
         let parsed: TelegramResponse<TelegramFile> = serde_json::from_str(&body)
             .map_err(|e| Error::Channel(format!("Telegram getFile parse error: {e}")))?;
@@ -416,17 +438,16 @@ impl super::TelegramChannel {
             .ok_or_else(|| Error::Channel("Telegram getFile returned no file_path".to_string()))?;
 
         let download_url = format!("{FILE_BASE}{}/{file_path}", self.token);
-        let data = self
-            .client
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram file download error: {e}")))?
-            .bytes()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram file download read error: {e}")))?;
+        // The error names no URL, which carries the bot token
+        let data = crate::attachments::download::fetch_capped(
+            self.media_client.get(&download_url),
+            cap,
+            budget,
+        )
+        .await
+        .map_err(|e| Error::Channel(format!("Telegram file download error: {e}")))?;
 
-        Ok((data.to_vec(), file_path))
+        Ok((data, file_path))
     }
 
     /// Sync bot commands with Telegram via `setMyCommands`
@@ -447,7 +468,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram setMyCommands error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram setMyCommands error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -479,7 +502,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram sendChatAction error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram sendChatAction error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -522,7 +547,12 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram setMessageReaction error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!(
+                    "Telegram setMessageReaction error: {}",
+                    without_url(e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             tracing::warn!(
@@ -556,7 +586,12 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram setMessageReaction error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!(
+                    "Telegram setMessageReaction error: {}",
+                    without_url(e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             tracing::warn!(chat_id, message_id, "Telegram remove reaction failed");
@@ -589,7 +624,12 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram answerCallbackQuery error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!(
+                    "Telegram answerCallbackQuery error: {}",
+                    without_url(e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -615,7 +655,7 @@ impl super::TelegramChannel {
             .get(&url)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram getMe error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram getMe error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             return Err(Error::Channel("Invalid Telegram bot token".to_string()));
@@ -652,7 +692,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram sendSticker error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram sendSticker error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -696,7 +738,7 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram sendVoice error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram sendVoice error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -738,7 +780,9 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram sendVideoNote error: {e}")))?;
+            .map_err(|e| {
+                Error::Channel(format!("Telegram sendVideoNote error: {}", without_url(e)))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -782,7 +826,7 @@ impl super::TelegramChannel {
             .json(&request)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Telegram sendPoll error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Telegram sendPoll error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             let status = response.status();

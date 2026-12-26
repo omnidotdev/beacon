@@ -45,6 +45,8 @@ pub async fn extract_keyframes(data: &[u8], max_frames: u32) -> Result<Vec<Vec<u
     cmd.args(["-y", "-loglevel", "error"]);
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::piped());
+    // A message's screening deadline drops this future, so ffmpeg stops too
+    cmd.kill_on_drop(true);
 
     let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await
