@@ -2163,7 +2163,7 @@ async fn check_pairing<C: Channel>(
     {
         Ok(allowed) => allowed,
         Err(e) => {
-            tracing::error!(error = %e, "pairing check failed, defaulting to deny");
+            tracing::error!(error = e.name(), "pairing check failed, defaulting to deny");
             return PairingResult::Denied;
         }
     };
@@ -2224,7 +2224,7 @@ async fn check_pairing<C: Channel>(
                         tracing::debug!(sender = %msg.sender_id, "invalid pairing code");
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, "pairing verification failed");
+                        tracing::error!(error = e.name(), "pairing verification failed");
                     }
                 }
             }
@@ -2261,7 +2261,7 @@ async fn check_pairing<C: Channel>(
                     tracing::warn!(sender = %msg.sender_id, "unexpected state: paired but not allowed");
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "failed to generate pairing code");
+                    tracing::error!(error = e.name(), "failed to generate pairing code");
                 }
             }
 

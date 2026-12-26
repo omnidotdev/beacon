@@ -2,6 +2,8 @@
 
 mod media;
 mod process;
+#[cfg(test)]
+mod tests;
 pub mod types;
 
 use std::sync::Arc;
@@ -11,13 +13,21 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Serialize;
 
-use self::types::TelegramUpdate;
+use self::types::{TelegramMessage, TelegramUpdate, TelegramUser};
 use crate::api::ApiState;
 
 /// Telegram webhook response
 #[derive(Serialize)]
 pub struct WebhookResponse {
     pub ok: bool,
+}
+
+/// A button press as the message it is answered as: the button's own
+/// message, sent by the person who pressed it, so pairing and the whitelist
+/// check that person rather than the bot that posted the button
+fn pressed_message(mut message: TelegramMessage, presser: TelegramUser) -> TelegramMessage {
+    message.from = Some(presser);
+    message
 }
 
 /// Handle incoming Telegram update (default account)
@@ -123,6 +133,7 @@ async fn handle_update_for_account(
     // Handle callback queries (inline keyboard button presses)
     if let Some(callback) = update.callback_query {
         if let (Some(cb_message), Some(cb_data)) = (callback.message, callback.data) {
+            let cb_message = pressed_message(cb_message, callback.from);
             let text = cb_data;
             let has_media = false;
             let callback_id = callback.id;

@@ -2,11 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Telegram Bot API origin
+pub const API_ORIGIN: &str = "https://api.telegram.org";
+
 /// Telegram Bot API base URL
 pub const API_BASE: &str = "https://api.telegram.org/bot";
-
-/// Telegram file download base URL
-pub const FILE_BASE: &str = "https://api.telegram.org/file/bot";
 
 /// Inline keyboard markup for message buttons
 #[derive(Debug, Clone, Serialize)]
