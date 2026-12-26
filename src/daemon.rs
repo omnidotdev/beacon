@@ -19,6 +19,7 @@ use crate::channels::{
 };
 use crate::context::{ContextBuilder, ContextConfig};
 use crate::db::{self, DbPool, MessageRole, SessionRepo, SkillRepo, UserRepo};
+use crate::discovery::MdnsAdvertiser;
 use crate::hooks::{HookAction, HookEvent, HookManager};
 use crate::security::{DmPolicy, PairingManager};
 use crate::voice::{AudioCapture, AudioPlayback, SAMPLE_RATE, WakeWordDetector, samples_to_wav};
@@ -876,8 +877,14 @@ impl Daemon {
             });
         }
 
+        let listen_host = api_server.listen_host();
         let _api_handle = api_server.spawn();
         tracing::info!(port = self.config.api_server.port, "API server started");
+
+        // Announce the gateway on the local network so the Beacon app finds
+        // it on its own. Held until the daemon stops, when dropping it
+        // withdraws the announcement
+        let _mdns = self.advertise_on_local_network(&listen_host).await;
 
         // Spawn config file watcher for hot-reload
         let _config_watcher = crate::config::file::config_file_path().and_then(|config_path| {
@@ -976,6 +983,53 @@ impl Daemon {
 
         tracing::info!("daemon stopped");
         Ok(())
+    }
+
+    /// Announce the gateway over mDNS, when apps on the local network could
+    /// reach it: never in cloud mode, and never when the API listens on this
+    /// machine only. Failure only logs, since discovery is a convenience and
+    /// the gateway works without it
+    async fn advertise_on_local_network(&self, listen_host: &str) -> Option<MdnsAdvertiser> {
+        if !should_advertise(self.config.cloud_mode, listen_host) {
+            return None;
+        }
+
+        // The same stable id memory sync uses, made at the first start
+        let device_id = match db::MemoryRepo::new(self.db.clone())
+            .sync_device_id(&format!("gw_{}", uuid::Uuid::new_v4()))
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the device id, local discovery disabled");
+                return None;
+            }
+        };
+
+        let advertiser = match MdnsAdvertiser::new() {
+            Ok(advertiser) => advertiser,
+            Err(e) => {
+                tracing::warn!(error = %e, "mDNS unavailable, local discovery disabled");
+                return None;
+            }
+        };
+
+        // The API serves plain HTTP; TLS is terminated in front of it, if at all
+        if let Err(e) = advertiser
+            .start(
+                self.config.persona.id(),
+                &device_id,
+                self.config.api_server.port,
+                self.config.voice.enabled,
+                false,
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "could not announce the gateway, local discovery disabled");
+            return None;
+        }
+
+        Some(advertiser)
     }
 
     /// Start channel message handlers
@@ -3439,6 +3493,13 @@ fn install_host_access(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Whether to announce the gateway on the local network: a cloud gateway
+/// has no local network to join, and a loopback-only API is out of reach of
+/// every other device, so announcing either would only mislead
+fn should_advertise(cloud_mode: bool, listen_host: &str) -> bool {
+    !cloud_mode && !crate::api::exposure::is_loopback(listen_host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3466,5 +3527,17 @@ mod tests {
         // Unknown tools pass through
         assert_eq!(normalize_tool_name("memory_store"), "memory_store");
         assert_eq!(normalize_tool_name("cron_list"), "cron_list");
+    }
+
+    #[test]
+    fn advertises_only_when_other_devices_can_reach_the_api() {
+        use super::should_advertise;
+
+        assert!(should_advertise(false, "0.0.0.0"));
+        assert!(should_advertise(false, "192.0.2.10"));
+        assert!(!should_advertise(false, "127.0.0.1"));
+        assert!(!should_advertise(false, "localhost"));
+        assert!(!should_advertise(false, "[::1]"));
+        assert!(!should_advertise(true, "0.0.0.0"));
     }
 }

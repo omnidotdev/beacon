@@ -1009,7 +1009,8 @@ impl ApiServer {
     }
 
     /// The host the API listens on (see [`exposure::listen_host`])
-    fn listen_host(&self) -> String {
+    #[must_use]
+    pub fn listen_host(&self) -> String {
         exposure::listen_host(self.host.as_deref(), self.guarded())
     }
 
