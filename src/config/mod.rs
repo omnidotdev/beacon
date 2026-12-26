@@ -187,6 +187,9 @@ pub struct MediaConfig {
     pub max_video_frames: u32,
     /// Maximum image size in bytes (images larger than this are skipped)
     pub max_image_size_bytes: usize,
+    /// Maximum size in bytes of a video, audio clip or file (larger ones are
+    /// skipped)
+    pub max_video_size_bytes: usize,
     /// Vision model for image/video analysis
     pub vision_model: String,
 }
@@ -196,6 +199,7 @@ impl Default for MediaConfig {
         Self {
             max_video_frames: 3,
             max_image_size_bytes: 10 * 1024 * 1024, // 10 MB
+            max_video_size_bytes: 50 * 1024 * 1024, // 50 MB
             vision_model: "anthropic/claude-sonnet-5-5".to_string(),
         }
     }
@@ -1581,6 +1585,9 @@ impl Config {
                 }
                 if let Some(v) = fc.media.max_image_size_bytes {
                     media.max_image_size_bytes = v;
+                }
+                if let Some(v) = fc.media.max_video_size_bytes {
+                    media.max_video_size_bytes = v;
                 }
                 if let Some(v) = fc.media.vision_model {
                     media.vision_model = v;

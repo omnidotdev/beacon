@@ -59,6 +59,11 @@ impl From<String> for Processed {
     }
 }
 
+/// Largest image fetched unless configured, in bytes
+const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Largest video, audio clip or file fetched unless configured, in bytes
+const DEFAULT_MAX_VIDEO_BYTES: usize = 50 * 1024 * 1024;
+
 /// How long one media download may take
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long connecting for one media download may take
@@ -106,6 +111,10 @@ pub struct AttachmentProcessor {
     client: reqwest::Client,
     /// Maximum keyframes to extract from video
     max_video_frames: u32,
+    /// Largest image fetched, in bytes
+    max_image_bytes: usize,
+    /// Largest video, audio clip or file fetched, in bytes
+    max_video_bytes: usize,
     /// See Less screening every image and keyframe passes before a model
     /// sees it
     screening: ImageScreening,
@@ -138,6 +147,8 @@ impl AttachmentProcessor {
                 .build()
                 .unwrap_or_default(),
             max_video_frames: 3,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            max_video_bytes: DEFAULT_MAX_VIDEO_BYTES,
             screening: ImageScreening::default(),
             #[cfg(test)]
             test_keyframes: None,
@@ -156,6 +167,15 @@ impl AttachmentProcessor {
     #[must_use]
     pub const fn with_max_video_frames(mut self, max_frames: u32) -> Self {
         self.max_video_frames = max_frames;
+        self
+    }
+
+    /// Set the largest image, and the largest video, audio clip or file,
+    /// fetched in bytes. Anything bigger is left as a placeholder
+    #[must_use]
+    pub const fn with_max_sizes(mut self, image_bytes: usize, video_bytes: usize) -> Self {
+        self.max_image_bytes = image_bytes;
+        self.max_video_bytes = video_bytes;
         self
     }
 
@@ -534,10 +554,22 @@ impl AttachmentProcessor {
         }
     }
 
-    /// Get attachment data from URL or inline data
+    /// Get attachment data from URL or inline data, refusing anything over
+    /// its kind's size cap
     async fn get_attachment_data(&self, attachment: &Attachment) -> Result<Vec<u8>> {
         // If we have inline data, use it
+        let cap = match attachment.kind {
+            AttachmentKind::Image => self.max_image_bytes,
+            AttachmentKind::Video | AttachmentKind::Audio | AttachmentKind::File => {
+                self.max_video_bytes
+            }
+        };
+        let too_big = || crate::Error::Attachment(format!("larger than {cap} bytes"));
+
         if let Some(data) = &attachment.data {
+            if data.len() > cap {
+                return Err(too_big());
+            }
             return Ok(data.clone());
         }
 
@@ -547,7 +579,7 @@ impl AttachmentProcessor {
             .as_ref()
             .ok_or_else(|| crate::Error::Attachment("No URL or data for attachment".to_string()))?;
 
-        let response = self
+        let mut response = self
             .client
             .get(url)
             .send()
@@ -561,12 +593,27 @@ impl AttachmentProcessor {
             )));
         }
 
-        let bytes = response
-            .bytes()
+        // Refused up front when the size is declared, and counted as it
+        // arrives either way, so a body without Content-Length stops at the cap
+        if response
+            .content_length()
+            .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > cap))
+        {
+            return Err(too_big());
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| crate::Error::Attachment(format!("Read failed: {e}")))?;
+            .map_err(|e| crate::Error::Attachment(format!("Read failed: {e}")))?
+        {
+            if data.len() + chunk.len() > cap {
+                return Err(too_big());
+            }
+            data.extend_from_slice(&chunk);
+        }
 
-        Ok(bytes.to_vec())
+        Ok(data)
     }
 }
 
@@ -909,5 +956,95 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(processed.only_refused);
         assert_eq!(described.load(Ordering::SeqCst), 3);
+    }
+
+    /// A media host serving `bytes` bytes, declaring its length at
+    /// `/declared` and streaming it in pieces without one at `/streamed`
+    async fn media_host(bytes: usize) -> String {
+        let app = Router::new()
+            .route(
+                "/declared",
+                axum::routing::get(move || async move { vec![0x89; bytes] }),
+            )
+            .route(
+                "/streamed",
+                axum::routing::get(move || async move {
+                    let pieces = (0..bytes.div_ceil(256)).map(move |i| {
+                        let len = 256.min(bytes - i * 256);
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0x89; len]))
+                    });
+                    axum::body::Body::from_stream(futures::stream::iter(pieces))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn hosted(kind: AttachmentKind, url: String, name: &str) -> Attachment {
+        Attachment {
+            kind,
+            url: Some(url),
+            data: None,
+            mime_type: "application/octet-stream".to_string(),
+            filename: Some(name.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_over_its_kinds_cap_is_left_as_a_placeholder() {
+        let processor =
+            AttachmentProcessor::new("vision".into(), "stt".into()).with_max_sizes(1024, 2048);
+        let big = media_host(4096).await;
+
+        // Declared too big, and too big without saying so
+        for path in ["declared", "streamed"] {
+            let image = hosted(AttachmentKind::Image, format!("{big}/{path}"), "big.png");
+            let err = processor.get_attachment_data(&image).await.unwrap_err();
+            assert!(
+                err.to_string().contains("larger than 1024 bytes"),
+                "{path}: {err}"
+            );
+
+            let video = hosted(AttachmentKind::Video, format!("{big}/{path}"), "big.mp4");
+            let err = processor.get_attachment_data(&video).await.unwrap_err();
+            assert!(
+                err.to_string().contains("larger than 2048 bytes"),
+                "{path}: {err}"
+            );
+        }
+
+        // Within the caps, each kind's own limit applies
+        let mid = media_host(1536).await;
+        for path in ["declared", "streamed"] {
+            let image = hosted(AttachmentKind::Image, format!("{mid}/{path}"), "mid.png");
+            assert!(
+                processor.get_attachment_data(&image).await.is_err(),
+                "{path}"
+            );
+            let video = hosted(AttachmentKind::Video, format!("{mid}/{path}"), "mid.mp4");
+            assert_eq!(
+                processor.get_attachment_data(&video).await.unwrap().len(),
+                1536,
+                "{path}"
+            );
+        }
+
+        // An oversized image in a message shows as could not download
+        let (gateway, described) = fake_services().await;
+        let turn = Arc::new(SynapseClient::new(&gateway).unwrap());
+        let processor = processor.with_image_screening(ImageScreening::new(
+            Some(SeeLessClient::new(&gateway, Some("key".into()))),
+            true,
+        ));
+        let image = hosted(AttachmentKind::Image, format!("{big}/streamed"), "big.png");
+        let processed = processor
+            .process_attachments(std::slice::from_ref(&image), Some(&turn))
+            .await
+            .unwrap();
+        assert_eq!(processed.text, "[Image: big.png (could not download)]");
+        assert!(!processed.refused);
+        assert_eq!(described.load(Ordering::SeqCst), 0);
     }
 }

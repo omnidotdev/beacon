@@ -742,6 +742,10 @@ impl Daemon {
                 self.config.voice.stt_model.clone(),
             )
             .with_max_video_frames(self.config.media.max_video_frames)
+            .with_max_sizes(
+                self.config.media.max_image_size_bytes,
+                self.config.media.max_video_size_bytes,
+            )
             .with_operator_gateway(operator_gateway)
             .with_image_screening(crate::attachments::ImageScreening::from_env(
                 self.config.cloud_mode,
