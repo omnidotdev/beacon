@@ -138,6 +138,47 @@ pub enum Error {
     AccountDeleted,
 }
 
+impl Error {
+    /// The variant's name, for logs that must not carry the error's text
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "Config",
+            Self::PersonaNotFound(_) => "PersonaNotFound",
+            Self::Voice(_) => "Voice",
+            Self::Audio(_) => "Audio",
+            Self::Stt(_) => "Stt",
+            Self::Tts(_) => "Tts",
+            Self::WakeWord(_) => "WakeWord",
+            Self::Channel(_) => "Channel",
+            Self::Browser(_) => "Browser",
+            Self::WebFetch(_) => "WebFetch",
+            Self::Agent(_) => "Agent",
+            Self::UnusableAnswer(_) => "UnusableAnswer",
+            Self::Harness(_) => "Harness",
+            Self::Io(_) => "Io",
+            Self::Http(_) => "Http",
+            Self::Serialization(_) => "Serialization",
+            Self::Toml(_) => "Toml",
+            Self::Database(_) => "Database",
+            Self::Sqlx(_) => "Sqlx",
+            Self::Skill(_) => "Skill",
+            Self::Manifold(_) => "Manifold",
+            Self::NotFound(_) => "NotFound",
+            Self::Embedding(_) => "Embedding",
+            Self::Auth(_) => "Auth",
+            Self::Vault(_) => "Vault",
+            Self::Attachment(_) => "Attachment",
+            Self::Vision(_) => "Vision",
+            Self::Media(_) => "Media",
+            Self::Link(_) => "Link",
+            Self::Tool(_) => "Tool",
+            Self::Install(_) => "Install",
+            Self::AccountDeleted => "AccountDeleted",
+        }
+    }
+}
+
 /// `error` with its URL taken out
 ///
 /// A reqwest error's text ends with the URL it was for, and some URLs carry a

@@ -33,6 +33,8 @@ const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 #[derive(Clone)]
 pub struct TelegramChannel {
     token: String,
+    /// Bot API origin, [`types::API_ORIGIN`] unless set otherwise
+    api_origin: String,
     client: Client,
     /// Timed client for fetching files, see [`crate::attachments::download`]
     media_client: Client,
@@ -48,6 +50,7 @@ impl TelegramChannel {
     pub fn new(token: String) -> Self {
         Self {
             token,
+            api_origin: types::API_ORIGIN.to_string(),
             client: Client::new(),
             media_client: crate::attachments::download::client(),
             message_tx: None,
@@ -58,6 +61,24 @@ impl TelegramChannel {
         }
     }
 
+    /// Use the Bot API at `origin` in place of Telegram's, for tests only
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_api_origin(mut self, origin: impl Into<String>) -> Self {
+        self.api_origin = origin.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// The URL of the Bot API `method` for this bot
+    fn method_url(&self, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.api_origin, self.token)
+    }
+
+    /// The URL of the file at `file_path` for this bot
+    fn file_url(&self, file_path: &str) -> String {
+        format!("{}/file/bot{}/{file_path}", self.api_origin, self.token)
+    }
+
     /// Create with a message receiver for polling mode
     ///
     /// Returns the channel and a receiver for incoming messages
@@ -66,6 +87,7 @@ impl TelegramChannel {
         let (tx, rx) = mpsc::channel(100);
         let channel = Self {
             token,
+            api_origin: types::API_ORIGIN.to_string(),
             client: Client::new(),
             media_client: crate::attachments::download::client(),
             message_tx: Some(tx),

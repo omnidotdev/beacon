@@ -2,9 +2,9 @@
 
 use super::html::markdown_to_telegram_html;
 use super::types::{
-    API_BASE, AnswerCallbackQueryRequest, BotCommand, DeleteMessageRequest, EditMessageTextRequest,
-    FILE_BASE, GetFileRequest, ReactionEmoji, SendChatActionRequest, SendMessageRequest,
-    SendPollRequest, SendStickerRequest, SendVideoNoteRequest, SendVoiceRequest, SentMessage,
+    AnswerCallbackQueryRequest, BotCommand, DeleteMessageRequest, EditMessageTextRequest,
+    GetFileRequest, ReactionEmoji, SendChatActionRequest, SendMessageRequest, SendPollRequest,
+    SendStickerRequest, SendVideoNoteRequest, SendVoiceRequest, SentMessage,
     SetMessageReactionRequest, SetMyCommandsRequest, SetWebhookRequest, TelegramFile,
     TelegramResponse,
 };
@@ -25,7 +25,7 @@ impl super::TelegramChannel {
         text: &str,
         reply_to: Option<i64>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendMessage", self.token);
+        let url = self.method_url("sendMessage");
 
         let html_text = markdown_to_telegram_html(text);
         let request = SendMessageRequest {
@@ -109,7 +109,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn set_webhook(&self, url: &str, secret_token: Option<&str>) -> Result<()> {
-        let api_url = format!("{API_BASE}{}/setWebhook", self.token);
+        let api_url = self.method_url("setWebhook");
 
         let request = SetWebhookRequest {
             url: url.to_string(),
@@ -145,7 +145,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn delete_webhook(&self) -> Result<()> {
-        let url = format!("{API_BASE}{}/deleteWebhook", self.token);
+        let url = self.method_url("deleteWebhook");
 
         let response = self.client.post(&url).send().await.map_err(|e| {
             Error::Channel(format!("Telegram deleteWebhook error: {}", without_url(e)))
@@ -175,7 +175,7 @@ impl super::TelegramChannel {
         reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<i64> {
-        let url = format!("{API_BASE}{}/sendMessage", self.token);
+        let url = self.method_url("sendMessage");
 
         let html_text = markdown_to_telegram_html(text);
         let request = SendMessageRequest {
@@ -274,7 +274,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn edit_message_text(&self, chat_id: i64, message_id: i64, text: &str) -> Result<()> {
-        let url = format!("{API_BASE}{}/editMessageText", self.token);
+        let url = self.method_url("editMessageText");
 
         let html_text = markdown_to_telegram_html(text);
         let request = EditMessageTextRequest {
@@ -358,7 +358,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn delete_message_by_id(&self, chat_id: i64, message_id: i64) -> Result<()> {
-        let url = format!("{API_BASE}{}/deleteMessage", self.token);
+        let url = self.method_url("deleteMessage");
 
         let request = DeleteMessageRequest {
             chat_id,
@@ -402,7 +402,7 @@ impl super::TelegramChannel {
         cap: usize,
         budget: &crate::attachments::download::Budget,
     ) -> Result<(Vec<u8>, String)> {
-        let url = format!("{API_BASE}{}/getFile", self.token);
+        let url = self.method_url("getFile");
 
         let request = GetFileRequest {
             file_id: file_id.to_string(),
@@ -437,7 +437,7 @@ impl super::TelegramChannel {
             .file_path
             .ok_or_else(|| Error::Channel("Telegram getFile returned no file_path".to_string()))?;
 
-        let download_url = format!("{FILE_BASE}{}/{file_path}", self.token);
+        let download_url = self.file_url(&file_path);
         // The error names no URL, which carries the bot token
         let data = crate::attachments::download::fetch_capped(
             self.media_client.get(&download_url),
@@ -456,7 +456,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn sync_commands(&self, commands: &[BotCommand]) -> Result<()> {
-        let url = format!("{API_BASE}{}/setMyCommands", self.token);
+        let url = self.method_url("setMyCommands");
 
         let request = SetMyCommandsRequest {
             commands: commands.to_vec(),
@@ -489,7 +489,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendChatAction", self.token);
+        let url = self.method_url("sendChatAction");
 
         let request = SendChatActionRequest {
             chat_id,
@@ -530,7 +530,7 @@ impl super::TelegramChannel {
         message_id: i64,
         emoji: &str,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/setMessageReaction", self.token);
+        let url = self.method_url("setMessageReaction");
         let request = SetMessageReactionRequest {
             chat_id,
             message_id,
@@ -572,7 +572,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the API request fails
     pub async fn clear_message_reaction(&self, chat_id: i64, message_id: i64) -> Result<()> {
-        let url = format!("{API_BASE}{}/setMessageReaction", self.token);
+        let url = self.method_url("setMessageReaction");
         let request = SetMessageReactionRequest {
             chat_id,
             message_id,
@@ -610,7 +610,7 @@ impl super::TelegramChannel {
         callback_query_id: &str,
         text: Option<&str>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/answerCallbackQuery", self.token);
+        let url = self.method_url("answerCallbackQuery");
 
         let request = AnswerCallbackQueryRequest {
             callback_query_id: callback_query_id.to_string(),
@@ -648,7 +648,7 @@ impl super::TelegramChannel {
     ///
     /// Returns error if the token is invalid
     pub async fn get_me(&self) -> Result<()> {
-        let url = format!("{API_BASE}{}/getMe", self.token);
+        let url = self.method_url("getMe");
 
         let response = self
             .client
@@ -676,7 +676,7 @@ impl super::TelegramChannel {
         reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendSticker", self.token);
+        let url = self.method_url("sendSticker");
 
         let request = SendStickerRequest {
             chat_id,
@@ -721,7 +721,7 @@ impl super::TelegramChannel {
         reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendVoice", self.token);
+        let url = self.method_url("sendVoice");
 
         let request = SendVoiceRequest {
             chat_id,
@@ -764,7 +764,7 @@ impl super::TelegramChannel {
         reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendVideoNote", self.token);
+        let url = self.method_url("sendVideoNote");
 
         let request = SendVideoNoteRequest {
             chat_id,
@@ -809,7 +809,7 @@ impl super::TelegramChannel {
         reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<()> {
-        let url = format!("{API_BASE}{}/sendPoll", self.token);
+        let url = self.method_url("sendPoll");
 
         let request = SendPollRequest {
             chat_id,
