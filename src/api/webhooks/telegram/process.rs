@@ -13,6 +13,25 @@ use crate::context::{ContextBuilder, ContextConfig};
 use crate::db::MessageRole;
 use crate::hooks::{HookAction, HookEvent};
 
+/// What an unpaired sender is sent in reply to a message that is not a
+/// pairing code: the code to pair with, or nothing when none was issued. The
+/// message itself is dropped either way
+fn pairing_prompt(generated: crate::Result<Option<String>>) -> Option<String> {
+    match generated {
+        Ok(Some(code)) => Some(format!(
+            "Please enter the pairing code to start messaging.\n\nYour code: {code}\n\n(This code expires in 10 minutes)"
+        )),
+        Ok(None) => {
+            tracing::warn!("no pairing code issued for an unpaired Telegram sender");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = e.name(), "pairing code generation failed");
+            None
+        }
+    }
+}
+
 /// Whether the sender wrote text or a caption themselves. The text a turn
 /// reads also carries what the gateway fills in (a sticker's emoji, who a
 /// forward came from), which is not something to answer on its own
@@ -176,18 +195,13 @@ pub async fn process_telegram_message(
                         } else {
                             return Ok(());
                         }
-                    } else if let Ok(Some(code)) =
-                        pm.generate_pairing_code(&msg.sender_id, "telegram").await
-                    {
-                        let _ = telegram
-                            .send_message(
-                                message.chat.id,
-                                &format!(
-                                    "Please enter the pairing code to start messaging.\n\nYour code: {code}\n\n(This code expires in 10 minutes)"
-                                ),
-                                None,
-                            )
-                            .await;
+                    } else {
+                        // Fails closed: an unpaired sender's message is
+                        // dropped whether or not a code could be issued
+                        let generated = pm.generate_pairing_code(&msg.sender_id, "telegram").await;
+                        if let Some(prompt) = pairing_prompt(generated) {
+                            let _ = telegram.send_message(message.chat.id, &prompt, None).await;
+                        }
                         return Ok(());
                     }
                 }
@@ -833,5 +847,27 @@ mod sender_text_tests {
         assert!(!sender_wrote_text(&message(
             serde_json::json!({ "caption": "  " })
         )));
+    }
+}
+
+#[cfg(test)]
+mod pairing_prompt_tests {
+    use super::pairing_prompt;
+
+    #[test]
+    fn a_failed_code_generation_sends_nothing() {
+        let failed = Err(crate::Error::Database("connection refused".into()));
+        assert_eq!(pairing_prompt(failed), None);
+    }
+
+    #[test]
+    fn no_code_issued_sends_nothing() {
+        assert_eq!(pairing_prompt(Ok(None)), None);
+    }
+
+    #[test]
+    fn an_issued_code_is_sent() {
+        let prompt = pairing_prompt(Ok(Some("ABC123".into()))).unwrap();
+        assert!(prompt.contains("Your code: ABC123"), "{prompt}");
     }
 }

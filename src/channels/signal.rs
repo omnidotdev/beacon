@@ -261,7 +261,7 @@ impl SignalChannel {
         let items: Vec<SignalReceiveItem> = response
             .json()
             .await
-            .map_err(|e| Error::Channel(format!("Signal parse error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Signal parse error: {}", without_url(e))))?;
 
         let messages: Vec<SignalMessage> = items
             .into_iter()
@@ -403,4 +403,29 @@ pub struct SignalAttachment {
     pub data: Option<String>,
     /// File size
     pub size: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SignalChannel;
+
+    #[tokio::test]
+    async fn an_unreadable_receive_never_names_its_url() {
+        // Answers every path with a body that is not JSON
+        let app = axum::Router::new().fallback(|| async { "not json" });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // A proxy path holding a token, and the account's number
+        let channel = SignalChannel::new(
+            format!("http://{addr}/SECRET-PROXY-TOKEN"),
+            "+15550100".to_string(),
+        );
+        let err = channel.receive().await.unwrap_err().to_string();
+
+        assert!(err.contains("Signal parse error"), "{err}");
+        assert!(!err.contains("SECRET-PROXY-TOKEN"), "{err}");
+        assert!(!err.contains("15550100"), "{err}");
+    }
 }
