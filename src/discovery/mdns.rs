@@ -97,7 +97,10 @@ impl MdnsAdvertiser {
             port,
             properties,
         )
-        .map_err(|e| crate::Error::Config(format!("failed to create service info: {e}")))?;
+        .map_err(|e| crate::Error::Config(format!("failed to create service info: {e}")))?
+        // Answer with this machine's current IPs; with no address set, browsers
+        // see the service but can never resolve a host to connect to
+        .enable_addr_auto();
 
         // Get the full name before registering
         let fullname = service.get_fullname().to_string();
