@@ -93,6 +93,16 @@ fn media_caption_and_name(content: &EventContent) -> (String, String) {
     }
 }
 
+/// The text of a media event with nothing to fetch: its caption with the
+/// file's name, so the caption is not lost
+fn unfetchable_media_text(caption: &str, filename: &str) -> String {
+    if caption.trim().is_empty() {
+        filename.to_string()
+    } else {
+        format!("{caption}\n[{filename}]")
+    }
+}
+
 /// Media info for Matrix media messages
 #[derive(Debug, Deserialize)]
 struct MediaInfo {
@@ -410,11 +420,12 @@ impl MatrixChannel {
                                             });
                                         }
 
-                                        if atts.is_empty() {
-                                            (filename, atts)
+                                        let content = if atts.is_empty() {
+                                            unfetchable_media_text(&caption, &filename)
                                         } else {
-                                            (caption, atts)
-                                        }
+                                            caption
+                                        };
+                                        (content, atts)
                                     }
                                     _ => continue, // Skip other event types
                                 };
@@ -726,7 +737,7 @@ fn html_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod media_caption_tests {
-    use super::{EventContent, media_caption_and_name};
+    use super::{EventContent, media_caption_and_name, unfetchable_media_text};
 
     fn content(json: serde_json::Value) -> EventContent {
         serde_json::from_value(json).unwrap()
@@ -764,5 +775,22 @@ mod media_caption_tests {
             media_caption_and_name(&image),
             ("what is this?".to_string(), "cat.png".to_string())
         );
+    }
+
+    #[test]
+    fn a_captioned_event_with_nothing_to_fetch_keeps_its_caption() {
+        let event = content(serde_json::json!({
+            "msgtype": "m.image",
+            "body": "what is this?",
+            "filename": "cat.png"
+        }));
+        let (caption, name) = media_caption_and_name(&event);
+        assert_eq!(
+            unfetchable_media_text(&caption, &name),
+            "what is this?\n[cat.png]"
+        );
+
+        // Without a caption the name stands in
+        assert_eq!(unfetchable_media_text("", "cat.png"), "cat.png");
     }
 }

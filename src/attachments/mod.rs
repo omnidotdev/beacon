@@ -59,14 +59,23 @@ impl From<String> for Processed {
     }
 }
 
-/// An image fetched and screened, ready to describe
-enum ScreenedImage {
-    /// It could not be fetched: the turn reads this placeholder
+/// How long one media download may take
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long connecting for one media download may take
+const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An image or video fetched and screened, ready to describe
+enum Screened {
+    /// It could not be fetched or read: the turn reads this placeholder
     Unavailable(String),
-    /// Screening refused it
-    Refused,
-    /// Screening approved these bytes
-    Approved(Vec<u8>),
+    /// Screening refused the image
+    RefusedImage,
+    /// Screening refused one of the video's keyframes
+    RefusedVideo,
+    /// Screening approved the image's bytes
+    Image(Vec<u8>),
+    /// Screening approved every one of the video's keyframes
+    Video(Vec<Vec<u8>>),
 }
 
 impl Processed {
@@ -100,6 +109,9 @@ pub struct AttachmentProcessor {
     /// See Less screening every image and keyframe passes before a model
     /// sees it
     screening: ImageScreening,
+    /// Keyframes to use in place of extracting them (tests)
+    #[cfg(test)]
+    test_keyframes: Option<Vec<Vec<u8>>>,
 }
 
 /// The gateway client one turn's attachment AI runs on
@@ -120,9 +132,15 @@ impl AttachmentProcessor {
             vision_model,
             stt_model,
             operator_gateway: None,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(DOWNLOAD_TIMEOUT)
+                .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+                .build()
+                .unwrap_or_default(),
             max_video_frames: 3,
             screening: ImageScreening::default(),
+            #[cfg(test)]
+            test_keyframes: None,
         }
     }
 
@@ -182,16 +200,35 @@ impl AttachmentProcessor {
             synapse: gateway,
         };
 
-        // Every image is fetched and screened at once, under one deadline for
-        // the whole message, before any of them is described
+        // Every image and video is fetched, its keyframes extracted, and all
+        // of it screened at once, under one deadline for the whole message.
+        // Only then is anything described, transcribed or read
         let deadline = self.screening.deadline_from_now();
         let screened = futures::future::join_all(attachments.iter().map(|attachment| async move {
-            match (&attachment.kind, turn.vision) {
-                (AttachmentKind::Image, Some(_)) => {
-                    Some(self.screen_image(attachment, deadline).await)
-                }
-                _ => None,
+            let visual = matches!(
+                attachment.kind,
+                AttachmentKind::Image | AttachmentKind::Video
+            );
+            if !visual || turn.vision.is_none() {
+                return None;
             }
+            let screening = self.screen_media(attachment, deadline);
+            // Whatever is not fetched and checked by the deadline is left out
+            Some(
+                tokio::time::timeout_at(deadline, screening)
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::warn!(
+                            verdict = "unavailable",
+                            "channel media screening timed out"
+                        );
+                        if matches!(attachment.kind, AttachmentKind::Video) {
+                            Screened::RefusedVideo
+                        } else {
+                            Screened::RefusedImage
+                        }
+                    }),
+            )
         }))
         .await;
 
@@ -203,7 +240,7 @@ impl AttachmentProcessor {
                 (Some(screened), Some(vision)) => {
                     self.describe_screened(attachment, screened, vision).await
                 }
-                _ => self.process_single(attachment, turn, deadline).await,
+                _ => self.process_single(attachment, turn).await,
             };
             refused += usize::from(processed.refused);
             parts.push(processed.text);
@@ -256,68 +293,115 @@ impl AttachmentProcessor {
         Some(processed.text)
     }
 
-    /// Process a single attachment. Images with a vision model are fetched
-    /// and screened beforehand (see [`Self::screen_image`])
-    async fn process_single(
-        &self,
-        attachment: &Attachment,
-        turn: Turn<'_>,
-        deadline: tokio::time::Instant,
-    ) -> Processed {
+    /// Process an attachment that needs no screening: audio, files, and
+    /// images or video left as placeholders without a vision model
+    async fn process_single(&self, attachment: &Attachment, turn: Turn<'_>) -> Processed {
         match attachment.kind {
             AttachmentKind::Image => format!(
                 "[Image: {}]",
                 attachment.filename.as_deref().unwrap_or("image")
             )
             .into(),
+            AttachmentKind::Video => format!(
+                "[Video: {}]",
+                attachment.filename.as_deref().unwrap_or("video")
+            )
+            .into(),
             AttachmentKind::Audio => self.process_audio(attachment, turn.synapse).await.into(),
-            AttachmentKind::Video => self.process_video(attachment, turn.vision, deadline).await,
             AttachmentKind::File => self.process_file(attachment).await.into(),
         }
     }
 
-    /// Fetch an image and screen it by `deadline`. See Less checks only an
-    /// image's first frame, so an animated one, which would show the model
-    /// frames it never checked, is refused
-    async fn screen_image(
+    /// Fetch an image or video and screen it (every keyframe of a video) by
+    /// `deadline`. See Less checks only an image's first frame, so an
+    /// animated one, which would show the model frames it never checked, is
+    /// refused
+    async fn screen_media(
         &self,
         attachment: &Attachment,
         deadline: tokio::time::Instant,
-    ) -> ScreenedImage {
-        let image_data = match self.get_attachment_data(attachment).await {
+    ) -> Screened {
+        let video = matches!(attachment.kind, AttachmentKind::Video);
+        let filename =
+            attachment
+                .filename
+                .as_deref()
+                .unwrap_or(if video { "video" } else { "image" });
+        let label = if video { "Video" } else { "Image" };
+
+        let data = match self.get_attachment_data(attachment).await {
             Ok(data) => data,
             Err(e) => {
-                tracing::warn!(error = %e, "failed to download image");
-                return ScreenedImage::Unavailable(format!(
-                    "[Image: {} (could not download)]",
-                    attachment.filename.as_deref().unwrap_or("image")
+                tracing::warn!(error = %e, "failed to download {}", label.to_lowercase());
+                return Screened::Unavailable(format!(
+                    "[{label}: {filename} (could not download)]"
                 ));
             }
         };
 
-        if animated::is_animated(&image_data)
-            || !self
-                .screening
-                .allows_all_before(&[&image_data], &attachment.mime_type, deadline)
-                .await
-        {
-            return ScreenedImage::Refused;
+        if !video {
+            if animated::is_animated(&data)
+                || !self
+                    .screening
+                    .allows_all_before(&[&data], &attachment.mime_type, deadline)
+                    .await
+            {
+                return Screened::RefusedImage;
+            }
+            return Screened::Image(data);
         }
 
-        ScreenedImage::Approved(image_data)
+        let frames = match self.keyframes(&data).await {
+            Ok(frames) if !frames.is_empty() => frames,
+            Ok(_) => {
+                tracing::debug!("no keyframes extracted from video");
+                return Screened::Unavailable(format!("[Video: {filename}]"));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "keyframe extraction failed");
+                return Screened::Unavailable(format!("[Video: {filename}]"));
+            }
+        };
+
+        // One refused keyframe keeps the whole video from the model
+        let frame_bytes: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        if !self
+            .screening
+            .allows_all_before(&frame_bytes, "image/jpeg", deadline)
+            .await
+        {
+            return Screened::RefusedVideo;
+        }
+        Screened::Video(frames)
     }
 
-    /// Describe an image screening approved, with vision
+    /// A video's keyframes
+    async fn keyframes(&self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        #[cfg(test)]
+        if let Some(frames) = &self.test_keyframes {
+            return Ok(frames.clone());
+        }
+        video::extract_keyframes(data, self.max_video_frames).await
+    }
+
+    /// Describe an image or video screening approved, with vision
     async fn describe_screened(
         &self,
         attachment: &Attachment,
-        screened: ScreenedImage,
+        screened: Screened,
         vision: &VisionClient,
     ) -> Processed {
         let image_data = match screened {
-            ScreenedImage::Unavailable(placeholder) => return placeholder.into(),
-            ScreenedImage::Refused => return Processed::refused(REFUSED_IMAGE_NOTE),
-            ScreenedImage::Approved(data) => data,
+            Screened::Unavailable(placeholder) => return placeholder.into(),
+            Screened::RefusedImage => return Processed::refused(REFUSED_IMAGE_NOTE),
+            Screened::RefusedVideo => return Processed::refused(REFUSED_VIDEO_NOTE),
+            Screened::Video(frames) => {
+                let filename = attachment.filename.as_deref().unwrap_or("video");
+                return Self::describe_keyframes(filename, &frames, vision)
+                    .await
+                    .into();
+            }
+            Screened::Image(data) => data,
         };
 
         // Analyze with vision
@@ -401,64 +485,12 @@ impl AttachmentProcessor {
         }
     }
 
-    /// Process a video attachment by extracting keyframes and analyzing with vision
-    async fn process_video(
-        &self,
-        attachment: &Attachment,
-        vision: Option<&VisionClient>,
-        deadline: tokio::time::Instant,
-    ) -> Processed {
-        let filename = attachment.filename.as_deref().unwrap_or("video");
-
-        let Some(vision) = vision else {
-            return format!("[Video: {filename}]").into();
-        };
-
-        // Get video data
-        let video_data = match self.get_attachment_data(attachment).await {
-            Ok(data) => data,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to download video");
-                return format!("[Video: {filename} (could not download)]").into();
-            }
-        };
-
-        // Extract keyframes
-        let frames = match video::extract_keyframes(&video_data, self.max_video_frames).await {
-            Ok(frames) if !frames.is_empty() => frames,
-            Ok(_) => {
-                tracing::debug!("no keyframes extracted from video");
-                return format!("[Video: {filename}]").into();
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "keyframe extraction failed");
-                return format!("[Video: {filename}]").into();
-            }
-        };
-
-        self.describe_keyframes(filename, &frames, vision, deadline)
-            .await
-    }
-
-    /// Screen every keyframe at once, by the message's `deadline`, then
-    /// describe them. One refused keyframe keeps the whole video from the
-    /// model
+    /// Describe a video's screened keyframes with vision
     async fn describe_keyframes(
-        &self,
         filename: &str,
         frames: &[Vec<u8>],
         vision: &VisionClient,
-        deadline: tokio::time::Instant,
-    ) -> Processed {
-        let frame_bytes: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
-        if !self
-            .screening
-            .allows_all_before(&frame_bytes, "image/jpeg", deadline)
-            .await
-        {
-            return Processed::refused(REFUSED_VIDEO_NOTE);
-        }
-
+    ) -> String {
         // Analyze each keyframe with vision
         let mut descriptions = Vec::new();
         for (i, frame_data) in frames.iter().enumerate() {
@@ -471,10 +503,10 @@ impl AttachmentProcessor {
         }
 
         if descriptions.is_empty() {
-            return format!("[Video: {filename}]").into();
+            return format!("[Video: {filename}]");
         }
 
-        format!("[Video: {filename}]\n{}", descriptions.join("\n")).into()
+        format!("[Video: {filename}]\n{}", descriptions.join("\n"))
     }
 
     /// Process a generic file attachment, extracting text from PDFs
@@ -683,38 +715,53 @@ mod tests {
         (format!("http://{addr}"), described)
     }
 
+    /// A video whose keyframes are `frames`, so no ffmpeg is needed
+    fn video(processor: AttachmentProcessor, frames: usize) -> (AttachmentProcessor, Attachment) {
+        let processor = AttachmentProcessor {
+            test_keyframes: Some(vec![vec![0xff, 0xd8, 0xff]; frames]),
+            ..processor
+        };
+        let attachment = Attachment {
+            kind: AttachmentKind::Video,
+            url: None,
+            data: Some(vec![0, 0, 0, 0x18]),
+            mime_type: "video/mp4".to_string(),
+            filename: Some("clip.mp4".to_string()),
+        };
+        (processor, attachment)
+    }
+
     #[tokio::test]
     async fn one_refused_keyframe_keeps_the_whole_video_from_the_model() {
         let (url, described) = fake_services().await;
-        let vision = VisionClient::from_synapse(Arc::new(SynapseClient::new(&url).unwrap()));
-        let processor =
-            AttachmentProcessor::new("vision".into(), "stt".into()).with_image_screening(
-                ImageScreening::new(Some(SeeLessClient::new(&url, Some("key".into()))), true),
-            );
-        let frames = vec![vec![0xff, 0xd8, 0xff], vec![0xff, 0xd8, 0xff]];
+        let turn = Arc::new(SynapseClient::new(&url).unwrap());
+        let screening =
+            || ImageScreening::new(Some(SeeLessClient::new(&url, Some("key".into()))), true);
 
+        // fake See Less blocks the second keyframe it sees
+        let (processor, clip) = video(
+            AttachmentProcessor::new("vision".into(), "stt".into())
+                .with_image_screening(screening()),
+            2,
+        );
         let processed = processor
-            .describe_keyframes(
-                "clip.mp4",
-                &frames,
-                &vision,
-                processor.screening.deadline_from_now(),
-            )
-            .await;
-
-        assert!(processed.refused);
+            .process_attachments(std::slice::from_ref(&clip), Some(&turn))
+            .await
+            .unwrap();
+        assert!(processed.only_refused);
         assert_eq!(processed.text, REFUSED_VIDEO_NOTE);
         assert_eq!(described.load(Ordering::SeqCst), 0);
 
         // Frames that all pass are described
+        let (processor, clip) = video(
+            AttachmentProcessor::new("vision".into(), "stt".into())
+                .with_image_screening(screening()),
+            1,
+        );
         let processed = processor
-            .describe_keyframes(
-                "clip.mp4",
-                &frames[..1],
-                &vision,
-                processor.screening.deadline_from_now(),
-            )
-            .await;
+            .process_attachments(std::slice::from_ref(&clip), Some(&turn))
+            .await
+            .unwrap();
         assert!(!processed.refused);
         assert!(
             processed.text.contains("Frame 1: a frame"),
@@ -736,6 +783,78 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}")
+    }
+
+    /// A fake gateway whose vision replies take `vision_delay`, with a fake
+    /// See Less on the same address that allows every image after
+    /// `screen_delay`
+    async fn slow_services(
+        screen_delay: std::time::Duration,
+        vision_delay: std::time::Duration,
+    ) -> String {
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    tokio::time::sleep(vision_delay).await;
+                    axum::Json(serde_json::json!({
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "anthropic/claude-sonnet-5-5",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "a frame" },
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/moderate/image",
+                post(move || async move {
+                    tokio::time::sleep(screen_delay).await;
+                    axum::Json(serde_json::json!({ "verdict": "allow" }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_video_is_screened_with_the_images_before_any_is_described() {
+        // Screening takes 400ms and describing 500ms an image, so describing
+        // three images first would leave the video past the 1s deadline
+        let url = slow_services(
+            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        let turn = Arc::new(SynapseClient::new(&url).unwrap());
+        let (processor, clip) = video(
+            AttachmentProcessor::new("vision".into(), "stt".into()).with_image_screening(
+                ImageScreening::new(Some(SeeLessClient::new(&url, Some("key".into()))), true)
+                    .with_deadline(std::time::Duration::from_secs(1)),
+            ),
+            2,
+        );
+        let attachments = [png("a.png"), png("b.png"), png("c.png"), clip];
+
+        let processed = processor
+            .process_attachments(&attachments, Some(&turn))
+            .await
+            .unwrap();
+
+        assert!(!processed.refused, "{}", processed.text);
+        assert!(
+            processed
+                .text
+                .contains("[Video: clip.mp4]\nFrame 1: a frame\nFrame 2: a frame"),
+            "{}",
+            processed.text
+        );
     }
 
     fn png(name: &str) -> Attachment {

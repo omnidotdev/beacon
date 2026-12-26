@@ -13,7 +13,6 @@ use crate::context::{ContextBuilder, ContextConfig};
 use crate::db::MessageRole;
 use crate::hooks::{HookAction, HookEvent};
 
-/// Build an `IncomingMessage` from a Telegram webhook message
 /// Whether the sender wrote text or a caption themselves. The text a turn
 /// reads also carries what the gateway fills in (a sticker's emoji, who a
 /// forward came from), which is not something to answer on its own
@@ -25,6 +24,7 @@ fn sender_wrote_text(message: &TelegramMessage) -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
+/// Build an `IncomingMessage` from a Telegram webhook message
 fn telegram_to_incoming(message: &TelegramMessage, content: &str) -> IncomingMessage {
     let sender_id = message
         .from
