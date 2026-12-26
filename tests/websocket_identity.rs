@@ -3,6 +3,10 @@
 //! turns as that id nor registers for that id's scheduled results. Cloud
 //! mode still refuses it, and a gateway that checks no tokens keeps the ids
 //! its paths give
+//!
+//! A signed-in socket also ends with its sign-in: deleting the account closes
+//! every one it has open, and an expired token's socket closes so the app
+//! reconnects with a fresh one
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,13 +81,19 @@ async fn identity_service() -> String {
 
 /// A Beacon access token for `user_id`, signed by `issuer`
 fn token(issuer: &str, user_id: &str) -> String {
+    token_expiring(issuer, user_id, 3600)
+}
+
+/// A token for `user_id` expiring `expires_in` seconds from now (negative
+/// for one already expired)
+fn token_expiring(issuer: &str, user_id: &str, expires_in: i64) -> String {
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     header.kid = Some("k1".to_string());
     let claims = serde_json::json!({
         "sub": user_id,
         "iss": issuer,
         "aud": beacon_gateway::api::jwt::DEFAULT_JWT_AUDIENCE,
-        "exp": chrono::Utc::now().timestamp() + 3600,
+        "exp": chrono::Utc::now().timestamp() + expires_in,
     });
     jsonwebtoken::encode(
         &header,
@@ -160,6 +170,7 @@ fn build_state(
         allowed_hosts: Vec::new(),
         rate_limiter: None,
         ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
+        account_closures: beacon_gateway::api::websocket::AccountClosures::default(),
         billing_state: None,
         skill_filter: beacon_gateway::skills::SkillFilter::default(),
         voice_enabled: false,
@@ -381,4 +392,164 @@ async fn a_gateway_that_checks_no_tokens_never_runs_a_socket_as_a_signed_in_id()
     assert_eq!(registered(&state).await, std::slice::from_ref(&local));
     assert_eq!(chat_users(&db).await, [local]);
     socket.send(Message::Close(None)).await.unwrap();
+}
+
+/// Whether the gateway closes the socket within `wait`, with no other frame
+async fn closes(socket: &mut Socket, wait: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(wait, socket.next()).await,
+        Ok(None | Some(Ok(Message::Close(_)) | Err(_)))
+    )
+}
+
+#[tokio::test]
+async fn deleting_an_account_closes_every_socket_it_has_open() {
+    let db = setup_test_db().await;
+    let (addr, state, issuer) = serve(db.clone(), true, false).await;
+    let issuer = issuer.unwrap();
+    let auth = || serde_json::json!({ "type": "auth", "token": token(&issuer, VICTIM) });
+
+    // Two conversations open at once; the push registry keeps only the last
+    let (mut first, connected) = open(addr, "conv-1", Some(auth())).await;
+    assert_eq!(connected["type"], "connected");
+    let (mut second, connected) = open(addr, "conv-2", Some(auth())).await;
+    assert_eq!(connected["type"], "connected");
+    chat(&mut first).await;
+    assert_eq!(chat_users(&db).await, [VICTIM]);
+
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+
+    for socket in [&mut first, &mut second] {
+        let last = next_frame(socket).await;
+        assert_eq!(last["type"], "error", "{last}");
+        assert_eq!(last["code"], "auth_required", "{last}");
+        assert!(closes(socket, Duration::from_secs(5)).await);
+    }
+
+    // The token is still valid, but it opens nothing and creates no user
+    let (_socket, refused) = open(addr, "conv-3", Some(auth())).await;
+    assert_eq!(refused["code"], "auth_required", "{refused}");
+    assert!(state.user_repo.find(VICTIM).await.unwrap().is_none());
+    assert!(chat_users(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_sign_in_closes_its_socket_for_a_fresh_one() {
+    let db = setup_test_db().await;
+    let (addr, _state, issuer) = serve(db.clone(), true, false).await;
+    let issuer = issuer.unwrap();
+
+    // Expired 57s ago: still within the leeway at connect, so it opens and
+    // stays usable for about 3 more seconds
+    let expiring = token_expiring(&issuer, VICTIM, -57);
+    let auth = serde_json::json!({ "type": "auth", "token": expiring });
+    let (mut socket, connected) = open(addr, "conv-1", Some(auth)).await;
+    assert_eq!(connected["type"], "connected");
+    chat(&mut socket).await;
+
+    // Idle, it closes with no error frame, so the app reconnects at once
+    assert!(closes(&mut socket, Duration::from_secs(8)).await);
+
+    // A fresh token opens the same conversation again
+    let auth = serde_json::json!({ "type": "auth", "token": token(&issuer, VICTIM) });
+    let (mut socket, connected) = open(addr, "conv-1", Some(auth)).await;
+    assert_eq!(connected["type"], "connected");
+    chat(&mut socket).await;
+    socket.send(Message::Close(None)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_socket_that_keeps_sending_still_closes() {
+    let db = setup_test_db().await;
+    let (addr, _state, issuer) = serve(db.clone(), true, false).await;
+
+    let expiring = token_expiring(&issuer.unwrap(), VICTIM, -57);
+    let auth = serde_json::json!({ "type": "auth", "token": expiring });
+    let (mut socket, connected) = open(addr, "conv-1", Some(auth)).await;
+    assert_eq!(connected["type"], "connected");
+
+    // Keep pinging past the deadline: the next frame after it closes the socket
+    let ping = serde_json::json!({ "type": "ping" }).to_string();
+    let started = std::time::Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(10), "never closed");
+        if socket
+            .send(Message::Text(ping.clone().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), socket.next()).await {
+            Ok(None | Some(Ok(Message::Close(_)) | Err(_))) => break,
+            Ok(Some(Ok(frame))) => {
+                let frame: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(frame["type"], "pong", "{frame}");
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn ending_an_account_again_removes_a_row_a_racing_first_chat_left() {
+    let db = setup_test_db().await;
+    let (_addr, state, _) = serve(db.clone(), true, false).await;
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+
+    // A first chat's insert that lost the race lands beside the record
+    sqlx::query("INSERT INTO users (id, created_at, updated_at) VALUES ($1, $2, $2)")
+        .bind(VICTIM)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    // The deletion's last pass is the same idempotent delete, and takes it
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+        .bind(VICTIM)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn the_admin_api_answers_creating_a_deleted_account_with_gone() {
+    let db = setup_test_db().await;
+    // The admin API takes the operator's key
+    let mut keyed = Arc::try_unwrap(build_state(db.clone(), &model_gateway().await, None, false))
+        .ok()
+        .unwrap();
+    keyed.api_key = Some("operator-key".to_string());
+    let state = Arc::new(keyed);
+    beacon_gateway::api::webhooks::idp::end_account(&state, VICTIM)
+        .await
+        .unwrap();
+
+    let app = beacon_gateway::api::admin::router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/users"))
+        .bearer_auth("operator-key")
+        .json(&serde_json::json!({ "id": VICTIM }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::GONE);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "account_deleted", "{body}");
+    assert!(state.user_repo.find(VICTIM).await.unwrap().is_none());
 }

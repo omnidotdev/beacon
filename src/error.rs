@@ -131,6 +131,11 @@ pub enum Error {
     /// Skill install automation error
     #[error("install error: {0}")]
     Install(String),
+
+    /// The Gatekeeper account was deleted, so the gateway keeps nothing for
+    /// it and never creates its user again
+    #[error("account deleted")]
+    AccountDeleted,
 }
 
 impl From<agent_core::knowledge::EmbedderError> for Error {

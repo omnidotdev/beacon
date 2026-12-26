@@ -253,8 +253,12 @@ async fn handle_remind(state: &ApiState, callback: &VortexCallback) -> crate::Re
 }
 
 /// Handle `check_in` action
+///
+/// # Errors
+///
+/// Returns error if the check-in cannot be generated or delivered
 #[allow(clippy::too_many_lines)]
-async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::Result<()> {
+pub async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::Result<()> {
     let user_id = callback
         .payload
         .get("user_id")
@@ -281,8 +285,12 @@ async fn handle_check_in(state: &ApiState, callback: &VortexCallback) -> crate::
         "processing check_in action"
     );
 
-    // Get user for context building
-    let user = state.user_repo.find_or_create(user_id).await?;
+    // A check-in never creates its user: one that is unknown (its account
+    // was deleted, or it never chatted here) is skipped
+    let Some(user) = state.user_repo.find(user_id).await? else {
+        tracing::info!(channel = %channel, "check-in skipped: user not found");
+        return Ok(());
+    };
 
     // Cloud mode runs on the user's product-scoped managed key (never the
     // shared client); self-hosted uses the local client
@@ -426,8 +434,16 @@ pub async fn run_agent_job(state: &ApiState, payload: AgentRunPayload) -> crate:
     let agent = scope.agent;
     let persona_id = scope.persona_id;
 
-    // Find or create user
-    let user = state.user_repo.find_or_create(&payload.user_id).await?;
+    // Find or create user. A deleted account is never created again: the
+    // run is skipped
+    let user = match state.user_repo.find_or_create(&payload.user_id).await {
+        Ok(user) => user,
+        Err(crate::Error::AccountDeleted) => {
+            tracing::info!(channel = %payload.channel, "scheduled run skipped: account deleted");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     // Find or create session for this channel: the run's context comes
     // from its history

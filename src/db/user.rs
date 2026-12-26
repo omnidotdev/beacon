@@ -1,6 +1,7 @@
 //! User repository for CRUD operations
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use sqlx::Row;
@@ -60,26 +61,52 @@ impl UserRepo {
     /// Find or create a user
     ///
     /// Inserts only when absent, so concurrent first requests for the same
-    /// user cannot race into a duplicate key error
+    /// user cannot race into a duplicate key error. Never creates a user for
+    /// a deleted Gatekeeper account (see [`Self::delete_account`]), so a
+    /// sign-in token still valid after the deletion cannot bring it back
     ///
     /// # Errors
     ///
-    /// Returns error if database operation fails
+    /// Returns [`crate::Error::AccountDeleted`] for a deleted account, or an
+    /// error if the database operation fails
     pub async fn find_or_create(&self, id: &str) -> Result<User> {
         let now = Utc::now().to_rfc3339();
 
+        // One statement, so the deleted check and the insert cannot be split
         sqlx::query(
-            "INSERT INTO users (id, created_at, updated_at) VALUES ($1, $2, $2)
+            "INSERT INTO users (id, created_at, updated_at)
+             SELECT $1, $2, $2
+              WHERE NOT EXISTS (SELECT 1 FROM deleted_identities WHERE identity_hash = $3)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(id.to_string())
         .bind(now)
+        .bind(identity_hash(id))
         .execute(self.pool.pool())
         .await?;
 
-        self.find(id)
-            .await?
-            .ok_or_else(|| crate::Error::Database(format!("user {id} missing after insert")))
+        // Checked whatever the insert did: on Postgres (read committed) a
+        // first insert racing the deletion can leave a row beside the record
+        let user = self.find(id).await?;
+        if self.is_deleted_identity(id).await? {
+            return Err(crate::Error::AccountDeleted);
+        }
+        user.ok_or_else(|| crate::Error::Database(format!("user {id} missing after insert")))
+    }
+
+    /// Whether `id` is a Gatekeeper account that was deleted
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn is_deleted_identity(&self, id: &str) -> Result<bool> {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT identity_hash FROM deleted_identities WHERE identity_hash = $1",
+        )
+        .bind(identity_hash(id))
+        .fetch_optional(self.pool.pool())
+        .await?;
+        Ok(found.is_some())
     }
 
     /// Find a user by ID (returns None if not found)
@@ -129,7 +156,37 @@ impl UserRepo {
     ///
     /// Returns error if database operation fails
     pub async fn delete(&self, id: &str) -> Result<()> {
+        self.delete_with(id, false).await
+    }
+
+    /// Delete a deleted Gatekeeper account's user and everything stored for
+    /// them, as [`Self::delete`] does, and record the account as deleted (by
+    /// the SHA-256 of its id and nothing else) in the same transaction, so
+    /// [`Self::find_or_create`] never creates it again
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn delete_account(&self, id: &str) -> Result<()> {
+        self.delete_with(id, true).await
+    }
+
+    async fn delete_with(&self, id: &str, record_deleted: bool) -> Result<()> {
         let mut tx = self.pool.pool().begin().await?;
+
+        // Recorded first. A first sign-in racing this deletion may still
+        // insert its row (Postgres, read committed), but find_or_create checks
+        // the record on every call, so that row is never handed out
+        if record_deleted {
+            sqlx::query(
+                "INSERT INTO deleted_identities (identity_hash, deleted_at) VALUES ($1, $2)
+                 ON CONFLICT (identity_hash) DO NOTHING",
+            )
+            .bind(identity_hash(id))
+            .bind(super::now())
+            .execute(&mut *tx)
+            .await?;
+        }
 
         super::session::lock_sessions(
             &mut tx,
@@ -263,6 +320,11 @@ impl UserRepo {
     }
 }
 
+/// How a deleted Gatekeeper account is recorded: the hex SHA-256 of its id
+fn identity_hash(id: &str) -> String {
+    hex::encode(Sha256::digest(id.as_bytes()))
+}
+
 fn parse_datetime(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc))
 }
@@ -275,6 +337,54 @@ mod tests {
     async fn setup() -> UserRepo {
         let pool = init_memory().await.unwrap();
         UserRepo::new(pool)
+    }
+
+    #[tokio::test]
+    async fn a_deleted_account_is_never_created_again() {
+        let repo = setup().await;
+        repo.find_or_create("gk-1").await.unwrap();
+
+        repo.delete_account("gk-1").await.unwrap();
+        assert!(repo.find("gk-1").await.unwrap().is_none());
+        assert!(repo.is_deleted_identity("gk-1").await.unwrap());
+        assert!(matches!(
+            repo.find_or_create("gk-1").await,
+            Err(crate::Error::AccountDeleted)
+        ));
+        assert!(repo.find("gk-1").await.unwrap().is_none());
+
+        // Deleting again is harmless; other users are untouched
+        repo.delete_account("gk-1").await.unwrap();
+        assert!(repo.find_or_create("gk-2").await.is_ok());
+        assert!(!repo.is_deleted_identity("gk-2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_row_left_beside_the_record_is_never_handed_out() {
+        let repo = setup().await;
+        repo.find_or_create("gk-3").await.unwrap();
+        // As a first insert that raced the deletion leaves it
+        sqlx::query("INSERT INTO deleted_identities (identity_hash, deleted_at) VALUES ($1, $2)")
+            .bind(identity_hash("gk-3"))
+            .bind(crate::db::now())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+
+        assert!(repo.find("gk-3").await.unwrap().is_some());
+        assert!(matches!(
+            repo.find_or_create("gk-3").await,
+            Err(crate::Error::AccountDeleted)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_operator_delete_does_not_block_the_user() {
+        let repo = setup().await;
+        repo.find_or_create("telegram-7").await.unwrap();
+        repo.delete("telegram-7").await.unwrap();
+        assert!(!repo.is_deleted_identity("telegram-7").await.unwrap());
+        assert!(repo.find_or_create("telegram-7").await.is_ok());
     }
 
     #[tokio::test]
