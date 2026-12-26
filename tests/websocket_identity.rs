@@ -459,3 +459,38 @@ async fn an_expired_sign_in_closes_its_socket_for_a_fresh_one() {
     chat(&mut socket).await;
     socket.send(Message::Close(None)).await.unwrap();
 }
+
+#[tokio::test]
+async fn an_expired_socket_that_keeps_sending_still_closes() {
+    let db = setup_test_db().await;
+    let (addr, _state, issuer) = serve(db.clone(), true, false).await;
+
+    let expiring = token_expiring(&issuer.unwrap(), VICTIM, -57);
+    let auth = serde_json::json!({ "type": "auth", "token": expiring });
+    let (mut socket, connected) = open(addr, "conv-1", Some(auth)).await;
+    assert_eq!(connected["type"], "connected");
+
+    // Keep pinging past the deadline: the next frame after it closes the socket
+    let ping = serde_json::json!({ "type": "ping" }).to_string();
+    let started = std::time::Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(10), "never closed");
+        if socket
+            .send(Message::Text(ping.clone().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), socket.next()).await {
+            Ok(None | Some(Ok(Message::Close(_)) | Err(_))) => break,
+            Ok(Some(Ok(frame))) => {
+                let frame: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(frame["type"], "pong", "{frame}");
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

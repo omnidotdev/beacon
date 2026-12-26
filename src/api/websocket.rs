@@ -326,12 +326,26 @@ fn auth_required(message: &str) -> WsOutgoing {
     }
 }
 
+/// How a frame arriving at `now` ends the socket, if its sign-in expired.
+/// Past the deadline any frame ends it, so one that keeps sending cannot
+/// hold it open: a chat message is refused, anything else closes it quietly
+fn expired_end(deadline: Option<u64>, now: u64, frame: &Message) -> Option<RecvEnd> {
+    if sign_in_current(deadline, now) {
+        return None;
+    }
+    Some(match frame {
+        Message::Text(text) if is_chat_frame(text) => RecvEnd::ExpiredChat,
+        _ => RecvEnd::Expired,
+    })
+}
+
 /// Why a socket's incoming side stopped
+#[derive(Debug, PartialEq, Eq)]
 enum RecvEnd {
     /// The client closed or the connection dropped
     Closed,
-    /// The sign-in expired while the socket was idle: close it quietly, and
-    /// the app reconnects with a fresh token
+    /// The sign-in expired: close it quietly, and the app reconnects with a
+    /// fresh token
     Expired,
     /// A chat message came after the sign-in expired: refuse it
     ExpiredChat,
@@ -463,18 +477,16 @@ async fn handle_socket(
     // deletion landing in between still closes this socket
     let closures = state.account_closures.subscribe();
     if let Some(user_id) = &gatekeeper_user_id {
-        let deleted = state
-            .user_repo
-            .is_deleted_identity(user_id)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "deleted account check failed, refusing");
-                true
-            });
-        if deleted {
-            if let Ok(msg) = serde_json::to_string(&auth_required(SIGN_IN_MESSAGE)) {
-                let _ = sender.send(Message::Text(msg.into())).await;
-            }
+        // Fails closed: an unanswered check closes the socket too, with the
+        // plain internal error, so the app neither asks for a sign-in nor
+        // stops reconnecting
+        let refusal = match state.user_repo.is_deleted_identity(user_id).await {
+            Ok(false) => None,
+            Ok(true) => Some(auth_required(SIGN_IN_MESSAGE)),
+            Err(e) => Some(internal_error(&e)),
+        };
+        if let Some(refusal) = refusal {
+            let _ = send_frame(&mut sender, &refusal).await;
             return;
         }
     }
@@ -631,11 +643,11 @@ async fn handle_socket(
             let Some(Ok(msg)) = next else {
                 return RecvEnd::Closed;
             };
+            if let Some(end) = expired_end(sign_in_deadline_at, unix_now(), &msg) {
+                return end;
+            }
             match msg {
                 Message::Text(text) => {
-                    if !sign_in_current(sign_in_deadline_at, unix_now()) && is_chat_frame(&text) {
-                        return RecvEnd::ExpiredChat;
-                    }
                     if let Err(e) = handle_message(
                         &text,
                         &state,
@@ -1693,7 +1705,29 @@ mod first_frame_tests {
 
 #[cfg(test)]
 mod sign_in_tests {
-    use super::{TOKEN_LEEWAY_SECS, is_chat_frame, sign_in_current, sign_in_deadline};
+    use axum::extract::ws::Message;
+
+    use super::{
+        RecvEnd, TOKEN_LEEWAY_SECS, expired_end, is_chat_frame, sign_in_current, sign_in_deadline,
+    };
+
+    #[test]
+    fn past_the_deadline_any_frame_ends_the_socket() {
+        let chat = Message::Text(r#"{"type":"chat","content":"hi"}"#.into());
+        let ping = Message::Text(r#"{"type":"ping"}"#.into());
+        let binary = Message::Binary(vec![1].into());
+
+        assert_eq!(expired_end(Some(100), 99, &chat), None);
+        assert_eq!(expired_end(Some(100), 99, &ping), None);
+        assert_eq!(expired_end(None, u64::MAX, &ping), None);
+
+        assert_eq!(
+            expired_end(Some(100), 100, &chat),
+            Some(RecvEnd::ExpiredChat)
+        );
+        assert_eq!(expired_end(Some(100), 100, &ping), Some(RecvEnd::Expired));
+        assert_eq!(expired_end(Some(100), 100, &binary), Some(RecvEnd::Expired));
+    }
 
     #[test]
     fn a_sign_in_lasts_as_long_as_its_token_would_open_a_socket() {

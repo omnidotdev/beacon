@@ -85,13 +85,13 @@ impl UserRepo {
         .execute(self.pool.pool())
         .await?;
 
-        match self.find(id).await? {
-            Some(user) => Ok(user),
-            None if self.is_deleted_identity(id).await? => Err(crate::Error::AccountDeleted),
-            None => Err(crate::Error::Database(format!(
-                "user {id} missing after insert"
-            ))),
+        // Checked whatever the insert did: on Postgres (read committed) a
+        // first insert racing the deletion can leave a row beside the record
+        let user = self.find(id).await?;
+        if self.is_deleted_identity(id).await? {
+            return Err(crate::Error::AccountDeleted);
         }
+        user.ok_or_else(|| crate::Error::Database(format!("user {id} missing after insert")))
     }
 
     /// Whether `id` is a Gatekeeper account that was deleted
@@ -174,7 +174,9 @@ impl UserRepo {
     async fn delete_with(&self, id: &str, record_deleted: bool) -> Result<()> {
         let mut tx = self.pool.pool().begin().await?;
 
-        // Recorded first, so a first sign-in racing this deletion finds it
+        // Recorded first. A first sign-in racing this deletion may still
+        // insert its row (Postgres, read committed), but find_or_create checks
+        // the record on every call, so that row is never handed out
         if record_deleted {
             sqlx::query(
                 "INSERT INTO deleted_identities (identity_hash, deleted_at) VALUES ($1, $2)
@@ -355,6 +357,25 @@ mod tests {
         repo.delete_account("gk-1").await.unwrap();
         assert!(repo.find_or_create("gk-2").await.is_ok());
         assert!(!repo.is_deleted_identity("gk-2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_row_left_beside_the_record_is_never_handed_out() {
+        let repo = setup().await;
+        repo.find_or_create("gk-3").await.unwrap();
+        // As a first insert that raced the deletion leaves it
+        sqlx::query("INSERT INTO deleted_identities (identity_hash, deleted_at) VALUES ($1, $2)")
+            .bind(identity_hash("gk-3"))
+            .bind(crate::db::now())
+            .execute(repo.pool.pool())
+            .await
+            .unwrap();
+
+        assert!(repo.find("gk-3").await.unwrap().is_some());
+        assert!(matches!(
+            repo.find_or_create("gk-3").await,
+            Err(crate::Error::AccountDeleted)
+        ));
     }
 
     #[tokio::test]
