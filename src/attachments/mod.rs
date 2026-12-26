@@ -4,6 +4,7 @@
 
 mod animated;
 pub mod chat;
+pub mod download;
 mod pdf;
 pub mod screening;
 mod video;
@@ -64,10 +65,10 @@ const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Largest video, audio clip or file fetched unless configured, in bytes
 const DEFAULT_MAX_VIDEO_BYTES: usize = 50 * 1024 * 1024;
 
-/// How long one media download may take
-const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-/// How long connecting for one media download may take
-const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bytes one message's attachments may hold together unless configured
+const DEFAULT_MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+/// Longest MP3 decoded for transcription unless configured, in seconds
+const DEFAULT_MAX_AUDIO_SECONDS: u32 = 10 * 60;
 
 /// An image or video fetched and screened, ready to describe
 enum Screened {
@@ -115,6 +116,10 @@ pub struct AttachmentProcessor {
     max_image_bytes: usize,
     /// Largest video, audio clip or file fetched, in bytes
     max_video_bytes: usize,
+    /// Bytes one message's attachments may hold together
+    max_message_bytes: usize,
+    /// Longest MP3 decoded for transcription, in seconds
+    max_audio_seconds: u32,
     /// See Less screening every image and keyframe passes before a model
     /// sees it
     screening: ImageScreening,
@@ -128,6 +133,8 @@ pub struct AttachmentProcessor {
 struct Turn<'a> {
     vision: Option<&'a VisionClient>,
     synapse: Option<&'a Arc<SynapseClient>>,
+    /// What the message's attachments may still hold in memory
+    budget: &'a download::Budget,
 }
 
 impl AttachmentProcessor {
@@ -141,14 +148,12 @@ impl AttachmentProcessor {
             vision_model,
             stt_model,
             operator_gateway: None,
-            client: reqwest::Client::builder()
-                .timeout(DOWNLOAD_TIMEOUT)
-                .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            client: download::client(),
             max_video_frames: 3,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             max_video_bytes: DEFAULT_MAX_VIDEO_BYTES,
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            max_audio_seconds: DEFAULT_MAX_AUDIO_SECONDS,
             screening: ImageScreening::default(),
             #[cfg(test)]
             test_keyframes: None,
@@ -177,6 +182,32 @@ impl AttachmentProcessor {
         self.max_image_bytes = image_bytes;
         self.max_video_bytes = video_bytes;
         self
+    }
+
+    /// Set the bytes one message's attachments may hold together, and the
+    /// longest MP3 decoded for transcription in seconds
+    #[must_use]
+    pub const fn with_message_limits(mut self, message_bytes: usize, audio_seconds: u32) -> Self {
+        self.max_message_bytes = message_bytes;
+        self.max_audio_seconds = audio_seconds;
+        self
+    }
+
+    /// The size cap for an attachment of `kind`, in bytes
+    #[must_use]
+    pub const fn size_cap(&self, kind: &AttachmentKind) -> usize {
+        match kind {
+            AttachmentKind::Image => self.max_image_bytes,
+            AttachmentKind::Video | AttachmentKind::Audio | AttachmentKind::File => {
+                self.max_video_bytes
+            }
+        }
+    }
+
+    /// A fresh byte budget for one message's attachments
+    #[must_use]
+    pub const fn message_budget(&self) -> download::Budget {
+        download::Budget::new(self.max_message_bytes)
     }
 
     /// Set the operator's gateway for channel messages without an Omni
@@ -215,9 +246,11 @@ impl AttachmentProcessor {
         let vision = gateway.map(|client| {
             VisionClient::from_synapse(Arc::clone(client)).with_model(self.vision_model.clone())
         });
+        let budget = self.message_budget();
         let turn = Turn {
             vision: vision.as_ref(),
             synapse: gateway,
+            budget: &budget,
         };
 
         // Every image and video is fetched, its keyframes extracted, and all
@@ -232,7 +265,7 @@ impl AttachmentProcessor {
             if !visual || turn.vision.is_none() {
                 return None;
             }
-            let screening = self.screen_media(attachment, deadline);
+            let screening = self.screen_media(attachment, turn.budget, deadline);
             // Whatever is not fetched and checked by the deadline is left out
             Some(
                 tokio::time::timeout_at(deadline, screening)
@@ -327,8 +360,8 @@ impl AttachmentProcessor {
                 attachment.filename.as_deref().unwrap_or("video")
             )
             .into(),
-            AttachmentKind::Audio => self.process_audio(attachment, turn.synapse).await.into(),
-            AttachmentKind::File => self.process_file(attachment).await.into(),
+            AttachmentKind::Audio => self.process_audio(attachment, turn).await.into(),
+            AttachmentKind::File => self.process_file(attachment, turn.budget).await.into(),
         }
     }
 
@@ -339,6 +372,7 @@ impl AttachmentProcessor {
     async fn screen_media(
         &self,
         attachment: &Attachment,
+        budget: &download::Budget,
         deadline: tokio::time::Instant,
     ) -> Screened {
         let video = matches!(attachment.kind, AttachmentKind::Video);
@@ -349,7 +383,7 @@ impl AttachmentProcessor {
                 .unwrap_or(if video { "video" } else { "image" });
         let label = if video { "Video" } else { "Image" };
 
-        let data = match self.get_attachment_data(attachment).await {
+        let data = match self.get_attachment_data(attachment, budget).await {
             Ok(data) => data,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to download {}", label.to_lowercase());
@@ -447,12 +481,8 @@ impl AttachmentProcessor {
     }
 
     /// Process an audio attachment using Synapse STT
-    async fn process_audio(
-        &self,
-        attachment: &Attachment,
-        synapse: Option<&Arc<SynapseClient>>,
-    ) -> String {
-        let Some(synapse) = synapse else {
+    async fn process_audio(&self, attachment: &Attachment, turn: Turn<'_>) -> String {
+        let Some(synapse) = turn.synapse else {
             return format!(
                 "[Audio: {}]",
                 attachment.filename.as_deref().unwrap_or("audio")
@@ -460,7 +490,7 @@ impl AttachmentProcessor {
         };
 
         // Get audio data
-        let audio_data = match self.get_attachment_data(attachment).await {
+        let audio_data = match self.get_attachment_data(attachment, turn.budget).await {
             Ok(data) => data,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to download audio");
@@ -471,10 +501,25 @@ impl AttachmentProcessor {
             }
         };
 
-        // Convert to WAV if needed and transcribe
-        let wav_data = match convert_to_wav(&audio_data, &attachment.mime_type) {
+        // Convert to WAV if needed, off the async runtime since decoding is
+        // CPU-bound, and transcribe
+        let mime_type = attachment.mime_type.clone();
+        let max_seconds = self.max_audio_seconds;
+        let converted = tokio::task::spawn_blocking(move || {
+            convert_to_wav(&audio_data, &mime_type, max_seconds)
+        })
+        .await
+        .unwrap_or_else(|e| Err(WavError::Failed(crate::Error::Attachment(e.to_string()))));
+        let wav_data = match converted {
             Ok(data) => data,
-            Err(e) => {
+            Err(WavError::TooLong) => {
+                tracing::warn!(max_seconds, "audio longer than the transcription limit");
+                return format!(
+                    "[Audio: {} (too long)]",
+                    attachment.filename.as_deref().unwrap_or("audio")
+                );
+            }
+            Err(WavError::Failed(e)) => {
                 tracing::warn!(error = %e, "audio conversion failed");
                 return format!(
                     "[Audio: {} (unsupported format)]",
@@ -530,11 +575,11 @@ impl AttachmentProcessor {
     }
 
     /// Process a generic file attachment, extracting text from PDFs
-    async fn process_file(&self, attachment: &Attachment) -> String {
+    async fn process_file(&self, attachment: &Attachment, budget: &download::Budget) -> String {
         let filename = attachment.filename.as_deref().unwrap_or("file");
 
         if pdf::is_pdf_attachment(&attachment.mime_type) {
-            let data = match self.get_attachment_data(attachment).await {
+            let data = match self.get_attachment_data(attachment, budget).await {
                 Ok(data) => data,
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to download PDF");
@@ -555,78 +600,55 @@ impl AttachmentProcessor {
     }
 
     /// Get attachment data from URL or inline data, refusing anything over
-    /// its kind's size cap
-    async fn get_attachment_data(&self, attachment: &Attachment) -> Result<Vec<u8>> {
-        // If we have inline data, use it
-        let cap = match attachment.kind {
-            AttachmentKind::Image => self.max_image_bytes,
-            AttachmentKind::Video | AttachmentKind::Audio | AttachmentKind::File => {
-                self.max_video_bytes
-            }
-        };
-        let too_big = || crate::Error::Attachment(format!("larger than {cap} bytes"));
-
+    /// its kind's size cap or past the message's `budget`
+    async fn get_attachment_data(
+        &self,
+        attachment: &Attachment,
+        budget: &download::Budget,
+    ) -> Result<Vec<u8>> {
+        let cap = self.size_cap(&attachment.kind);
         if let Some(data) = &attachment.data {
-            if data.len() > cap {
-                return Err(too_big());
-            }
-            return Ok(data.clone());
+            return download::take_capped(data, cap, budget);
         }
 
-        // Otherwise download from URL
         let url = attachment
             .url
             .as_ref()
             .ok_or_else(|| crate::Error::Attachment("No URL or data for attachment".to_string()))?;
-
-        let mut response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| crate::Error::Attachment(format!("Download failed: {e}")))?;
-
-        if !response.status().is_success() {
-            return Err(crate::Error::Attachment(format!(
-                "Download failed: {}",
-                response.status()
-            )));
-        }
-
-        // Refused up front when the size is declared, and counted as it
-        // arrives either way, so a body without Content-Length stops at the cap
-        if response
-            .content_length()
-            .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > cap))
-        {
-            return Err(too_big());
-        }
-        let mut data = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| crate::Error::Attachment(format!("Read failed: {e}")))?
-        {
-            if data.len() + chunk.len() > cap {
-                return Err(too_big());
-            }
-            data.extend_from_slice(&chunk);
-        }
-
-        Ok(data)
+        download::fetch_capped(self.client.get(url), cap, budget).await
     }
 }
 
-/// Convert audio to WAV format for STT
-fn convert_to_wav(data: &[u8], mime_type: &str) -> Result<Vec<u8>> {
+/// Why audio could not be made into WAV
+#[derive(Debug)]
+enum WavError {
+    /// Longer than the transcription limit
+    TooLong,
+    /// Unsupported or undecodable
+    Failed(crate::Error),
+}
+
+impl From<crate::Error> for WavError {
+    fn from(e: crate::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Convert audio to WAV format for STT, refusing MP3 longer than
+/// `max_seconds`
+fn convert_to_wav(
+    data: &[u8],
+    mime_type: &str,
+    max_seconds: u32,
+) -> std::result::Result<Vec<u8>, WavError> {
     match mime_type {
         "audio/wav" | "audio/wave" | "audio/x-wav" => Ok(data.to_vec()),
-        "audio/mpeg" | "audio/mp3" => convert_mp3_to_wav(data),
+        "audio/mpeg" | "audio/mp3" => convert_mp3_to_wav(data, max_seconds),
         "audio/ogg" | "audio/opus" => {
             // OGG/Opus conversion would require additional dependencies
-            Err(crate::Error::Attachment(
+            Err(WavError::Failed(crate::Error::Attachment(
                 "OGG/Opus conversion not yet supported".to_string(),
-            ))
+            )))
         }
         _ => {
             // Try to use as-is and let the gateway STT provider handle it
@@ -635,21 +657,30 @@ fn convert_to_wav(data: &[u8], mime_type: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// Convert MP3 to WAV using minimp3
-#[allow(clippy::cast_sign_loss)]
-fn convert_mp3_to_wav(mp3_data: &[u8]) -> Result<Vec<u8>> {
+/// Convert MP3 to WAV using minimp3, stopping once the decoded audio passes
+/// `max_seconds` so a long low-bitrate file never grows past that in memory
+#[allow(clippy::cast_sign_loss, clippy::cast_precision_loss)]
+fn convert_mp3_to_wav(mp3_data: &[u8], max_seconds: u32) -> std::result::Result<Vec<u8>, WavError> {
     use crate::voice::samples_to_wav;
 
     let mut decoder = minimp3::Decoder::new(mp3_data);
     let mut samples: Vec<f32> = Vec::new();
     let mut sample_rate = 16000_u32;
+    // Decoded length so far, in seconds, whatever each frame's rate
+    let mut seconds = 0.0_f64;
 
     loop {
         match decoder.next_frame() {
             Ok(frame) => {
                 sample_rate = frame.sample_rate as u32;
+                let channels = frame.channels.max(1);
+                let frame_samples = frame.data.len() / channels;
+                seconds += frame_samples as f64 / f64::from(sample_rate.max(1));
+                if seconds > f64::from(max_seconds) {
+                    return Err(WavError::TooLong);
+                }
                 // Convert to mono f32 if stereo
-                if frame.channels == 2 {
+                if channels == 2 {
                     for chunk in frame.data.chunks(2) {
                         let mono =
                             f32::midpoint(f32::from(chunk[0]), f32::from(chunk[1])) / 32768.0;
@@ -663,7 +694,9 @@ fn convert_mp3_to_wav(mp3_data: &[u8]) -> Result<Vec<u8>> {
             }
             Err(minimp3::Error::Eof) => break,
             Err(e) => {
-                return Err(crate::Error::Attachment(format!("MP3 decode error: {e}")));
+                return Err(WavError::Failed(crate::Error::Attachment(format!(
+                    "MP3 decode error: {e}"
+                ))));
             }
         }
     }
@@ -675,7 +708,7 @@ fn convert_mp3_to_wav(mp3_data: &[u8]) -> Result<Vec<u8>> {
         resample_audio(&samples, sample_rate, 16000)?
     };
 
-    samples_to_wav(&resampled, 16000)
+    Ok(samples_to_wav(&resampled, 16000)?)
 }
 
 /// Resample audio using rubato
@@ -1001,14 +1034,20 @@ mod tests {
         // Declared too big, and too big without saying so
         for path in ["declared", "streamed"] {
             let image = hosted(AttachmentKind::Image, format!("{big}/{path}"), "big.png");
-            let err = processor.get_attachment_data(&image).await.unwrap_err();
+            let err = processor
+                .get_attachment_data(&image, &processor.message_budget())
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string().contains("larger than 1024 bytes"),
                 "{path}: {err}"
             );
 
             let video = hosted(AttachmentKind::Video, format!("{big}/{path}"), "big.mp4");
-            let err = processor.get_attachment_data(&video).await.unwrap_err();
+            let err = processor
+                .get_attachment_data(&video, &processor.message_budget())
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string().contains("larger than 2048 bytes"),
                 "{path}: {err}"
@@ -1020,12 +1059,19 @@ mod tests {
         for path in ["declared", "streamed"] {
             let image = hosted(AttachmentKind::Image, format!("{mid}/{path}"), "mid.png");
             assert!(
-                processor.get_attachment_data(&image).await.is_err(),
+                processor
+                    .get_attachment_data(&image, &processor.message_budget())
+                    .await
+                    .is_err(),
                 "{path}"
             );
             let video = hosted(AttachmentKind::Video, format!("{mid}/{path}"), "mid.mp4");
             assert_eq!(
-                processor.get_attachment_data(&video).await.unwrap().len(),
+                processor
+                    .get_attachment_data(&video, &processor.message_budget())
+                    .await
+                    .unwrap()
+                    .len(),
                 1536,
                 "{path}"
             );
@@ -1046,5 +1092,82 @@ mod tests {
         assert_eq!(processed.text, "[Image: big.png (could not download)]");
         assert!(!processed.refused);
         assert_eq!(described.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_download_exactly_at_its_cap_is_kept() {
+        let processor =
+            AttachmentProcessor::new("vision".into(), "stt".into()).with_max_sizes(1024, 2048);
+        let host = media_host(1024).await;
+        for path in ["declared", "streamed"] {
+            let image = hosted(AttachmentKind::Image, format!("{host}/{path}"), "edge.png");
+            let data = processor
+                .get_attachment_data(&image, &processor.message_budget())
+                .await
+                .unwrap();
+            assert_eq!(data.len(), 1024, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_messages_downloads_share_one_byte_budget() {
+        let processor = AttachmentProcessor::new("vision".into(), "stt".into())
+            .with_max_sizes(1024, 2048)
+            .with_message_limits(1000, 600);
+        let host = media_host(600).await;
+
+        // Three at once fit a 2048 cap each, but only one fits the 1000 budget
+        for path in ["declared", "streamed"] {
+            let budget = processor.message_budget();
+            let clips: Vec<_> = (0..3)
+                .map(|i| {
+                    hosted(
+                        AttachmentKind::Video,
+                        format!("{host}/{path}"),
+                        &format!("{i}.mp4"),
+                    )
+                })
+                .collect();
+            let results = futures::future::join_all(
+                clips
+                    .iter()
+                    .map(|clip| processor.get_attachment_data(clip, &budget)),
+            )
+            .await;
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{path}");
+
+            // What the refused ones read is given back
+            assert_eq!(budget.remaining(), 400, "{path}");
+        }
+
+        // Bytes already in memory count too
+        let budget = processor.message_budget();
+        let inline = |kind| Attachment {
+            kind,
+            url: None,
+            data: Some(vec![0; 600]),
+            mime_type: "video/mp4".to_string(),
+            filename: None,
+        };
+        assert!(
+            processor
+                .get_attachment_data(&inline(AttachmentKind::Video), &budget)
+                .await
+                .is_ok()
+        );
+        assert!(
+            processor
+                .get_attachment_data(&inline(AttachmentKind::Video), &budget)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_mp3_longer_than_the_limit_is_not_decoded() {
+        let mp3 = include_bytes!("../../tests/fixtures/three_seconds.mp3");
+        assert!(matches!(convert_mp3_to_wav(mp3, 1), Err(WavError::TooLong)));
+        let wav = convert_mp3_to_wav(mp3, 5).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
     }
 }

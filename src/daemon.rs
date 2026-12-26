@@ -746,6 +746,10 @@ impl Daemon {
                 self.config.media.max_image_size_bytes,
                 self.config.media.max_video_size_bytes,
             )
+            .with_message_limits(
+                self.config.media.max_message_size_bytes,
+                self.config.media.max_audio_seconds,
+            )
             .with_operator_gateway(operator_gateway)
             .with_image_screening(crate::attachments::ImageScreening::from_env(
                 self.config.cloud_mode,

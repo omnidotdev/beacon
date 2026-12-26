@@ -110,12 +110,22 @@ pub async fn process_telegram_message(
 
     let mut msg = telegram_to_incoming(&message, &content);
 
-    // Download media files and build attachments
+    // Download media files and build attachments, within the processor's
+    // size caps and one budget for the message. Without a processor the
+    // files would go unused, so none are fetched
     if !media_refs.is_empty()
         && let Some(telegram) = &state.telegram
+        && let Some(processor) = &state.attachment_processor
     {
+        let budget = processor.message_budget();
         for media_ref in &media_refs {
-            match telegram.download_file(&media_ref.file_id).await {
+            let cap = processor.size_cap(&crate::channels::AttachmentKind::from_mime(
+                &media_ref.mime_type,
+            ));
+            match telegram
+                .download_file(&media_ref.file_id, cap, &budget)
+                .await
+            {
                 Ok((data, _file_path)) => {
                     msg.attachments.push(Attachment::from_data(
                         data,

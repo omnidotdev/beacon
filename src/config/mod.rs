@@ -190,6 +190,11 @@ pub struct MediaConfig {
     /// Maximum size in bytes of a video, audio clip or file (larger ones are
     /// skipped)
     pub max_video_size_bytes: usize,
+    /// Bytes one message's attachments may hold together (anything past
+    /// this is skipped)
+    pub max_message_size_bytes: usize,
+    /// Longest MP3 decoded for transcription, in seconds
+    pub max_audio_seconds: u32,
     /// Vision model for image/video analysis
     pub vision_model: String,
 }
@@ -198,8 +203,10 @@ impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             max_video_frames: 3,
-            max_image_size_bytes: 10 * 1024 * 1024, // 10 MB
-            max_video_size_bytes: 50 * 1024 * 1024, // 50 MB
+            max_image_size_bytes: 10 * 1024 * 1024,    // 10 MB
+            max_video_size_bytes: 50 * 1024 * 1024,    // 50 MB
+            max_message_size_bytes: 100 * 1024 * 1024, // 100 MB
+            max_audio_seconds: 10 * 60,
             vision_model: "anthropic/claude-sonnet-5-5".to_string(),
         }
     }
@@ -1588,6 +1595,12 @@ impl Config {
                 }
                 if let Some(v) = fc.media.max_video_size_bytes {
                     media.max_video_size_bytes = v;
+                }
+                if let Some(v) = fc.media.max_message_size_bytes {
+                    media.max_message_size_bytes = v;
+                }
+                if let Some(v) = fc.media.max_audio_seconds {
+                    media.max_audio_seconds = v;
                 }
                 if let Some(v) = fc.media.vision_model {
                     media.vision_model = v;

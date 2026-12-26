@@ -373,15 +373,23 @@ impl super::TelegramChannel {
         Ok(())
     }
 
-    /// Download a file from Telegram by `file_id`.
+    /// Download a file from Telegram by `file_id`, at most `cap` bytes and
+    /// within `budget`
     ///
     /// Calls `getFile` to get the file path, then downloads from
-    /// `https://api.telegram.org/file/bot{token}/{file_path}`.
+    /// `https://api.telegram.org/file/bot{token}/{file_path}` through the
+    /// capped, timed attachment download.
     ///
     /// # Errors
     ///
-    /// Returns error if the API request or download fails
-    pub async fn download_file(&self, file_id: &str) -> Result<(Vec<u8>, String)> {
+    /// Returns error if the API request or download fails, or the file is
+    /// over `cap` or past `budget`
+    pub async fn download_file(
+        &self,
+        file_id: &str,
+        cap: usize,
+        budget: &crate::attachments::download::Budget,
+    ) -> Result<(Vec<u8>, String)> {
         let url = format!("{API_BASE}{}/getFile", self.token);
 
         let request = GetFileRequest {
@@ -416,17 +424,13 @@ impl super::TelegramChannel {
             .ok_or_else(|| Error::Channel("Telegram getFile returned no file_path".to_string()))?;
 
         let download_url = format!("{FILE_BASE}{}/{file_path}", self.token);
-        let data = self
-            .client
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram file download error: {e}")))?
-            .bytes()
-            .await
-            .map_err(|e| Error::Channel(format!("Telegram file download read error: {e}")))?;
+        // The error names no URL, which carries the bot token
+        let data =
+            crate::attachments::download::fetch_capped(self.client.get(&download_url), cap, budget)
+                .await
+                .map_err(|e| Error::Channel(format!("Telegram file download error: {e}")))?;
 
-        Ok((data.to_vec(), file_path))
+        Ok((data, file_path))
     }
 
     /// Sync bot commands with Telegram via `setMyCommands`
