@@ -1,5 +1,43 @@
 # beacon-gateway
 
+## 0.2.0
+
+### Minor Changes
+
+- [#48](https://github.com/omnidotdev/beacon/pull/48) [`d6f8c8a`](https://github.com/omnidotdev/beacon/commit/d6f8c8ada53b474f3b7f8dcc6dcbecae81e317bf) Thanks [@coopbri](https://github.com/coopbri)! - Tools from your MCP servers now reach every conversation, and each agent can be limited to its own tool servers, persona, and skills. Local schedules now run their agent jobs instead of only logging that they fired.
+
+- [#64](https://github.com/omnidotdev/beacon/pull/64) [`f2aebea`](https://github.com/omnidotdev/beacon/commit/f2aebea2bd139c237fe9f3f67036aa306f3165f2) Thanks [@coopbri](https://github.com/coopbri)! - Beacon can now use a model server you run yourself: set `[llm] base_url` (or `BEACON_LLM_BASE_URL`) to its OpenAI-compatible address and pick a model as `local/<model>`.
+
+- [#56](https://github.com/omnidotdev/beacon/pull/56) [`4ae31cd`](https://github.com/omnidotdev/beacon/commit/4ae31cdd2f68d13701be574868f5f738fec37364) Thanks [@coopbri](https://github.com/coopbri)! - Memory sync now works with the updated Beacon cloud API, signing requests with `BEACON_SYNC_TOKEN` and syncing one user's memories (the token's user, or the one named in `BEACON_SYNC_USER_ID`). Deleting a memory deletes it, and every copy of it this device has, on all your devices. A copy that another device learned and this device has not pulled yet is not deleted. Clearing a chat or deleting an account removes the memories they hold on every device, and later syncs never bring them back.
+
+### Patch Changes
+
+- [#55](https://github.com/omnidotdev/beacon/pull/55) [`76789fc`](https://github.com/omnidotdev/beacon/commit/76789fc85a4729ff2d365760f87de6a3058a8c13) Thanks [@coopbri](https://github.com/coopbri)! - The gateway no longer reads the `[auth]` config section or the `BEACON_AUTH_*` variables, which never protected it, and logs a warning at startup when any of them is still set. Use `BEACON_API_KEY` or the listening address to control access.
+
+- [#38](https://github.com/omnidotdev/beacon/pull/38) [`3ada3c0`](https://github.com/omnidotdev/beacon/commit/3ada3c088ea1248f5bc82166525e79bc44c7e78e) Thanks [@coopbri](https://github.com/coopbri)! - Deleting a web chat or clearing all chats now also deletes the memories Beacon saved on its own during those chats, and clearing all chats also deletes scheduled-run results delivered into the chat. `beacon sessions cleanup` now also deletes the memories extracted from the sessions it prunes.
+
+- [#53](https://github.com/omnidotdev/beacon/pull/53) [`8d9605a`](https://github.com/omnidotdev/beacon/commit/8d9605af6ac0d737fa22f715c29eb4eaec24da40) Thanks [@coopbri](https://github.com/coopbri)! - A blank environment variable for a key, token or secret no longer hides the value set in `config.toml`, and the gateway warns at boot when a Twilio, Feishu or Line webhook server listens where its service cannot reach it. The Tailscale Funnel password no longer shows in debug output.
+
+- [#57](https://github.com/omnidotdev/beacon/pull/57) [`cb20155`](https://github.com/omnidotdev/beacon/commit/cb201559507609ba8c44362d41dc8dae3481206c) Thanks [@coopbri](https://github.com/coopbri)! - Apps on another origin, such as the desktop app, can now send the gateway's API key: browsers no longer refuse the request before it is sent. On a gateway with a key, the node socket also accepts the key in its first message, so the app can register as a node.
+
+- [#67](https://github.com/omnidotdev/beacon/pull/67) [`4aff6fe`](https://github.com/omnidotdev/beacon/commit/4aff6fe11432cc6cf49e1dca4de7016cf5c2379c) Thanks [@coopbri](https://github.com/coopbri)! - Deleting an Omni account now closes its open Beacon chats right away and stops its scheduled check-ins, and a chat connection now ends when its sign-in expires, reconnecting with a fresh one. Creating a deleted account through the admin API now answers 410 Gone instead of a server error.
+
+- [#54](https://github.com/omnidotdev/beacon/pull/54) [`cb1bf9b`](https://github.com/omnidotdev/beacon/commit/cb1bf9beda551aca09c364d6bd6900a2a939e2b7) Thanks [@coopbri](https://github.com/coopbri)! - The providers list now shows a provider as configured only when the gateway has a key for it, including a key set only in `config.toml`. A blank `IRC_SERVER` or `IRC_NICKNAME` no longer hides the value in `config.toml`. The webhook loopback warning no longer appears when `BEACON_API_HOST` or `server.host` is set.
+
+- [#40](https://github.com/omnidotdev/beacon/pull/40) [`c2c658d`](https://github.com/omnidotdev/beacon/commit/c2c658dd6c86b25a65045ee1fee0c6c2c6406ea8) Thanks [@coopbri](https://github.com/coopbri)! - A scheduled run's result now arrives in your open web chat as a message of its own, never mixed into a reply, and it keeps reaching you when you open a second tab and close the first. When the server already holds that chat, the result also joins its history, so Beacon remembers it in your next message, and deleting the chat deletes it along with anything the run remembered.
+
+- [#45](https://github.com/omnidotdev/beacon/pull/45) [`2b3006f`](https://github.com/omnidotdev/beacon/commit/2b3006f360216dd963e52cf10b2f7543acb6c0c3) Thanks [@coopbri](https://github.com/coopbri)! - A self-hosted gateway with no API key now listens on this machine only, answers only its own local host names (add a tunnel's or proxy's name with `BEACON_ALLOWED_HOSTS`; the host of `BEACON_PUBLIC_URL` is always answered), refuses changes from web pages on other sites, and lets only the Beacon app and localhost open its sockets; to reach it from a phone or another machine on a trusted network, set `BEACON_API_HOST=0.0.0.0`. A gateway with `BEACON_API_KEY` set needs the key on every route except health checks, webhooks and the web UI's files, exported skill snapshots hide secret values, and a gateway holds at most 32 nodes, 8 from one address.
+
+- [#44](https://github.com/omnidotdev/beacon/pull/44) [`57ad925`](https://github.com/omnidotdev/beacon/commit/57ad92594f2484389bfc908754829444ec96c518) Thanks [@coopbri](https://github.com/coopbri)! - Plugin, hook, canvas, browser and node routes on self-hosted gateways now need the gateway's API key, the same as the admin routes.
+
+- [#42](https://github.com/omnidotdev/beacon/pull/42) [`3cc2399`](https://github.com/omnidotdev/beacon/commit/3cc2399485a2a529e7df6f02b012ea8bbba43db4) Thanks [@coopbri](https://github.com/coopbri)! - On self-hosted gateways, chats opened without signing in can no longer act as a signed-in user, and on gateways that check sign-in tokens they start fresh. Deleting chats or managing memories only reaches your own, and admin, knowledge pack and usage routes now need the gateway's API key.
+
+- [#66](https://github.com/omnidotdev/beacon/pull/66) [`227d4a3`](https://github.com/omnidotdev/beacon/commit/227d4a305f558688793344e489cb5ef20fa5b834) Thanks [@coopbri](https://github.com/coopbri)! - Tool calls now work with a model server you run yourself, such as llama.cpp, when it sends a tool call's first arguments together with the tool name.
+
+- [#52](https://github.com/omnidotdev/beacon/pull/52) [`3aadcf8`](https://github.com/omnidotdev/beacon/commit/3aadcf84b82f97ad51faed1b450dabeb6904f425) Thanks [@coopbri](https://github.com/coopbri)! - Twilio SMS and Feishu callbacks are now refused unless their service signed them: Twilio needs the new `TWILIO_WEBHOOK_URL` to check its signature, and Feishu checks the verification token, plus the signature when `FEISHU_ENCRYPT_KEY` is set. The Twilio, Feishu and Line webhook servers now listen on the same host as the API, Teams and Google Chat token checks are stricter, the new `GOOGLE_CHAT_PROJECT_NUMBER` lets a Workspace add-on's account sign, and debug output no longer shows keys or secrets.
+
+- [#50](https://github.com/omnidotdev/beacon/pull/50) [`873aa39`](https://github.com/omnidotdev/beacon/commit/873aa390631403e51ac7aa01d83b558d7e627736) Thanks [@coopbri](https://github.com/coopbri)! - Teams, Google Chat and Telegram webhooks now refuse deliveries their service did not sign: Teams needs a Bot Framework token for `TEAMS_CLIENT_ID` and only replies to Bot Framework hosts, Google Chat needs Google's token for the new `GOOGLE_CHAT_AUDIENCE`, and Telegram always checks its secret, made at boot when `TELEGRAM_WEBHOOK_SECRET` is not set. A same-origin page must also use the port its scheme implies, and `BEACON_ALLOWED_HOSTS` takes URLs and warns about entries with no host.
+
 ## 0.1.0
 
 ### Minor Changes
