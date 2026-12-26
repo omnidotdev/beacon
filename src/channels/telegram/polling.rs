@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use super::dedup::UpdateDedup;
 use super::types::{API_BASE, MediaFileRef};
 use crate::channels::IncomingMessage;
+use crate::error::without_url;
 
 /// Response from Telegram getUpdates API
 #[derive(Debug, Deserialize)]
@@ -126,7 +127,7 @@ async fn polling_loop(
     // Delete any existing webhook so getUpdates works
     let delete_url = format!("{API_BASE}{token}/deleteWebhook");
     if let Err(e) = client.post(&delete_url).send().await {
-        tracing::warn!(error = %e, "failed to delete Telegram webhook before polling");
+        tracing::warn!(error = %without_url(e), "failed to delete Telegram webhook before polling");
     }
 
     let mut offset: Option<i64> = None;
@@ -166,7 +167,7 @@ async fn polling_loop(
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Telegram getUpdates error");
+                tracing::warn!(error = %without_url(e), "Telegram getUpdates error");
             }
         }
 

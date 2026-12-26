@@ -431,6 +431,12 @@ pub struct MediaFileConfig {
     pub max_video_frames: Option<u32>,
     /// Maximum image size in bytes
     pub max_image_size_bytes: Option<usize>,
+    /// Maximum size in bytes of a video, audio clip or file
+    pub max_video_size_bytes: Option<usize>,
+    /// Bytes one message's attachments may hold together
+    pub max_message_size_bytes: Option<usize>,
+    /// Longest MP3 decoded for transcription, in seconds
+    pub max_audio_seconds: Option<u32>,
     /// Vision model for image/video analysis
     pub vision_model: Option<String>,
 }

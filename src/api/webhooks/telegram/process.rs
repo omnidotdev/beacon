@@ -13,6 +13,17 @@ use crate::context::{ContextBuilder, ContextConfig};
 use crate::db::MessageRole;
 use crate::hooks::{HookAction, HookEvent};
 
+/// Whether the sender wrote text or a caption themselves. The text a turn
+/// reads also carries what the gateway fills in (a sticker's emoji, who a
+/// forward came from), which is not something to answer on its own
+fn sender_wrote_text(message: &TelegramMessage) -> bool {
+    message
+        .text
+        .as_deref()
+        .or(message.caption.as_deref())
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
 /// Build an `IncomingMessage` from a Telegram webhook message
 fn telegram_to_incoming(message: &TelegramMessage, content: &str) -> IncomingMessage {
     let sender_id = message
@@ -65,6 +76,9 @@ pub async fn process_telegram_message(
     // Extract media file IDs for download
     let media_refs = extract_media_file_refs(&message);
 
+    // Whether the sender wrote anything besides what they attached
+    let has_text = sender_wrote_text(&message);
+
     // Build content with attachment metadata
     let content = if has_media {
         let mut parts = vec![text.clone()];
@@ -95,30 +109,6 @@ pub async fn process_telegram_message(
     };
 
     let mut msg = telegram_to_incoming(&message, &content);
-
-    // Download media files and build attachments
-    if !media_refs.is_empty()
-        && let Some(telegram) = &state.telegram
-    {
-        for media_ref in &media_refs {
-            match telegram.download_file(&media_ref.file_id).await {
-                Ok((data, _file_path)) => {
-                    msg.attachments.push(Attachment::from_data(
-                        data,
-                        media_ref.mime_type.clone(),
-                        media_ref.filename.clone(),
-                    ));
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        file_id = %media_ref.file_id,
-                        error = %e,
-                        "failed to download Telegram media, keeping text annotation"
-                    );
-                }
-            }
-        }
-    }
 
     tracing::info!(
         chat_id = message.chat.id,
@@ -200,6 +190,40 @@ pub async fn process_telegram_message(
                             .await;
                         return Ok(());
                     }
+                }
+            }
+        }
+    }
+
+    // Download media files and build attachments, only for a sender the
+    // policy lets in, through the account's own bot, within the processor's
+    // size caps and one budget for the message. Without a processor the
+    // files would go unused, so none are fetched
+    if !media_refs.is_empty()
+        && let Some(processor) = &state.attachment_processor
+    {
+        let budget = processor.message_budget();
+        for media_ref in &media_refs {
+            let cap = processor.size_cap(&crate::channels::AttachmentKind::from_mime(
+                &media_ref.mime_type,
+            ));
+            match telegram
+                .download_file(&media_ref.file_id, cap, &budget)
+                .await
+            {
+                Ok((data, _file_path)) => {
+                    msg.attachments.push(Attachment::from_data(
+                        data,
+                        media_ref.mime_type.clone(),
+                        media_ref.filename.clone(),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        file_id = %media_ref.file_id,
+                        error = %e,
+                        "failed to download Telegram media, keeping text annotation"
+                    );
                 }
             }
         }
@@ -391,10 +415,15 @@ pub async fn process_telegram_message(
     let content_with_attachments = if msg.attachments.is_empty() {
         content.clone()
     } else if let Some(ref ap) = state.attachment_processor {
-        let attachment_text = ap
-            .process_attachments(&msg.attachments, gateway.as_ref())
+        // The sender is told straight away when screening left any out, and
+        // a message left with nothing to answer runs no turn
+        let Some(attachment_text) = ap
+            .channel_turn(telegram, &msg, has_text, gateway.as_ref())
             .await
-            .unwrap_or_default();
+        else {
+            return Ok(());
+        };
+
         if attachment_text.is_empty() {
             content.clone()
         } else {
@@ -759,4 +788,50 @@ pub async fn process_telegram_message(
     ));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sender_text_tests {
+    use super::{TelegramMessage, sender_wrote_text};
+
+    fn message(extra: serde_json::Value) -> TelegramMessage {
+        let mut json = serde_json::json!({
+            "message_id": 1,
+            "chat": { "id": 10, "type": "private" },
+            "date": 0
+        });
+        if let (Some(json), serde_json::Value::Object(extra)) = (json.as_object_mut(), extra) {
+            json.extend(extra);
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_sticker_or_forward_alone_is_not_text_from_the_sender() {
+        let sticker = message(serde_json::json!({
+            "sticker": { "file_id": "s", "file_unique_id": "s", "width": 512, "height": 512, "emoji": "\u{1f600}" }
+        }));
+        assert!(!sender_wrote_text(&sticker));
+
+        let forward = message(serde_json::json!({
+            "photo": [{ "file_id": "p", "file_unique_id": "p", "width": 1, "height": 1 }],
+            "forward_origin": { "type": "user", "sender_user_name": "Alex" }
+        }));
+        assert!(!sender_wrote_text(&forward));
+    }
+
+    #[test]
+    fn a_caption_or_text_is() {
+        let captioned = message(serde_json::json!({
+            "photo": [{ "file_id": "p", "file_unique_id": "p", "width": 1, "height": 1 }],
+            "caption": "what is this?"
+        }));
+        assert!(sender_wrote_text(&captioned));
+        assert!(sender_wrote_text(&message(
+            serde_json::json!({ "text": "hi" })
+        )));
+        assert!(!sender_wrote_text(&message(
+            serde_json::json!({ "caption": "  " })
+        )));
+    }
 }

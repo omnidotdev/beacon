@@ -10,6 +10,7 @@ use reqwest::Client;
 use tokio::sync::mpsc;
 
 use super::{Attachment, AttachmentKind, Channel, IncomingMessage, OutgoingMessage};
+use crate::error::without_url;
 use crate::{Error, Result};
 
 /// Signal channel adapter
@@ -217,7 +218,7 @@ impl SignalChannel {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Signal API error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Signal API error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -247,7 +248,7 @@ impl SignalChannel {
             .get(&url)
             .send()
             .await
-            .map_err(|e| Error::Channel(format!("Signal receive error: {e}")))?;
+            .map_err(|e| Error::Channel(format!("Signal receive error: {}", without_url(e))))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -291,7 +292,10 @@ impl Channel for SignalChannel {
         let response = self.client.get(&url).send().await;
 
         if let Err(e) = response {
-            return Err(Error::Channel(format!("Signal API not reachable: {e}")));
+            return Err(Error::Channel(format!(
+                "Signal API not reachable: {}",
+                without_url(e)
+            )));
         }
 
         self.connected = true;

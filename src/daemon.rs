@@ -742,7 +742,18 @@ impl Daemon {
                 self.config.voice.stt_model.clone(),
             )
             .with_max_video_frames(self.config.media.max_video_frames)
-            .with_operator_gateway(operator_gateway),
+            .with_max_sizes(
+                self.config.media.max_image_size_bytes,
+                self.config.media.max_video_size_bytes,
+            )
+            .with_message_limits(
+                self.config.media.max_message_size_bytes,
+                self.config.media.max_audio_seconds,
+            )
+            .with_operator_gateway(operator_gateway)
+            .with_image_screening(crate::attachments::ImageScreening::from_env(
+                self.config.cloud_mode,
+            )),
         );
 
         // Construct local key store for self-hosted provider management
@@ -2602,11 +2613,20 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         let content_with_attachments = if msg.attachments.is_empty() {
             msg.content.clone()
         } else {
-            // Process attachments (images via vision, audio via STT)
-            let attachment_text = attachment_processor
-                .process_attachments(&msg.attachments, attachment_processor.operator_gateway())
+            // Process attachments (images via vision, audio via STT). The
+            // sender is told straight away when screening left any out, and a
+            // message left with nothing to answer runs no turn
+            let Some(attachment_text) = attachment_processor
+                .channel_turn(
+                    &channel,
+                    &msg,
+                    !msg.content.trim().is_empty(),
+                    attachment_processor.operator_gateway(),
+                )
                 .await
-                .unwrap_or_default();
+            else {
+                continue;
+            };
 
             if attachment_text.is_empty() {
                 msg.content.clone()
