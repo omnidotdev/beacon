@@ -118,26 +118,46 @@ pub async fn fetch_capped(
         return Err(over(cap));
     }
 
-    let mut data = Vec::with_capacity(declared.unwrap_or(0).min(limit));
-    let read = async {
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| error(format_args!("Read failed: {}", e.without_url())))?
-        {
-            if data.len() + chunk.len() > cap || !budget.reserve(chunk.len()) {
-                return Err(over(cap));
-            }
-            data.extend_from_slice(&chunk);
+    // Grown as bytes arrive past the first megabyte, so a declared length
+    // alone never sets aside more than that
+    let mut data = Vec::with_capacity(declared.unwrap_or(0).min(limit).min(PREALLOCATE_MAX));
+    let mut reserved = Reservation { budget, bytes: 0 };
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| error(format_args!("Read failed: {}", e.without_url())))?
+    {
+        if data.len() + chunk.len() > cap || !budget.reserve(chunk.len()) {
+            return Err(over(cap));
         }
-        Ok(())
-    };
-    match read.await {
-        Ok(()) => Ok(data),
-        Err(e) => {
-            budget.release(data.len());
-            Err(e)
-        }
+        reserved.bytes += chunk.len();
+        data.extend_from_slice(&chunk);
+    }
+    reserved.keep();
+    Ok(data)
+}
+
+/// Most bytes set aside for a body before any of it arrives
+const PREALLOCATE_MAX: usize = 1024 * 1024;
+
+/// Bytes a download took from its budget, given back when it ends without
+/// finishing: on an error, or when its future is dropped mid-read (as a
+/// message's screening deadline does)
+struct Reservation<'a> {
+    budget: &'a Budget,
+    bytes: usize,
+}
+
+impl Reservation<'_> {
+    /// The download finished: its bytes stay taken
+    fn keep(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
     }
 }
 
@@ -157,4 +177,64 @@ fn over(cap: usize) -> crate::Error {
     error(format_args!(
         "larger than {cap} bytes or the message's attachment budget"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that sends `first` bytes and then never finishes
+    async fn stalling_host(first: usize) -> String {
+        let app = axum::Router::new().route(
+            "/stall",
+            axum::routing::get(move || async move {
+                let start = futures::stream::iter([Ok::<_, std::io::Error>(
+                    axum::body::Bytes::from(vec![0; first]),
+                )]);
+                axum::body::Body::from_stream(futures::StreamExt::chain(
+                    start,
+                    futures::stream::pending(),
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/stall")
+    }
+
+    #[tokio::test]
+    async fn a_dropped_download_gives_its_bytes_back() {
+        let url = stalling_host(300).await;
+        let budget = Budget::new(1000);
+        let client = client();
+
+        // Cut off mid-read, as a message's screening deadline does
+        let fetch = fetch_capped(client.get(&url), 1000, &budget);
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(300), fetch).await;
+        assert!(cut.is_err());
+        assert_eq!(budget.remaining(), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_never_names_its_url() {
+        // Nothing listens on port 1, so the request fails
+        let url = "http://127.0.0.1:1/bot123456:SECRET-BOT-TOKEN/getFile";
+        let raw = client().get(url).send().await.unwrap_err();
+        assert!(raw.to_string().contains("SECRET-BOT-TOKEN"), "{raw}");
+
+        let err = client().get(url).send().await.unwrap_err();
+        let shown = [
+            crate::error::without_url(err).to_string(),
+            crate::Error::from(client().get(url).send().await.unwrap_err()).to_string(),
+            fetch_capped(client().get(url), 10, &Budget::new(10))
+                .await
+                .unwrap_err()
+                .to_string(),
+        ];
+        for text in shown {
+            assert!(!text.contains("SECRET-BOT-TOKEN"), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+    }
 }

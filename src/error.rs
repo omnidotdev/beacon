@@ -64,9 +64,9 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// HTTP error
+    /// HTTP error, with its URL taken out (see [`without_url`])
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     /// Serialization error
     #[error("serialization error: {0}")]
@@ -131,6 +131,22 @@ pub enum Error {
     /// Skill install automation error
     #[error("install error: {0}")]
     Install(String),
+}
+
+/// `error` with its URL taken out
+///
+/// A reqwest error's text ends with the URL it was for, and some URLs carry a
+/// secret (a Telegram bot's token is in its path), so every HTTP error that
+/// may be logged or shown goes through here first
+#[must_use]
+pub fn without_url(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(without_url(error))
+    }
 }
 
 impl From<agent_core::knowledge::EmbedderError> for Error {

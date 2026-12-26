@@ -110,40 +110,6 @@ pub async fn process_telegram_message(
 
     let mut msg = telegram_to_incoming(&message, &content);
 
-    // Download media files and build attachments, within the processor's
-    // size caps and one budget for the message. Without a processor the
-    // files would go unused, so none are fetched
-    if !media_refs.is_empty()
-        && let Some(telegram) = &state.telegram
-        && let Some(processor) = &state.attachment_processor
-    {
-        let budget = processor.message_budget();
-        for media_ref in &media_refs {
-            let cap = processor.size_cap(&crate::channels::AttachmentKind::from_mime(
-                &media_ref.mime_type,
-            ));
-            match telegram
-                .download_file(&media_ref.file_id, cap, &budget)
-                .await
-            {
-                Ok((data, _file_path)) => {
-                    msg.attachments.push(Attachment::from_data(
-                        data,
-                        media_ref.mime_type.clone(),
-                        media_ref.filename.clone(),
-                    ));
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        file_id = %media_ref.file_id,
-                        error = %e,
-                        "failed to download Telegram media, keeping text annotation"
-                    );
-                }
-            }
-        }
-    }
-
     tracing::info!(
         chat_id = message.chat.id,
         from = %msg.sender_name,
@@ -224,6 +190,40 @@ pub async fn process_telegram_message(
                             .await;
                         return Ok(());
                     }
+                }
+            }
+        }
+    }
+
+    // Download media files and build attachments, only for a sender the
+    // policy lets in, through the account's own bot, within the processor's
+    // size caps and one budget for the message. Without a processor the
+    // files would go unused, so none are fetched
+    if !media_refs.is_empty()
+        && let Some(processor) = &state.attachment_processor
+    {
+        let budget = processor.message_budget();
+        for media_ref in &media_refs {
+            let cap = processor.size_cap(&crate::channels::AttachmentKind::from_mime(
+                &media_ref.mime_type,
+            ));
+            match telegram
+                .download_file(&media_ref.file_id, cap, &budget)
+                .await
+            {
+                Ok((data, _file_path)) => {
+                    msg.attachments.push(Attachment::from_data(
+                        data,
+                        media_ref.mime_type.clone(),
+                        media_ref.filename.clone(),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        file_id = %media_ref.file_id,
+                        error = %e,
+                        "failed to download Telegram media, keeping text annotation"
+                    );
                 }
             }
         }

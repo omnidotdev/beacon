@@ -1165,9 +1165,14 @@ mod tests {
 
     #[test]
     fn an_mp3_longer_than_the_limit_is_not_decoded() {
-        let mp3 = include_bytes!("../../tests/fixtures/three_seconds.mp3");
-        assert!(matches!(convert_mp3_to_wav(mp3, 1), Err(WavError::TooLong)));
-        let wav = convert_mp3_to_wav(mp3, 5).unwrap();
-        assert_eq!(&wav[..4], b"RIFF");
+        // Stereo is counted by its length, not its two channels' samples
+        for mp3 in [
+            &include_bytes!("../../tests/fixtures/three_seconds.mp3")[..],
+            &include_bytes!("../../tests/fixtures/three_seconds_stereo.mp3")[..],
+        ] {
+            assert!(matches!(convert_mp3_to_wav(mp3, 2), Err(WavError::TooLong)));
+            let wav = convert_mp3_to_wav(mp3, 4).unwrap();
+            assert_eq!(&wav[..4], b"RIFF");
+        }
     }
 }

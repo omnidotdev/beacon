@@ -34,6 +34,8 @@ const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 pub struct TelegramChannel {
     token: String,
     client: Client,
+    /// Timed client for fetching files, see [`crate::attachments::download`]
+    media_client: Client,
     message_tx: Option<mpsc::Sender<IncomingMessage>>,
     connected: bool,
     /// Rate limiter for streaming edit operations
@@ -47,6 +49,7 @@ impl TelegramChannel {
         Self {
             token,
             client: Client::new(),
+            media_client: crate::attachments::download::client(),
             message_tx: None,
             connected: false,
             rate_limiter: TelegramRateLimiter::new(Duration::from_millis(
@@ -64,6 +67,7 @@ impl TelegramChannel {
         let channel = Self {
             token,
             client: Client::new(),
+            media_client: crate::attachments::download::client(),
             message_tx: Some(tx),
             connected: false,
             rate_limiter: TelegramRateLimiter::new(Duration::from_millis(
