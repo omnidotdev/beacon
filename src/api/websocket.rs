@@ -15,7 +15,7 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use synapse_client::SynapseClient;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use std::fmt::Write as _;
 
@@ -218,6 +218,125 @@ async fn ws_upgrade(
 /// How long a client has to send its `auth` frame after connecting
 const AUTH_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long past its `exp` a token is still taken: the leeway the token check
+/// at connect allows (`jsonwebtoken`'s default), so a socket is usable for
+/// exactly as long as its token would still open one
+const TOKEN_LEEWAY_SECS: u64 = 60;
+
+/// How long a closing socket has to send its last frame
+const FINAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Copy for a socket whose account can no longer use it
+const SIGN_IN_MESSAGE: &str = "Authentication required. Please sign in.";
+
+/// Copy for a chat message sent after the socket's sign-in expired
+const SIGN_IN_EXPIRED_MESSAGE: &str = "Your sign-in expired. Please try again.";
+
+/// Tells the open chat sockets of a deleted account to close, whichever
+/// conversation each has open (the push registry keeps only one per user)
+#[derive(Clone)]
+pub struct AccountClosures(broadcast::Sender<String>);
+
+impl Default for AccountClosures {
+    fn default() -> Self {
+        Self(broadcast::channel(64).0)
+    }
+}
+
+impl AccountClosures {
+    /// Close every open chat socket signed in as Gatekeeper user `user_id`
+    pub fn close(&self, user_id: &str) {
+        // No socket listening is not an error
+        let _ = self.0.send(user_id.to_string());
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.0.subscribe()
+    }
+}
+
+/// Resolve once Gatekeeper user `user_id`'s account is closed. A socket that
+/// missed signals (lagged) asks the database whether its account was deleted
+async fn account_closed(
+    mut closures: broadcast::Receiver<String>,
+    user_id: Option<String>,
+    users: crate::db::UserRepo,
+) {
+    let Some(user_id) = user_id else {
+        return std::future::pending().await;
+    };
+    loop {
+        match closures.recv().await {
+            Ok(closed) if closed == user_id => return,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if users.is_deleted_identity(&user_id).await.unwrap_or(false) {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+/// Seconds since the Unix epoch
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// When a socket signed in with a token expiring at `exp` stops taking chat
+const fn sign_in_deadline(exp: u64) -> u64 {
+    exp.saturating_add(TOKEN_LEEWAY_SECS)
+}
+
+/// Whether a socket with `deadline` (none for one not signed in with a
+/// token) still takes chat messages at `now`
+const fn sign_in_current(deadline: Option<u64>, now: u64) -> bool {
+    match deadline {
+        Some(deadline) => now < deadline,
+        None => true,
+    }
+}
+
+/// Resolve when the socket's sign-in expires, never without one
+async fn sign_in_expired(deadline: Option<u64>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(unix_now()))).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether a frame's text is a chat message
+fn is_chat_frame(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<WsIncoming>(text),
+        Ok(WsIncoming::Chat { .. })
+    )
+}
+
+/// The `auth_required` error frame, which the app answers by signing in again
+fn auth_required(message: &str) -> WsOutgoing {
+    WsOutgoing::Error {
+        code: "auth_required".to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// Why a socket's incoming side stopped
+enum RecvEnd {
+    /// The client closed or the connection dropped
+    Closed,
+    /// The sign-in expired while the socket was idle: close it quietly, and
+    /// the app reconnects with a fresh token
+    Expired,
+    /// A chat message came after the sign-in expired: refuse it
+    ExpiredChat,
+}
+
 /// What the first frame on a new connection brought
 #[derive(Debug, PartialEq, Eq)]
 enum FirstFrame {
@@ -301,12 +420,15 @@ async fn handle_socket(
 
     tracing::info!(session_id = %session_id, "WebSocket connected");
 
-    // Validate JWT if provided (resolve Gatekeeper user ID)
+    // Validate JWT if provided (resolve Gatekeeper user ID), remembering
+    // when the token expires: the socket takes chat only until then
+    let mut sign_in_deadline_at = None;
     let gatekeeper_user_id = if let Some(ref jwt_cache) = state.jwt_cache {
         if let Some(ref token) = token {
             match jwt_cache.validate(token).await {
                 Ok(claims) => {
                     tracing::info!(user_id = %claims.sub, "authenticated via Gatekeeper JWT");
+                    sign_in_deadline_at = Some(sign_in_deadline(claims.exp));
                     Some(claims.sub)
                 }
                 Err(e) => {
@@ -331,14 +453,30 @@ async fn handle_socket(
             jwt_cache_configured = state.jwt_cache.is_some(),
             "cloud mode: rejecting unauthenticated WebSocket"
         );
-        let error = WsOutgoing::Error {
-            code: "auth_required".to_string(),
-            message: "Authentication required. Please sign in.".to_string(),
-        };
-        if let Ok(msg) = serde_json::to_string(&error) {
+        if let Ok(msg) = serde_json::to_string(&auth_required(SIGN_IN_MESSAGE)) {
             let _ = sender.send(Message::Text(msg.into())).await;
         }
         return;
+    }
+
+    // Listen for the account being closed before checking it was not, so a
+    // deletion landing in between still closes this socket
+    let closures = state.account_closures.subscribe();
+    if let Some(user_id) = &gatekeeper_user_id {
+        let deleted = state
+            .user_repo
+            .is_deleted_identity(user_id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "deleted account check failed, refusing");
+                true
+            });
+        if deleted {
+            if let Ok(msg) = serde_json::to_string(&auth_required(SIGN_IN_MESSAGE)) {
+                let _ = sender.send(Message::Text(msg.into())).await;
+            }
+            return;
+        }
     }
 
     // Connected means authenticated (when the gateway requires it)
@@ -426,13 +564,34 @@ async fn handle_socket(
     }
     let own_sender = tx.clone();
 
-    // Spawn task to forward messages from channel to WebSocket
+    // Spawn task to forward messages from channel to WebSocket. A closing
+    // socket hands it a last frame (if any): it sends what is queued, then
+    // that frame, then closes
+    let (final_tx, mut final_rx) = oneshot::channel::<Option<WsOutgoing>>();
     let mut send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&msg)
-                && sender.send(Message::Text(text.into())).await.is_err()
-            {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                last = &mut final_rx => {
+                    if let Ok(last) = last {
+                        while let Ok(msg) = rx.try_recv() {
+                            if send_frame(&mut sender, &msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        if let Some(last) = last {
+                            let _ = send_frame(&mut sender, &last).await;
+                        }
+                        let _ = sender.send(Message::Close(None)).await;
+                    }
+                    return;
+                }
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { return };
+                    if send_frame(&mut sender, &msg).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     });
@@ -445,6 +604,8 @@ async fn handle_socket(
     let session_id_clone = session_id.clone();
     let gk_user_clone = gatekeeper_user_id.clone();
     let mut recv_task = tokio::spawn(async move {
+        let expired = sign_in_expired(sign_in_deadline_at);
+        tokio::pin!(expired);
         // A first frame that was not `auth` is handled like any other
         if let Some(text) = pending_first
             && let Err(e) = handle_message(
@@ -459,9 +620,22 @@ async fn handle_socket(
         {
             let _ = tx.send(internal_error(&e)).await;
         }
-        while let Some(Ok(msg)) = receiver.next().await {
+        loop {
+            // A frame already waiting is read first, so a chat message sent
+            // after the sign-in expired is refused rather than dropped
+            let next = tokio::select! {
+                biased;
+                next = receiver.next() => next,
+                () = &mut expired => return RecvEnd::Expired,
+            };
+            let Some(Ok(msg)) = next else {
+                return RecvEnd::Closed;
+            };
             match msg {
                 Message::Text(text) => {
+                    if !sign_in_current(sign_in_deadline_at, unix_now()) && is_chat_frame(&text) {
+                        return RecvEnd::ExpiredChat;
+                    }
                     if let Err(e) = handle_message(
                         &text,
                         &state,
@@ -481,17 +655,53 @@ async fn handle_socket(
                 }
                 Message::Close(_) => {
                     tracing::info!(session_id = %session_id_clone, "WebSocket closed by client");
-                    break;
+                    return RecvEnd::Closed;
                 }
                 _ => {}
             }
         }
     });
 
-    // Wait for either task to complete
-    tokio::select! {
-        _ = &mut send_task => recv_task.abort(),
-        _ = &mut recv_task => send_task.abort(),
+    // Wait for either task to complete, or for the account to be closed
+    let account_closed = account_closed(
+        closures,
+        gatekeeper_user_id.clone(),
+        state_for_cleanup.user_repo.clone(),
+    );
+    tokio::pin!(account_closed);
+    let last_frame = tokio::select! {
+        _ = &mut send_task => {
+            recv_task.abort();
+            None
+        }
+        end = &mut recv_task => match end {
+            Ok(RecvEnd::Expired) => {
+                tracing::info!(session_id = %session_id, "sign-in expired, closing WebSocket");
+                Some(None)
+            }
+            Ok(RecvEnd::ExpiredChat) => {
+                tracing::info!(session_id = %session_id, "chat after sign-in expired, refusing");
+                Some(Some(auth_required(SIGN_IN_EXPIRED_MESSAGE)))
+            }
+            Ok(RecvEnd::Closed) | Err(_) => {
+                send_task.abort();
+                None
+            }
+        },
+        () = &mut account_closed => {
+            tracing::info!(session_id = %session_id, "account deleted, closing WebSocket");
+            recv_task.abort();
+            Some(Some(auth_required(SIGN_IN_MESSAGE)))
+        }
+    };
+    if let Some(last) = last_frame {
+        let _ = final_tx.send(last);
+        if tokio::time::timeout(FINAL_FRAME_TIMEOUT, &mut send_task)
+            .await
+            .is_err()
+        {
+            send_task.abort();
+        }
     }
 
     feedback.cancel_all();
@@ -686,12 +896,8 @@ async fn handle_chat_message(
 ) -> crate::Result<()> {
     let user_id = chat_user_id(state, gatekeeper_user_id, session_id);
 
-    // Ensure user exists (creates if not found)
-    let user = state
-        .user_repo
-        .find_or_create(&user_id)
-        .await
-        .map_err(|e| crate::Error::Database(e.to_string()))?;
+    // Ensure user exists (creates if not found, never for a deleted account)
+    let user = state.user_repo.find_or_create(&user_id).await?;
 
     tracing::info!(
         session_id = %session_id,
@@ -1168,12 +1374,27 @@ async fn handle_chat_message(
     Ok(())
 }
 
+/// Send one frame to the socket
+async fn send_frame(
+    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    frame: &WsOutgoing,
+) -> Result<(), axum::Error> {
+    match serde_json::to_string(frame) {
+        Ok(text) => sender.send(Message::Text(text.into())).await,
+        Err(_) => Ok(()),
+    }
+}
+
 /// User-facing copy for a message that could not be handled
 const INTERNAL_ERROR_MESSAGE: &str = "Something went wrong. Please try again.";
 
 /// The error frame for a message that could not be handled: the detail is
 /// logged here, and the client gets a plain message with no internals
 fn internal_error(error: &crate::Error) -> WsOutgoing {
+    // A deleted account's socket is being closed: it signs in again
+    if matches!(error, crate::Error::AccountDeleted) {
+        return auth_required(SIGN_IN_MESSAGE);
+    }
     tracing::error!(error = %error, "failed to handle WebSocket message");
     WsOutgoing::Error {
         code: "internal_error".to_string(),
@@ -1467,5 +1688,27 @@ mod first_frame_tests {
     fn keeps_any_other_first_frame_for_later() {
         let chat = r#"{"type":"chat","content":"hi"}"#.to_string();
         assert_eq!(classify_first_frame(chat.clone()), FirstFrame::Other(chat));
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::{TOKEN_LEEWAY_SECS, is_chat_frame, sign_in_current, sign_in_deadline};
+
+    #[test]
+    fn a_sign_in_lasts_as_long_as_its_token_would_open_a_socket() {
+        let deadline = sign_in_deadline(1_000);
+        assert_eq!(deadline, 1_000 + TOKEN_LEEWAY_SECS);
+        assert!(sign_in_current(Some(deadline), deadline - 1));
+        assert!(!sign_in_current(Some(deadline), deadline));
+        // A socket not signed in with a token never expires
+        assert!(sign_in_current(None, u64::MAX));
+    }
+
+    #[test]
+    fn only_chat_frames_are_refused_after_expiry() {
+        assert!(is_chat_frame(r#"{"type":"chat","content":"hi"}"#));
+        assert!(!is_chat_frame(r#"{"type":"ping"}"#));
+        assert!(!is_chat_frame("not json"));
     }
 }

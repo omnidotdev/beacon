@@ -135,6 +135,8 @@ pub struct ApiState {
     pub rate_limiter: Option<rate_limit::SharedLimiter>,
     /// Active WebSocket senders keyed by user ID, for proactive `ws_push` delivery
     pub ws_senders: Option<WsSenders>,
+    /// Tells every open chat socket of a deleted account to close
+    pub account_closures: websocket::AccountClosures,
     /// Aether billing state for entitlement checks and plan tier lookups
     pub billing_state: Option<crate::billing::BillingState>,
     /// Skills system configuration
@@ -772,6 +774,7 @@ impl ApiServerBuilder {
             allowed_hosts: self.allowed_hosts,
             rate_limiter,
             ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
+            account_closures: websocket::AccountClosures::default(),
             billing_state,
             skill_filter: self.skills_config.skill_filter.clone(),
             voice_enabled: self.voice_enabled,

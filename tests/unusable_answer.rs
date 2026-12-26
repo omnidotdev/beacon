@@ -173,6 +173,7 @@ fn build_state(
         allowed_hosts: Vec::new(),
         rate_limiter: None,
         ws_senders: None,
+        account_closures: beacon_gateway::api::websocket::AccountClosures::default(),
         billing_state,
         skill_filter: beacon_gateway::skills::SkillFilter::default(),
         voice_enabled: false,

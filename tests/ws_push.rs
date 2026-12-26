@@ -181,6 +181,7 @@ fn build_state(
         allowed_hosts: Vec::new(),
         rate_limiter: None,
         ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
+        account_closures: beacon_gateway::api::websocket::AccountClosures::default(),
         billing_state: None,
         skill_filter: beacon_gateway::skills::SkillFilter::default(),
         voice_enabled: false,
@@ -755,4 +756,64 @@ async fn with_no_chat_open_a_result_keeps_its_scheduled_session() {
     gateway.run_scheduled("user-1").await;
 
     assert_eq!(scheduled_turn(&db).await, turn_in("ws_push", "user-1"));
+}
+
+#[tokio::test]
+async fn a_check_in_never_creates_its_user() {
+    let db = setup_test_db().await;
+    let gateway = gateway(db.clone()).await;
+    let callback: beacon_gateway::api::webhooks::vortex::VortexCallback =
+        serde_json::from_value(serde_json::json!({
+            "schedule_id": "s1",
+            "action": "check_in",
+            "fired_at": "2026-12-26T00:00:00Z",
+            "payload": { "user_id": "gone-user", "channel": "telegram", "channel_id": "1" }
+        }))
+        .unwrap();
+
+    beacon_gateway::api::webhooks::vortex::handle_check_in(&gateway.state, &callback)
+        .await
+        .expect("an unknown user's check-in is skipped, not failed");
+
+    assert!(
+        gateway
+            .state
+            .user_repo
+            .find("gone-user")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(gateway.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_deleted_account_gets_no_scheduled_run() {
+    let db = setup_test_db().await;
+    let gateway = gateway(db.clone()).await;
+    gateway
+        .state
+        .user_repo
+        .find_or_create("user-1")
+        .await
+        .unwrap();
+    gateway
+        .state
+        .user_repo
+        .delete_account("user-1")
+        .await
+        .unwrap();
+
+    gateway.run_scheduled("user-1").await;
+
+    assert!(
+        gateway
+            .state
+            .user_repo
+            .find("user-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(gateway.requests().is_empty());
 }

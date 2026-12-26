@@ -4,8 +4,9 @@
 //! `{ "eventType": ..., "userId": ... }` and signed `x-idp-signature`
 //! (hex HMAC-SHA256 of the raw body under `IDP_WEBHOOK_SECRET`)
 //!
-//! `user.deleted` deletes everything the gateway keeps for the account. Other
-//! events are acknowledged and ignored
+//! `user.deleted` deletes everything the gateway keeps for the account,
+//! records it as deleted so no later token creates it again, and closes its
+//! open chat sockets. Other events are acknowledged and ignored
 
 use std::sync::Arc;
 
@@ -18,7 +19,6 @@ use axum::{
 use serde::Deserialize;
 
 use crate::api::ApiState;
-use crate::db::UserRepo;
 
 /// Env var holding the signing secret Vortex uses for this subscription
 pub const SECRET_VAR: &str = "IDP_WEBHOOK_SECRET";
@@ -67,6 +67,23 @@ fn verify(
     }
 }
 
+/// End a deleted account on this gateway
+///
+/// Closes its open chat sockets, deletes everything kept for it and records
+/// it as deleted, then closes any socket that opened meanwhile. Sockets are
+/// closed first so no turn in flight writes for the account while it is
+/// deleted
+///
+/// # Errors
+///
+/// Returns error if the deletion fails; the sockets are closed regardless
+pub async fn end_account(state: &ApiState, user_id: &str) -> crate::Result<()> {
+    state.account_closures.close(user_id);
+    let deleted = state.user_repo.delete_account(user_id).await;
+    state.account_closures.close(user_id);
+    deleted
+}
+
 /// Handle an identity event. A failure is answered with an error so Vortex
 /// retries; deletion is idempotent, so a retry or duplicate is harmless
 pub async fn handle_idp_event(
@@ -88,7 +105,7 @@ pub async fn handle_idp_event(
         }
     };
 
-    match UserRepo::new(state.db.clone()).delete(&user_id).await {
+    match end_account(&state, &user_id).await {
         Ok(()) => {
             tracing::info!(user_id = %user_id, "deleted a deleted account's data");
             (

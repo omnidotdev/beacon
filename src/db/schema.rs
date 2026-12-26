@@ -13,7 +13,7 @@ use super::{Backend, DbPool};
 use crate::Result;
 
 /// Current schema version
-pub const SCHEMA_VERSION: i32 = 24;
+pub const SCHEMA_VERSION: i32 = 25;
 
 /// Bring the database schema up to [`SCHEMA_VERSION`]
 ///
@@ -105,6 +105,9 @@ async fn init_sqlite(conn: &mut AnyConnection) -> Result<()> {
     }
     if version < 24 {
         migrate_v24(conn).await?;
+    }
+    if version < 25 {
+        migrate_v25(conn).await?;
     }
 
     Ok(())
@@ -838,6 +841,28 @@ async fn migrate_v24(conn: &mut AnyConnection) -> Result<()> {
     Ok(())
 }
 
+/// Migration v25: deleted Gatekeeper accounts
+async fn migrate_v25(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        -- Gatekeeper accounts that were deleted, by the SHA-256 of their id
+        -- and nothing else, so a token still valid after the deletion never
+        -- creates the user again
+        CREATE TABLE IF NOT EXISTS deleted_identities (
+            identity_hash TEXT PRIMARY KEY,
+            deleted_at TEXT NOT NULL
+        );
+
+        PRAGMA user_version = 25;
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    tracing::info!("migrated to schema v25 (deleted accounts)");
+    Ok(())
+}
+
 /// Postgres versions are tracked in a table rather than a pragma
 async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     sqlx::raw_sql(
@@ -864,6 +889,9 @@ async fn init_postgres(conn: &mut AnyConnection) -> Result<()> {
     }
     if version < 24 {
         postgres_migrate_v24(conn).await?;
+    }
+    if version < 25 {
+        postgres_migrate_v25(conn).await?;
     }
 
     Ok(())
@@ -937,6 +965,29 @@ async fn postgres_migrate_v24(conn: &mut AnyConnection) -> Result<()> {
     tracing::info!(
         "migrated postgres schema to v24 (memory sync cursors, push marks and account deletes)"
     );
+    Ok(())
+}
+
+/// Postgres v25, the same table as `SQLite` [`migrate_v25`]
+async fn postgres_migrate_v25(conn: &mut AnyConnection) -> Result<()> {
+    sqlx::raw_sql(
+        r"
+        CREATE TABLE IF NOT EXISTS deleted_identities (
+            identity_hash TEXT PRIMARY KEY,
+            deleted_at TEXT NOT NULL
+        );
+        ",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
+        .bind(25_i64)
+        .bind(super::now())
+        .execute(&mut *conn)
+        .await?;
+
+    tracing::info!("migrated postgres schema to v25 (deleted accounts)");
     Ok(())
 }
 
