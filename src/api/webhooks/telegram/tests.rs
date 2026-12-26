@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use tokio::sync::{Mutex, RwLock};
 
-use super::pressed_message;
+use super::handle_update_for_account;
 use super::process::process_telegram_message;
-use super::types::{TelegramCallbackQuery, TelegramMessage};
+use super::types::{TelegramMessage, TelegramUpdate};
 use crate::channels::TelegramChannel;
 use crate::security::{DmPolicy, PairingManager};
 use crate::{Canvas, DbPool, ToolPolicy, ToolPolicyConfig};
+
+/// The secret Telegram sends with every delivery
+const WEBHOOK_SECRET: &str = "test-webhook-secret";
 
 /// The bot that posts buttons, and two people
 const BOT_ID: i64 = 999;
@@ -23,17 +26,29 @@ const UNPAIRED: i64 = 43;
 
 /// A fake answering every request with `body`, counting them
 async fn counting(body: serde_json::Value) -> (String, Arc<AtomicUsize>) {
+    let (url, calls, _) = recording(body).await;
+    (url, calls)
+}
+
+/// A fake answering every request with `body`, counting them and keeping
+/// the paths asked for
+async fn recording(
+    body: serde_json::Value,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let calls = Arc::new(AtomicUsize::new(0));
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
     let counter = Arc::clone(&calls);
-    let app = Router::new().fallback(move || {
+    let seen = Arc::clone(&paths);
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
         counter.fetch_add(1, Ordering::SeqCst);
+        seen.lock().unwrap().push(uri.path().to_string());
         let body = body.clone();
         async move { axum::Json(body) }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), calls)
+    (format!("http://{addr}"), calls, paths)
 }
 
 /// A gateway whose model calls go to `synapse_url` and whose bot talks to
@@ -120,7 +135,11 @@ fn state(
         telegram_dedup: Arc::new(std::sync::Mutex::new(
             crate::channels::UpdateDedup::default(),
         )),
-        telegram_config: None,
+        telegram_config: Some({
+            let mut config = crate::config::TelegramConfig::new("123:test-token".to_string());
+            config.webhook_secret = Some(WEBHOOK_SECRET.to_string());
+            config
+        }),
         telegram_group_repo,
         cron_tools: None,
         session_compactor: None,
@@ -148,16 +167,67 @@ fn message(from: i64, is_bot: bool, chat_type: &str, text: &str) -> TelegramMess
     .unwrap()
 }
 
-/// `presser` pressing a button the bot posted in a group
-fn press(presser: i64) -> TelegramMessage {
-    let callback: TelegramCallbackQuery = serde_json::from_value(serde_json::json!({
-        "id": "cb-1",
-        "from": { "id": presser, "is_bot": false, "first_name": "Presser" },
-        "message": serde_json::to_value(message(BOT_ID, true, "supergroup", "Pick one")).unwrap(),
-        "data": "option-a"
+/// The update Telegram delivers when `presser` presses a button the bot
+/// posted in a group
+fn press(presser: i64) -> TelegramUpdate {
+    serde_json::from_value(serde_json::json!({
+        "update_id": 1,
+        "callback_query": {
+            "id": "cb-1",
+            "from": { "id": presser, "is_bot": false, "first_name": "Presser" },
+            "message": serde_json::to_value(message(BOT_ID, true, "supergroup", "Pick one")).unwrap(),
+            "data": "option-a"
+        }
     }))
-    .unwrap();
-    pressed_message(callback.message.unwrap(), callback.from)
+    .unwrap()
+}
+
+/// Deliver a button press the way Telegram does, and wait for the turn it
+/// starts to reach the model, or when `stop_at_prompt`, to be stopped with a
+/// pairing prompt first. Returns the model calls made and the Bot API
+/// methods called
+async fn press_outcome(
+    pairing: PairingManager,
+    presser: i64,
+    stop_at_prompt: bool,
+) -> (usize, Vec<String>) {
+    let db = crate::db::init_memory().await.unwrap();
+    let (synapse_url, synapse_calls) = counting(serde_json::json!({})).await;
+    let (telegram_url, _, telegram_paths) =
+        recording(serde_json::json!({ "ok": true, "result": true })).await;
+    let state = state(db, &synapse_url, &telegram_url, pairing);
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-telegram-bot-api-secret-token",
+        WEBHOOK_SECRET.parse().unwrap(),
+    );
+    let (status, _) = handle_update_for_account(state, headers, press(presser), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    // The turn runs in the background. A turn that gets through calls the
+    // model before it sends anything, so the first of the two decides
+    let prompted = || {
+        telegram_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.ends_with("/sendMessage"))
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while synapse_calls.load(Ordering::SeqCst) == 0
+        && !(stop_at_prompt && prompted())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let methods = telegram_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|path| path.rsplit('/').next().map(str::to_string))
+        .collect();
+    (synapse_calls.load(Ordering::SeqCst), methods)
 }
 
 /// Run one message through the handler and count the model calls it made
@@ -223,10 +293,17 @@ async fn a_paired_sender_reaches_the_model() {
 
 #[tokio::test]
 async fn a_button_press_is_checked_against_the_person_who_pressed_it() {
-    // The bot itself is paired, so checking it would let anyone in
-    let calls = model_calls(pairing_with(&[BOT_ID]).await, press(UNPAIRED), "option-a").await;
-    assert_eq!(calls, 0);
+    // The bot itself is paired, so checking it would let anyone in. The
+    // stranger who pressed is sent a pairing prompt, and nothing more
+    let (model, methods) = press_outcome(pairing_with(&[BOT_ID]).await, UNPAIRED, true).await;
+    assert_eq!(model, 0, "{methods:?}");
+    assert!(
+        methods.iter().any(|m| m == "sendMessage"),
+        "the pairing prompt was never sent: {methods:?}"
+    );
 
-    let calls = model_calls(pairing_with(&[PAIRED]).await, press(PAIRED), "option-a").await;
-    assert!(calls > 0);
+    // A turn that got through may answer soon after the model, so only the
+    // model call is checked
+    let (model, methods) = press_outcome(pairing_with(&[PAIRED]).await, PAIRED, false).await;
+    assert!(model > 0, "{methods:?}");
 }

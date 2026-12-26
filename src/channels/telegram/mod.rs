@@ -61,10 +61,10 @@ impl TelegramChannel {
         }
     }
 
-    /// Use the Bot API at `origin` (a self-hosted Bot API server, or a test
-    /// double) in place of Telegram's
+    /// Use the Bot API at `origin` in place of Telegram's, for tests only
+    #[cfg(test)]
     #[must_use]
-    pub fn with_api_origin(mut self, origin: impl Into<String>) -> Self {
+    pub(crate) fn with_api_origin(mut self, origin: impl Into<String>) -> Self {
         self.api_origin = origin.into().trim_end_matches('/').to_string();
         self
     }
