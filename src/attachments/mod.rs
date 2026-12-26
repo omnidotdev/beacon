@@ -2,6 +2,7 @@
 //!
 //! Processes images, audio, and other attachments to augment message context
 
+mod animated;
 pub mod chat;
 mod pdf;
 pub mod screening;
@@ -13,16 +14,20 @@ use std::sync::Arc;
 use synapse_client::SynapseClient;
 
 use crate::Result;
-use crate::channels::{Attachment, AttachmentKind};
+use crate::channels::{Attachment, AttachmentKind, Channel, IncomingMessage, OutgoingMessage};
 
 pub use screening::{ImageScreening, SeeLessClient};
 pub use vision::VisionClient;
 
-/// What the turn reads in place of an image that was refused. It never says
-/// which check failed, so the filter cannot be probed
-pub const REFUSED_IMAGE_NOTE: &str = "[An image was attached but could not be processed]";
+/// What the turn reads in place of an image that was refused
+///
+/// The sender has had [`REFUSED_REPLY`] already, so the assistant need not
+/// repeat it. Neither says which check failed, so the filter cannot be probed
+pub const REFUSED_IMAGE_NOTE: &str =
+    "[An attached image was left out; the sender has already been told]";
 /// What the turn reads in place of a video with a refused keyframe
-pub const REFUSED_VIDEO_NOTE: &str = "[A video was attached but could not be processed]";
+pub const REFUSED_VIDEO_NOTE: &str =
+    "[An attached video was left out; the sender has already been told]";
 /// What the sender is told, straight away, when something they attached was
 /// refused
 pub const REFUSED_REPLY: &str =
@@ -35,6 +40,8 @@ pub struct ProcessedAttachments {
     pub text: String,
     /// Whether an image or video was refused by screening and left out
     pub refused: bool,
+    /// Whether every attachment was refused, so the turn has none of them
+    pub only_refused: bool,
 }
 
 /// One attachment as the turn reads it
@@ -166,18 +173,59 @@ impl AttachmentProcessor {
         };
 
         let mut parts = Vec::new();
-        let mut refused = false;
+        let mut refused = 0;
 
         for attachment in attachments {
             let processed = self.process_single(attachment, turn).await;
-            refused |= processed.refused;
+            refused += usize::from(processed.refused);
             parts.push(processed.text);
         }
 
         Ok(ProcessedAttachments {
             text: parts.join("\n"),
-            refused,
+            refused: refused > 0,
+            only_refused: refused == attachments.len(),
         })
+    }
+
+    /// Process a channel message's attachments for its turn, telling the
+    /// sender straight away through `channel` when screening left any out
+    ///
+    /// Returns the attachments' text for the turn, or `None` when the turn
+    /// should not run: the message had no text of its own (`has_text`) and
+    /// every attachment was left out, so there is nothing to answer
+    pub async fn channel_turn<C: Channel + ?Sized>(
+        &self,
+        channel: &C,
+        msg: &IncomingMessage,
+        has_text: bool,
+        gateway: Option<&Arc<SynapseClient>>,
+    ) -> Option<String> {
+        if msg.attachments.is_empty() {
+            return Some(String::new());
+        }
+
+        let processed = self
+            .process_attachments(&msg.attachments, gateway)
+            .await
+            .unwrap_or_default();
+
+        if processed.refused {
+            let mut notice = OutgoingMessage::reply(
+                msg.channel_id.clone(),
+                REFUSED_REPLY.to_string(),
+                msg.id.clone(),
+            );
+            notice.thread_id.clone_from(&msg.thread_id);
+            if let Err(e) = channel.send(notice).await {
+                tracing::warn!(error = %e, "refused attachment notice send error");
+            }
+            if processed.only_refused && !has_text {
+                return None;
+            }
+        }
+
+        Some(processed.text)
     }
 
     /// Process a single attachment
@@ -217,11 +265,14 @@ impl AttachmentProcessor {
             }
         };
 
-        // Screen before any model sees it
-        if !self
-            .screening
-            .allows(&image_data, &attachment.mime_type)
-            .await
+        // Screen before any model sees it. See Less checks only an image's
+        // first frame, so an animated one would show the model frames it
+        // never checked: those are refused
+        if animated::is_animated(&image_data)
+            || !self
+                .screening
+                .allows(&image_data, &attachment.mime_type)
+                .await
         {
             return Processed::refused(REFUSED_IMAGE_NOTE);
         }
@@ -344,18 +395,17 @@ impl AttachmentProcessor {
         self.describe_keyframes(filename, &frames, vision).await
     }
 
-    /// Screen every keyframe, then describe them. One refused keyframe keeps
-    /// the whole video from the model
+    /// Screen every keyframe (at once, within one deadline), then describe
+    /// them. One refused keyframe keeps the whole video from the model
     async fn describe_keyframes(
         &self,
         filename: &str,
         frames: &[Vec<u8>],
         vision: &VisionClient,
     ) -> Processed {
-        for frame_data in frames {
-            if !self.screening.allows(frame_data, "image/jpeg").await {
-                return Processed::refused(REFUSED_VIDEO_NOTE);
-            }
+        let frame_bytes: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        if !self.screening.allows_all(&frame_bytes, "image/jpeg").await {
+            return Processed::refused(REFUSED_VIDEO_NOTE);
         }
 
         // Analyze each keyframe with vision
@@ -588,7 +638,7 @@ mod tests {
         let vision = VisionClient::from_synapse(Arc::new(SynapseClient::new(&url).unwrap()));
         let processor =
             AttachmentProcessor::new("vision".into(), "stt".into()).with_image_screening(
-                ImageScreening::new(Some(SeeLessClient::new(&url, "key".into())), true),
+                ImageScreening::new(Some(SeeLessClient::new(&url, Some("key".into()))), true),
             );
         let frames = vec![vec![0xff, 0xd8, 0xff], vec![0xff, 0xd8, 0xff]];
 

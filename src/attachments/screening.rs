@@ -6,6 +6,9 @@
 //! a model. The client mirrors `@omnidotdev/providers/attachments` and FAILS
 //! CLOSED: only an explicit `allow` approves; a `block`, a `review`, an
 //! unknown verdict, an error status, or an outage all refuse
+//!
+//! A self-hosted See Less may run with its key check off, so the key is
+//! optional there; a cloud gateway refuses every image without one
 
 use std::time::Duration;
 
@@ -16,6 +19,10 @@ use serde::Deserialize;
 pub const URL_VAR: &str = "SEE_LESS_URL";
 /// Env var holding the gateway's See Less client key (`x-api-key`)
 pub const API_KEY_VAR: &str = "SEE_LESS_API_KEY";
+
+/// Longest one attachment's screening may take, its retries and every
+/// keyframe together, so an outage cannot hold a channel's messages for long
+const SCREENING_DEADLINE: Duration = Duration::from_secs(25);
 
 /// Generous per-attempt timeout: See Less carries a CLIP model and can cold
 /// start after an idle window, so a short timeout would fail closed on a good
@@ -84,25 +91,27 @@ struct SeeLessCategory {
 /// Client for See Less's image moderation endpoint
 pub struct SeeLessClient {
     endpoint: String,
-    api_key: SecretString,
+    /// Sent as `x-api-key`; none for a See Less running with its key check off
+    api_key: Option<SecretString>,
     http: reqwest::Client,
     timeout: Duration,
 }
 
 impl SeeLessClient {
-    /// Create a client for the See Less instance at `url`
+    /// Create a client for the See Less instance at `url`, sending `api_key`
+    /// when given
     #[must_use]
-    pub fn new(url: &str, api_key: String) -> Self {
+    pub fn new(url: &str, api_key: Option<String>) -> Self {
         Self {
             endpoint: format!("{}/v1/moderate/image", url.trim_end_matches('/')),
-            api_key: SecretString::from(api_key),
+            api_key: api_key.map(SecretString::from),
             http: reqwest::Client::new(),
             timeout: ATTEMPT_TIMEOUT,
         }
     }
 
-    /// The client `SEE_LESS_URL` and `SEE_LESS_API_KEY` describe, when both
-    /// are set
+    /// The client `SEE_LESS_URL` (and `SEE_LESS_API_KEY`, when set)
+    /// describe, when the URL is set
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let read = |name: &str| {
@@ -111,7 +120,13 @@ impl SeeLessClient {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         };
-        Some(Self::new(&read(URL_VAR)?, read(API_KEY_VAR)?))
+        Some(Self::new(&read(URL_VAR)?, read(API_KEY_VAR)))
+    }
+
+    /// Whether this client sends a key
+    #[must_use]
+    pub const fn is_keyed(&self) -> bool {
+        self.api_key.is_some()
     }
 
     /// Use a different per-attempt timeout
@@ -133,14 +148,11 @@ impl SeeLessClient {
             // See Less reads the multipart field named `file`
             let form = reqwest::multipart::Form::new().part("file", part);
 
-            let response = self
-                .http
-                .post(&self.endpoint)
-                .header("x-api-key", self.api_key.expose_secret())
-                .multipart(form)
-                .timeout(self.timeout)
-                .send()
-                .await;
+            let mut request = self.http.post(&self.endpoint);
+            if let Some(key) = &self.api_key {
+                request = request.header("x-api-key", key.expose_secret());
+            }
+            let response = request.multipart(form).timeout(self.timeout).send().await;
 
             let response = match response {
                 Ok(response) => response,
@@ -206,67 +218,115 @@ impl SeeLessClient {
 pub struct ImageScreening {
     client: Option<SeeLessClient>,
     cloud_mode: bool,
+    deadline: Duration,
 }
 
 impl Default for ImageScreening {
     /// Refuse every image: nothing reaches a model unscreened unless a
     /// self-hosted gateway opts out by having no See Less configured
     fn default() -> Self {
-        Self {
-            client: None,
-            cloud_mode: true,
-        }
+        Self::new(None, true)
     }
 }
 
 impl ImageScreening {
     /// Screen with `client`. Without one, cloud mode refuses every image
-    /// (fail closed) and a self-hosted gateway takes them unscreened
+    /// (fail closed) and a self-hosted gateway takes them unscreened. Cloud
+    /// mode also refuses every image when `client` sends no key
     #[must_use]
     pub const fn new(client: Option<SeeLessClient>, cloud_mode: bool) -> Self {
-        Self { client, cloud_mode }
+        Self {
+            client,
+            cloud_mode,
+            deadline: SCREENING_DEADLINE,
+        }
+    }
+
+    /// Use a different deadline for one attachment's screening
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Screening as `SEE_LESS_URL` and `SEE_LESS_API_KEY` configure it,
-    /// logging at boot when they are not set
+    /// logging at boot what is missing
     #[must_use]
     pub fn from_env(cloud_mode: bool) -> Self {
-        let client = SeeLessClient::from_env();
-        if client.is_none() {
-            if cloud_mode {
-                tracing::error!(
-                    "{URL_VAR}/{API_KEY_VAR} not set in cloud mode; refusing channel images"
-                );
-            } else {
+        let screening = Self::new(SeeLessClient::from_env(), cloud_mode);
+        match (&screening.client, cloud_mode) {
+            (None, true) => {
+                tracing::error!("{URL_VAR} not set in cloud mode; refusing channel images");
+            }
+            (None, false) => {
                 tracing::warn!("{URL_VAR} not set, channel image screening disabled");
             }
+            (Some(client), true) if !client.is_keyed() => {
+                tracing::error!("{API_KEY_VAR} not set in cloud mode; refusing channel images");
+            }
+            (Some(client), false) if !client.is_keyed() => {
+                tracing::info!("{API_KEY_VAR} not set, screening channel images without a key");
+            }
+            (Some(_), _) => {}
         }
-        Self::new(client, cloud_mode)
+        screening
+    }
+
+    /// The decision when screening cannot run: `Some(true)` to pass images
+    /// unscreened, `Some(false)` to refuse them, `None` to screen
+    fn unscreened(&self) -> Option<bool> {
+        match &self.client {
+            None if self.cloud_mode => {
+                tracing::error!("{URL_VAR} not set in cloud mode; refusing a channel image");
+                Some(false)
+            }
+            None => Some(true),
+            Some(client) if self.cloud_mode && !client.is_keyed() => {
+                tracing::error!("{API_KEY_VAR} not set in cloud mode; refusing a channel image");
+                Some(false)
+            }
+            Some(_) => None,
+        }
     }
 
     /// Whether this image may be sent to a model. Logs the verdict,
     /// categories and case id of a refusal, never the image
     pub async fn allows(&self, bytes: &[u8], mime_type: &str) -> bool {
+        self.allows_all(&[bytes], mime_type).await
+    }
+
+    /// Whether every one of these images (a video's keyframes) may be sent
+    /// to a model, screened at once and within one deadline
+    pub async fn allows_all(&self, images: &[&[u8]], mime_type: &str) -> bool {
+        if let Some(decision) = self.unscreened() {
+            return decision;
+        }
         let Some(client) = &self.client else {
-            if self.cloud_mode {
-                tracing::error!(
-                    "{URL_VAR}/{API_KEY_VAR} not set in cloud mode; refusing a channel image"
-                );
-                return false;
-            }
-            return true;
+            return false;
         };
 
-        let result = client.check_image(bytes, mime_type).await;
-        if !result.approved() {
-            tracing::warn!(
-                verdict = result.verdict.as_str(),
-                categories = %result.categories.join(","),
-                case_id = result.case_id.as_deref().unwrap_or_default(),
-                "channel image refused"
-            );
+        let checks = futures::future::join_all(
+            images
+                .iter()
+                .map(|bytes| client.check_image(bytes, mime_type)),
+        );
+        let Ok(results) = tokio::time::timeout(self.deadline, checks).await else {
+            tracing::warn!(verdict = "unavailable", "channel image screening timed out");
+            return false;
+        };
+
+        match results.into_iter().find(|result| !result.approved()) {
+            None => true,
+            Some(result) => {
+                tracing::warn!(
+                    verdict = result.verdict.as_str(),
+                    categories = %result.categories.join(","),
+                    case_id = result.case_id.as_deref().unwrap_or_default(),
+                    "channel image refused"
+                );
+                false
+            }
         }
-        result.approved()
     }
 }
 
@@ -289,6 +349,16 @@ mod tests {
     async fn fake_see_less(
         answers: Vec<(StatusCode, serde_json::Value)>,
     ) -> (String, Arc<AtomicUsize>) {
+        fake_see_less_with(Some("test-key"), Duration::ZERO, answers).await
+    }
+
+    /// A fake See Less that takes only `key` (or no key at all when `None`)
+    /// and waits `delay` before each answer
+    async fn fake_see_less_with(
+        key: Option<&'static str>,
+        delay: Duration,
+        answers: Vec<(StatusCode, serde_json::Value)>,
+    ) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&hits);
         let answers = Arc::new(answers);
@@ -298,8 +368,8 @@ mod tests {
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 let answers = Arc::clone(&answers);
                 async move {
-                    let keyed =
-                        headers.get("x-api-key").and_then(|v| v.to_str().ok()) == Some("test-key");
+                    tokio::time::sleep(delay).await;
+                    let keyed = headers.get("x-api-key").and_then(|v| v.to_str().ok()) == key;
                     let has_file = String::from_utf8_lossy(&body).contains("name=\"file\"");
                     if !keyed || !has_file {
                         return StatusCode::UNAUTHORIZED.into_response();
@@ -328,7 +398,7 @@ mod tests {
 
     async fn check(answers: Vec<(StatusCode, serde_json::Value)>) -> (ScreeningResult, usize) {
         let (url, hits) = fake_see_less(answers).await;
-        let result = SeeLessClient::new(&url, "test-key".into())
+        let result = SeeLessClient::new(&url, Some("test-key".into()))
             .check_image(PNG, "image/png")
             .await;
         (result, hits.load(Ordering::SeqCst))
@@ -388,7 +458,7 @@ mod tests {
 
         // A wrong key is a client error too
         let (url, hits) = fake_see_less(vec![ok("allow")]).await;
-        let result = SeeLessClient::new(&url, "wrong-key".into())
+        let result = SeeLessClient::new(&url, Some("wrong-key".into()))
             .check_image(PNG, "image/png")
             .await;
         assert!(!result.approved());
@@ -400,7 +470,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let result = SeeLessClient::new(&format!("http://{addr}"), "test-key".into())
+        let result = SeeLessClient::new(&format!("http://{addr}"), Some("test-key".into()))
             .with_timeout(Duration::from_secs(2))
             .check_image(PNG, "image/png")
             .await;
@@ -425,13 +495,77 @@ mod tests {
     #[tokio::test]
     async fn a_configured_see_less_decides_whatever_the_mode() {
         let (url, _) = fake_see_less(vec![ok("block")]).await;
-        let screening =
-            ImageScreening::new(Some(SeeLessClient::new(&url, "test-key".into())), false);
+        let screening = ImageScreening::new(
+            Some(SeeLessClient::new(&url, Some("test-key".into()))),
+            false,
+        );
         assert!(!screening.allows(PNG, "image/png").await);
 
         let (url, _) = fake_see_less(vec![ok("allow")]).await;
-        let screening =
-            ImageScreening::new(Some(SeeLessClient::new(&url, "test-key".into())), true);
+        let screening = ImageScreening::new(
+            Some(SeeLessClient::new(&url, Some("test-key".into()))),
+            true,
+        );
         assert!(screening.allows(PNG, "image/png").await);
+    }
+
+    #[tokio::test]
+    async fn a_keyless_see_less_is_asked_without_a_key() {
+        let (url, hits) = fake_see_less_with(None, Duration::ZERO, vec![ok("allow")]).await;
+        let client = SeeLessClient::new(&url, None);
+        assert!(!client.is_keyed());
+        assert!(client.check_image(PNG, "image/png").await.approved());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A self-hosted gateway screens with it
+        let (url, _) = fake_see_less_with(None, Duration::ZERO, vec![ok("block")]).await;
+        let screening = ImageScreening::new(Some(SeeLessClient::new(&url, None)), false);
+        assert!(!screening.allows(PNG, "image/png").await);
+
+        // A cloud gateway refuses every image without a key, asking nothing
+        let (url, hits) = fake_see_less_with(None, Duration::ZERO, vec![ok("allow")]).await;
+        let screening = ImageScreening::new(Some(SeeLessClient::new(&url, None)), true);
+        assert!(!screening.allows(PNG, "image/png").await);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn keyframes_are_screened_at_once_within_one_deadline() {
+        // Three frames of 400ms each fit a 1s deadline only screened at once
+        let (url, hits) = fake_see_less_with(
+            Some("test-key"),
+            Duration::from_millis(400),
+            vec![ok("allow")],
+        )
+        .await;
+        let screening = ImageScreening::new(
+            Some(SeeLessClient::new(&url, Some("test-key".into()))),
+            true,
+        )
+        .with_deadline(Duration::from_secs(1));
+        assert!(screening.allows_all(&[PNG, PNG, PNG], "image/jpeg").await);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // One refused frame refuses them all
+        let (url, _) = fake_see_less(vec![ok("allow"), ok("block"), ok("allow")]).await;
+        let screening = ImageScreening::new(
+            Some(SeeLessClient::new(&url, Some("test-key".into()))),
+            true,
+        );
+        assert!(!screening.allows_all(&[PNG, PNG, PNG], "image/jpeg").await);
+    }
+
+    #[tokio::test]
+    async fn a_slow_see_less_refuses_at_the_deadline() {
+        let (url, _) =
+            fake_see_less_with(Some("test-key"), Duration::from_secs(5), vec![ok("allow")]).await;
+        let screening = ImageScreening::new(
+            Some(SeeLessClient::new(&url, Some("test-key".into()))),
+            false,
+        )
+        .with_deadline(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        assert!(!screening.allows(PNG, "image/png").await);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

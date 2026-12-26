@@ -2605,28 +2605,25 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         let content_with_attachments = if msg.attachments.is_empty() {
             msg.content.clone()
         } else {
-            // Process attachments (images via vision, audio via STT)
-            let processed = attachment_processor
-                .process_attachments(&msg.attachments, attachment_processor.operator_gateway())
+            // Process attachments (images via vision, audio via STT). The
+            // sender is told straight away when screening left any out, and a
+            // message left with nothing to answer runs no turn
+            let Some(attachment_text) = attachment_processor
+                .channel_turn(
+                    &channel,
+                    &msg,
+                    !msg.content.trim().is_empty(),
+                    attachment_processor.operator_gateway(),
+                )
                 .await
-                .unwrap_or_default();
+            else {
+                continue;
+            };
 
-            // Tell the sender straight away when screening left something out
-            if processed.refused {
-                let notice = OutgoingMessage::reply(
-                    msg.channel_id.clone(),
-                    crate::attachments::REFUSED_REPLY.to_string(),
-                    msg.id.clone(),
-                );
-                if let Err(e) = channel.send(notice).await {
-                    tracing::warn!(error = %e, "refused attachment notice send error");
-                }
-            }
-
-            if processed.text.is_empty() {
+            if attachment_text.is_empty() {
                 msg.content.clone()
             } else {
-                format!("{}\n\n{}", msg.content, processed.text)
+                format!("{}\n\n{attachment_text}", msg.content)
             }
         };
 

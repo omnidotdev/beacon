@@ -4,13 +4,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use beacon_gateway::attachments::{
-    AttachmentProcessor, ImageScreening, REFUSED_IMAGE_NOTE, SeeLessClient,
+    AttachmentProcessor, ImageScreening, REFUSED_IMAGE_NOTE, REFUSED_REPLY, SeeLessClient,
 };
-use beacon_gateway::channels::{Attachment, AttachmentKind};
+use beacon_gateway::channels::{
+    Attachment, AttachmentKind, Channel, IncomingMessage, OutgoingMessage,
+};
 use synapse_client::SynapseClient;
 
 fn image() -> Attachment {
@@ -118,7 +121,7 @@ fn processor(screening: ImageScreening) -> AttachmentProcessor {
 }
 
 fn see_less(url: &str) -> SeeLessClient {
-    SeeLessClient::new(url, "see-less-key".into())
+    SeeLessClient::new(url, Some("see-less-key".into()))
 }
 
 #[tokio::test]
@@ -204,4 +207,120 @@ async fn without_see_less_self_hosted_takes_images_unscreened() {
     assert!(!processed.refused);
     assert!(processed.text.contains("a cat"), "{}", processed.text);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// A channel that records what it sends
+#[derive(Default)]
+struct Recording(Mutex<Vec<OutgoingMessage>>);
+
+#[async_trait]
+impl Channel for Recording {
+    fn name(&self) -> &'static str {
+        "recording"
+    }
+
+    async fn connect(&mut self) -> beacon_gateway::Result<()> {
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> beacon_gateway::Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, message: OutgoingMessage) -> beacon_gateway::Result<()> {
+        self.0.lock().unwrap().push(message);
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+}
+
+/// A message as a channel adapter hands it over, shaped as Telegram's are
+/// (numeric chat and message ids, a forum topic)
+fn message(content: &str, attachments: Vec<Attachment>) -> IncomingMessage {
+    IncomingMessage {
+        id: "42".to_string(),
+        channel_id: "-100123".to_string(),
+        sender_id: "7".to_string(),
+        sender_name: "Sam".to_string(),
+        content: content.to_string(),
+        is_dm: false,
+        reply_to: None,
+        attachments,
+        thread_id: Some("9".to_string()),
+        callback_data: None,
+    }
+}
+
+#[tokio::test]
+async fn a_refused_attachment_is_answered_straight_away() {
+    let (url, seen) = fake_gateway("block").await;
+    let turn = turn_gateway(&url);
+    let processor = processor(ImageScreening::new(Some(see_less(&url)), false));
+    let channel = Recording::default();
+
+    let text = processor
+        .channel_turn(
+            &channel,
+            &message("what is this?", vec![image()]),
+            true,
+            Some(&turn),
+        )
+        .await
+        .expect("a message with text still runs its turn");
+
+    assert_eq!(text, REFUSED_IMAGE_NOTE);
+    let sent = channel.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].content, REFUSED_REPLY);
+    assert_eq!(sent[0].channel_id, "-100123");
+    assert_eq!(sent[0].reply_to.as_deref(), Some("42"));
+    assert_eq!(sent[0].thread_id.as_deref(), Some("9"));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_message_of_only_refused_attachments_runs_no_turn() {
+    let (url, seen) = fake_gateway("block").await;
+    let turn = turn_gateway(&url);
+    let processor = processor(ImageScreening::new(Some(see_less(&url)), false));
+    let channel = Recording::default();
+
+    let turn_text = processor
+        .channel_turn(&channel, &message("", vec![image()]), false, Some(&turn))
+        .await;
+
+    assert_eq!(turn_text, None);
+    assert_eq!(channel.0.lock().unwrap().len(), 1);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // With something else attached that was not refused, the turn runs
+    let turn_text = processor
+        .channel_turn(
+            &channel,
+            &message("", vec![image(), audio()]),
+            false,
+            Some(&turn),
+        )
+        .await
+        .expect("the audio is still answered");
+    assert!(turn_text.contains("hello there"), "{turn_text}");
+}
+
+#[tokio::test]
+async fn nothing_refused_sends_no_notice() {
+    let (url, _) = fake_gateway("allow").await;
+    let turn = turn_gateway(&url);
+    let processor = processor(ImageScreening::new(Some(see_less(&url)), false));
+    let channel = Recording::default();
+
+    let text = processor
+        .channel_turn(&channel, &message("", vec![image()]), false, Some(&turn))
+        .await
+        .unwrap();
+
+    assert!(text.contains("a cat"), "{text}");
+    assert!(channel.0.lock().unwrap().is_empty());
 }

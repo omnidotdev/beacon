@@ -65,6 +65,9 @@ pub async fn process_telegram_message(
     // Extract media file IDs for download
     let media_refs = extract_media_file_refs(&message);
 
+    // Whether the sender wrote anything besides what they attached
+    let has_text = !text.trim().is_empty();
+
     // Build content with attachment metadata
     let content = if has_media {
         let mut parts = vec![text.clone()];
@@ -391,26 +394,19 @@ pub async fn process_telegram_message(
     let content_with_attachments = if msg.attachments.is_empty() {
         content.clone()
     } else if let Some(ref ap) = state.attachment_processor {
-        let processed = ap
-            .process_attachments(&msg.attachments, gateway.as_ref())
+        // The sender is told straight away when screening left any out, and
+        // a message left with nothing to answer runs no turn
+        let Some(attachment_text) = ap
+            .channel_turn(telegram, &msg, has_text, gateway.as_ref())
             .await
-            .unwrap_or_default();
+        else {
+            return Ok(());
+        };
 
-        // Tell the sender straight away when screening left something out
-        if processed.refused {
-            let _ = telegram
-                .send_message(
-                    message.chat.id,
-                    crate::attachments::REFUSED_REPLY,
-                    Some(message.message_id),
-                )
-                .await;
-        }
-
-        if processed.text.is_empty() {
+        if attachment_text.is_empty() {
             content.clone()
         } else {
-            format!("{content}\n\n{}", processed.text)
+            format!("{content}\n\n{attachment_text}")
         }
     } else {
         content.clone()
