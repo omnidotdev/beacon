@@ -7085,7 +7085,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "stt"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7143,7 +7143,7 @@ dependencies = [
 [[package]]
 name = "synapse-auth"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "http 1.5.0",
@@ -7165,7 +7165,7 @@ dependencies = [
 [[package]]
 name = "synapse-billing"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "mini-moka",
  "reqwest 0.13.5",
@@ -7182,7 +7182,7 @@ dependencies = [
 [[package]]
 name = "synapse-client"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "agent-core",
  "anyhow",
@@ -7206,7 +7206,7 @@ dependencies = [
 [[package]]
 name = "synapse-config"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "duration-str",
@@ -7226,7 +7226,7 @@ dependencies = [
 [[package]]
 name = "synapse-core"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "http 1.5.0",
  "jwt-compact",
@@ -7240,7 +7240,7 @@ dependencies = [
 [[package]]
 name = "synapse-guardrails"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "regex",
  "serde",
@@ -7252,7 +7252,7 @@ dependencies = [
 [[package]]
 name = "synapse-llm"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7290,7 +7290,7 @@ dependencies = [
 [[package]]
 name = "synapse-ratelimit"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "deadpool",
@@ -7308,7 +7308,7 @@ dependencies = [
 [[package]]
 name = "synapse-routing"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "dashmap 6.2.1",
  "regex",
@@ -7323,7 +7323,7 @@ dependencies = [
 [[package]]
 name = "synapse-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "opentelemetry",
@@ -8101,7 +8101,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tts"
 version = "0.1.0"
-source = "git+https://github.com/omnidotdev/synapse-gateway#ee9db1ed3ee5f1607a2a71b0d85c49da22a53947"
+source = "git+https://github.com/omnidotdev/synapse-gateway#9c581f5730f72fe174445d19d113300c6e671146"
 dependencies = [
  "anyhow",
  "async-trait",
