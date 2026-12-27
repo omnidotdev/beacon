@@ -10,6 +10,19 @@ use synapse_config::tts::{TtsProviderConfig, TtsProviderType};
 /// Provider name for the user's own model server (`[llm] base_url`)
 pub const LOCAL_PROVIDER: &str = "local";
 
+/// Longest reply from a model server the user runs, in tokens. It costs them
+/// nothing per token, so there is room for a long answer
+const LOCAL_REPLY_TOKENS: u32 = 4096;
+
+/// Longest reply to ask `model` for: `default`, or more from a local model
+#[must_use]
+pub fn reply_tokens(model: &str, default: u32) -> u32 {
+    match model.split_once('/') {
+        Some((LOCAL_PROVIDER, _)) => default.max(LOCAL_REPLY_TOKENS),
+        _ => default,
+    }
+}
+
 /// An OpenAI-compatible provider for the user's own model server. It sends no
 /// API key, and `None` (with a warning) when the URL does not parse
 fn local_provider(base_url: &str) -> Option<LlmProviderConfig> {
@@ -147,6 +160,14 @@ pub fn build_synapse_config(config: &super::Config) -> synapse_config::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_local_model_gets_longer_replies() {
+        assert_eq!(reply_tokens("local/hypha/chat", 1024), 4096);
+        assert_eq!(reply_tokens("local/hypha/chat", 8192), 8192);
+        assert_eq!(reply_tokens("anthropic/claude-sonnet-5-5", 1024), 1024);
+        assert_eq!(reply_tokens("localhost/model", 1024), 1024);
+    }
 
     #[test]
     fn local_provider_points_at_the_given_server_without_a_key() {

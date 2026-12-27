@@ -1313,8 +1313,8 @@ async fn handle_chat_message(
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
         system_prompt,
+        max_tokens: crate::config::synapse_bridge::reply_tokens(&model, state.llm_max_tokens),
         model,
-        max_tokens: state.llm_max_tokens,
         max_iterations: 10,
         session_id: session.id.clone(),
         channel: "web".to_string(),
