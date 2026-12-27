@@ -116,8 +116,7 @@
       "default": "messaging",
       "voice": "full",
       "discord": "messaging",
-      "telegram": "messaging",
-      "slack": "messaging"
+      "telegram": "messaging"
     },
     "permissions": {
       "canLearn": true,

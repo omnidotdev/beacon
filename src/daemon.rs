@@ -15,7 +15,7 @@ use crate::attachments::AttachmentProcessor;
 use crate::channels::IMessageChannel;
 use crate::channels::{
     Channel, ChannelCapability, DiscordChannel, GoogleChatChannel, IncomingMessage, MatrixChannel,
-    OutgoingMessage, SignalChannel, SlackChannel, TeamsChannel, TelegramChannel, WhatsAppChannel,
+    OutgoingMessage, SignalChannel, TeamsChannel, TelegramChannel,
 };
 use crate::context::{ContextBuilder, ContextConfig};
 use crate::db::{self, DbPool, MessageRole, SessionRepo, SkillRepo, UserRepo};
@@ -1099,140 +1099,6 @@ impl Daemon {
                         system_prompt,
                         max_tokens,
                         discord,
-                        session_repo,
-                        user_repo,
-                        memory_repo,
-                        persona_id,
-                        persona_system_prompt,
-                        policy,
-                        pairing,
-                        attachments,
-                        hooks,
-                        knowledge,
-                        max_context_tokens,
-                        pm,
-                        None,
-                        router,
-                        registry,
-                        routing,
-                        adapters,
-                        harness_sessions,
-                        scopes,
-                    )
-                    .await;
-                });
-            }
-        }
-
-        // Slack
-        if let Some(token) = &self.config.api_keys.slack {
-            let (mut slack, rx) = SlackChannel::with_receiver(token.clone());
-
-            if let Err(e) = slack.connect().await {
-                tracing::error!(error = %e, "Slack connect failed");
-            } else {
-                let hook_event =
-                    HookEvent::channel_lifecycle(HookAction::ChannelConnected, "slack");
-                let _ = hook_manager.trigger(&hook_event).await;
-
-                let synapse = Arc::clone(&synapse);
-                let model_id = model_id.clone();
-                let system_prompt = system_prompt.clone();
-                let session_repo = SessionRepo::new(self.db.clone());
-                let user_repo = UserRepo::new(self.db.clone());
-                let memory_repo = db::MemoryRepo::new(self.db.clone());
-                let persona_id = persona_id.clone();
-                let persona_system_prompt = persona_system_prompt.clone();
-                let policy = Arc::clone(&tool_policy);
-                let pairing = Arc::clone(&pairing_manager);
-                let attachments = Arc::clone(&attachment_processor);
-                let hooks = Arc::clone(&hook_manager);
-                let knowledge = knowledge_chunks.clone();
-                let pm = plugin_manager.clone();
-                let router = Arc::clone(&binding_router);
-                let registry = Arc::clone(&agent_registry);
-                let routing = Arc::clone(&routing_engine);
-                let adapters = Arc::clone(&adapter_registry);
-                let harness_sessions = harness_session_repo.clone();
-                let scopes = Arc::clone(&agent_scopes);
-                tokio::spawn(async move {
-                    handle_channel_messages(
-                        "slack",
-                        rx,
-                        synapse,
-                        model_id,
-                        system_prompt,
-                        max_tokens,
-                        slack,
-                        session_repo,
-                        user_repo,
-                        memory_repo,
-                        persona_id,
-                        persona_system_prompt,
-                        policy,
-                        pairing,
-                        attachments,
-                        hooks,
-                        knowledge,
-                        max_context_tokens,
-                        pm,
-                        None,
-                        router,
-                        registry,
-                        routing,
-                        adapters,
-                        harness_sessions,
-                        scopes,
-                    )
-                    .await;
-                });
-            }
-        }
-
-        // WhatsApp
-        if let (Some(token), Some(phone_id)) = (
-            &self.config.api_keys.whatsapp,
-            &self.config.api_keys.whatsapp_phone_id,
-        ) {
-            let (mut whatsapp, rx) =
-                WhatsAppChannel::with_receiver(token.clone(), phone_id.clone());
-
-            if let Err(e) = whatsapp.connect().await {
-                tracing::error!(error = %e, "WhatsApp connect failed");
-            } else {
-                let hook_event =
-                    HookEvent::channel_lifecycle(HookAction::ChannelConnected, "whatsapp");
-                let _ = hook_manager.trigger(&hook_event).await;
-
-                let synapse = Arc::clone(&synapse);
-                let model_id = model_id.clone();
-                let system_prompt = system_prompt.clone();
-                let session_repo = SessionRepo::new(self.db.clone());
-                let user_repo = UserRepo::new(self.db.clone());
-                let memory_repo = db::MemoryRepo::new(self.db.clone());
-                let persona_id = persona_id.clone();
-                let persona_system_prompt = persona_system_prompt.clone();
-                let policy = Arc::clone(&tool_policy);
-                let pairing = Arc::clone(&pairing_manager);
-                let attachments = Arc::clone(&attachment_processor);
-                let hooks = Arc::clone(&hook_manager);
-                let knowledge = knowledge_chunks.clone();
-                let pm = plugin_manager.clone();
-                let router = Arc::clone(&binding_router);
-                let registry = Arc::clone(&agent_registry);
-                let routing = Arc::clone(&routing_engine);
-                let adapters = Arc::clone(&adapter_registry);
-                let harness_sessions = harness_session_repo.clone();
-                let scopes = Arc::clone(&agent_scopes);
-                tokio::spawn(async move {
-                    handle_channel_messages(
-                        "whatsapp",
-                        rx,
-                        synapse,
-                        model_id,
-                        system_prompt,
-                        max_tokens,
-                        whatsapp,
                         session_repo,
                         user_repo,
                         memory_repo,
@@ -2578,7 +2444,7 @@ async fn handle_channel_messages<C: Channel + Send + 'static>(
         }
 
         // Extract thread_id for threading support
-        // For platforms like Slack/Discord, reply_to contains the thread identifier
+        // For platforms like Discord, reply_to contains the thread identifier
         let thread_id = msg.reply_to.as_deref();
 
         // Store user message with thread context

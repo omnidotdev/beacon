@@ -59,7 +59,6 @@ pub struct AgentRunPayload {
 pub enum DeliveryChannel {
     Telegram,
     Discord,
-    Slack,
     WsPush,
 }
 
@@ -70,7 +69,6 @@ impl std::str::FromStr for DeliveryChannel {
         match s {
             "telegram" => Ok(Self::Telegram),
             "discord" => Ok(Self::Discord),
-            "slack" => Ok(Self::Slack),
             "ws_push" => Ok(Self::WsPush),
             other => Err(crate::Error::Config(format!(
                 "unknown delivery channel: {other}"
@@ -765,9 +763,6 @@ async fn deliver_agent_result(
         DeliveryChannel::Discord => {
             tracing::warn!(channel_id, "Discord delivery not yet wired into ApiState");
         }
-        DeliveryChannel::Slack => {
-            tracing::warn!(channel_id, "Slack delivery not yet wired into ApiState");
-        }
         // Never reached: `handle_agent_run` pushes these itself
         DeliveryChannel::WsPush => {
             tracing::debug!(user_id = channel_id, "ws_push: pushed before delivery");
@@ -905,10 +900,6 @@ mod tests {
         assert_eq!(
             "discord".parse::<DeliveryChannel>().unwrap(),
             DeliveryChannel::Discord
-        );
-        assert_eq!(
-            "slack".parse::<DeliveryChannel>().unwrap(),
-            DeliveryChannel::Slack
         );
         assert_eq!(
             "ws_push".parse::<DeliveryChannel>().unwrap(),

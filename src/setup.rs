@@ -318,7 +318,6 @@ fn serialize_config(config: &BeaconConfigFile) -> String {
         || ak.elevenlabs.is_some()
         || ak.deepgram.is_some()
         || ak.discord.is_some()
-        || ak.slack.is_some()
         || ak.telegram.is_some()
     {
         out.push_str("[api_keys]\n");
@@ -329,7 +328,6 @@ fn serialize_config(config: &BeaconConfigFile) -> String {
             ("elevenlabs", &ak.elevenlabs),
             ("deepgram", &ak.deepgram),
             ("discord", &ak.discord),
-            ("slack", &ak.slack),
             ("telegram", &ak.telegram),
         ] {
             if let Some(v) = val {
@@ -382,7 +380,7 @@ fn toml_string(value: &str) -> String {
 fn serialize_channels(ch: &ChannelsFileConfig, out: &mut String) {
     use std::fmt::Write;
 
-    let has_channels = ch.discord.is_some() || ch.telegram.is_some() || ch.slack.is_some();
+    let has_channels = ch.discord.is_some() || ch.telegram.is_some();
     if has_channels {
         out.push_str("[channels]\n\n");
         if let Some(ref d) = ch.discord {
@@ -395,13 +393,6 @@ fn serialize_channels(ch: &ChannelsFileConfig, out: &mut String) {
         if let Some(ref t) = ch.telegram {
             out.push_str("[channels.telegram]\n");
             if let Some(enabled) = t.enabled {
-                let _ = writeln!(out, "enabled = {enabled}");
-            }
-            out.push('\n');
-        }
-        if let Some(ref s) = ch.slack {
-            out.push_str("[channels.slack]\n");
-            if let Some(enabled) = s.enabled {
                 let _ = writeln!(out, "enabled = {enabled}");
             }
             out.push('\n');
@@ -438,7 +429,7 @@ fn setup_channels(
 ) -> anyhow::Result<ChannelsFileConfig> {
     println!("\n--- Channel Setup ---\n");
 
-    let channels = ["Discord", "Telegram", "Slack", "Skip (configure later)"];
+    let channels = ["Discord", "Telegram", "Skip (configure later)"];
     let defaults: Vec<bool> = channels
         .iter()
         .map(|c| match *c {
@@ -454,12 +445,6 @@ fn setup_channels(
                 .as_ref()
                 .and_then(|t| t.enabled)
                 .unwrap_or(false),
-            "Slack" => existing
-                .channels
-                .slack
-                .as_ref()
-                .and_then(|s| s.enabled)
-                .unwrap_or(false),
             _ => false,
         })
         .collect();
@@ -471,7 +456,7 @@ fn setup_channels(
         .interact()?;
 
     // If "Skip" selected or nothing selected, preserve existing config
-    if selected.is_empty() || selected.contains(&3) {
+    if selected.is_empty() || selected.contains(&2) {
         return Ok(existing.channels.clone());
     }
 
@@ -497,16 +482,6 @@ fn setup_channels(
                     api_keys.telegram = Some(t);
                 }
                 channels_config.telegram = Some(ChannelToggle {
-                    enabled: Some(true),
-                });
-            }
-            "Slack" => {
-                let token =
-                    prompt_channel_token("Slack bot token (xoxb-...)", api_keys.slack.as_deref())?;
-                if let Some(t) = token {
-                    api_keys.slack = Some(t);
-                }
-                channels_config.slack = Some(ChannelToggle {
                     enabled: Some(true),
                 });
             }
