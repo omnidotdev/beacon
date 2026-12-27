@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use std::fmt::Write as _;
 
 use super::ApiState;
+use super::turns::TurnKey;
 use crate::agent::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
 use crate::api::feedback::{FeedbackAnswer, FeedbackManager};
 use crate::context::ContextBuilder;
@@ -48,7 +49,14 @@ pub enum WsIncoming {
         /// The app's signature over the images it checked
         #[serde(default)]
         attachment_receipt: Option<String>,
+        /// Names this message's turn, so a client that loses its connection
+        /// can pick the reply up again with `resume`
+        #[serde(default)]
+        turn_id: Option<String>,
     },
+    /// Pick up the reply to an earlier message in this conversation: what it
+    /// has said so far, then the rest as it comes
+    Resume { turn_id: String },
     /// Client answer to an `ask_user` / permission / `location_request` event
     AgentResponse {
         request_id: uuid::Uuid,
@@ -68,7 +76,7 @@ pub enum WsIncoming {
 }
 
 /// Outgoing WebSocket message to client
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsOutgoing {
     /// Chat response chunk (streamed)
@@ -129,6 +137,13 @@ pub enum WsOutgoing {
         conversation_id: Option<String>,
         content: String,
     },
+}
+
+impl WsOutgoing {
+    /// Whether this frame is a turn's outcome, after which nothing follows
+    pub(crate) const fn ends_turn(&self) -> bool {
+        matches!(self, Self::ChatComplete { .. } | Self::Error { .. })
+    }
 }
 
 /// The user a web chat socket's turns run as: the Gatekeeper identity when
@@ -839,6 +854,7 @@ async fn handle_message(
             images,
             documents,
             attachment_receipt,
+            turn_id,
         } => {
             // Attachments are checked before anything else runs, so a refused
             // message reaches no model and is never charged
@@ -867,18 +883,46 @@ async fn handle_message(
             } else {
                 content
             };
-            handle_chat_message(
-                &content,
-                persona_id,
-                model_override,
-                attachments,
-                state,
-                session_id,
-                tx,
-                gatekeeper_user_id,
-                feedback,
-            )
-            .await?;
+            let key = TurnKey {
+                user: chat_user_id(state, gatekeeper_user_id, session_id),
+                conversation: session_id.to_string(),
+                turn: turn_id
+                    .filter(|id| valid_turn_id(id))
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            };
+            let turn = {
+                let state = Arc::clone(state);
+                let session_id = session_id.to_string();
+                let gatekeeper_user_id = gatekeeper_user_id.map(String::from);
+                let feedback = Arc::clone(feedback);
+                let turns = state.chat_turns.clone();
+                turns.start(key, move |turn_tx| async move {
+                    if let Err(e) = handle_chat_message(
+                        &content,
+                        persona_id,
+                        model_override,
+                        attachments,
+                        &state,
+                        &session_id,
+                        turn_tx.clone(),
+                        gatekeeper_user_id.as_deref(),
+                        &feedback,
+                    )
+                    .await
+                    {
+                        let _ = turn_tx.send(internal_error(&e)).await;
+                    }
+                })
+            };
+            turn.follow(&tx).await;
+        }
+        WsIncoming::Resume { turn_id } => {
+            let key = TurnKey {
+                user: chat_user_id(state, gatekeeper_user_id, session_id),
+                conversation: session_id.to_string(),
+                turn: turn_id,
+            };
+            resume_turn(state, &key, &tx).await?;
         }
         WsIncoming::AgentResponse { request_id, answer } => {
             let fb_answer = match answer.as_str() {
@@ -891,6 +935,20 @@ async fn handle_message(
             feedback.respond(request_id, fb_answer);
         }
     }
+
+    Ok(())
+}
+
+/// Send a turn's reply again from the start and follow it to its end
+async fn resume_turn(
+    state: &Arc<ApiState>,
+    key: &TurnKey,
+    tx: &mpsc::Sender<WsOutgoing>,
+) -> crate::Result<()> {
+    let Some(turn) = state.chat_turns.find(key) else {
+        return send_error(tx, CODE_TURN_NOT_FOUND, TURN_NOT_FOUND_MESSAGE.to_string()).await;
+    };
+    turn.follow(tx).await;
 
     Ok(())
 }
@@ -1279,32 +1337,7 @@ async fn handle_chat_message(
         }),
     };
 
-    // Spawn keepalive heartbeat to prevent proxy timeout during LLM processing.
-    // Reverse proxies (Railway/nginx) close idle connections after ~30-60s; sending
-    // periodic Progress frames keeps the TCP connection alive.
-    let tx_heartbeat = tx.clone();
-    let heartbeat = tokio::spawn(async move {
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(20),
-            Duration::from_secs(20),
-        );
-        loop {
-            interval.tick().await;
-            if tx_heartbeat
-                .send(WsOutgoing::Progress {
-                    label: "thinking".to_string(),
-                    percent: None,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
     let agent_result = run_agent_turn(state, agent_config).await;
-    heartbeat.abort();
     notify_bridge.abort();
 
     let full_response = match agent_result {
@@ -1401,6 +1434,25 @@ async fn send_frame(
 
 /// User-facing copy for a message that could not be handled
 const INTERNAL_ERROR_MESSAGE: &str = "Something went wrong. Please try again.";
+
+/// Error code for a turn a client asked to pick up that is not kept anymore
+const CODE_TURN_NOT_FOUND: &str = "turn_not_found";
+
+/// Copy for a reply that cannot be picked up anymore
+const TURN_NOT_FOUND_MESSAGE: &str = "That reply was lost. Please send your message again.";
+
+/// Turn ids are the app's (UUIDs)
+fn valid_turn_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The outcome of a turn that stopped before giving one
+pub(crate) fn turn_broke_off() -> WsOutgoing {
+    WsOutgoing::Error {
+        code: "internal_error".to_string(),
+        message: INTERNAL_ERROR_MESSAGE.to_string(),
+    }
+}
 
 /// The error frame for a message that could not be handled: the detail is
 /// logged here, and the client gets a plain message with no internals

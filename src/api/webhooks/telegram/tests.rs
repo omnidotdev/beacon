@@ -120,6 +120,7 @@ fn state(
         rate_limiter: None,
         ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
         account_closures: crate::api::websocket::AccountClosures::default(),
+        chat_turns: crate::api::turns::ChatTurns::default(),
         billing_state: None,
         skill_filter: crate::skills::SkillFilter::default(),
         voice_enabled: false,

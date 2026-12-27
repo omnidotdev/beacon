@@ -22,6 +22,7 @@ pub mod plugins;
 pub mod providers;
 pub mod rate_limit;
 pub mod skills;
+pub mod turns;
 pub mod usage;
 pub mod voice;
 pub mod webhooks;
@@ -137,6 +138,9 @@ pub struct ApiState {
     pub ws_senders: Option<WsSenders>,
     /// Tells every open chat socket of a deleted account to close
     pub account_closures: websocket::AccountClosures,
+    /// Chat replies running or waiting to be picked up, whichever socket
+    /// asked for them
+    pub chat_turns: turns::ChatTurns,
     /// Aether billing state for entitlement checks and plan tier lookups
     pub billing_state: Option<crate::billing::BillingState>,
     /// Skills system configuration
@@ -775,6 +779,7 @@ impl ApiServerBuilder {
             rate_limiter,
             ws_senders: Some(Arc::new(RwLock::new(HashMap::new()))),
             account_closures: websocket::AccountClosures::default(),
+            chat_turns: turns::ChatTurns::default(),
             billing_state,
             skill_filter: self.skills_config.skill_filter.clone(),
             voice_enabled: self.voice_enabled,

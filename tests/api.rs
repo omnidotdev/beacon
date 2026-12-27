@@ -87,6 +87,7 @@ fn build_test_state_with(
         rate_limiter: None,
         ws_senders: None,
         account_closures: beacon_gateway::api::websocket::AccountClosures::default(),
+        chat_turns: beacon_gateway::api::turns::ChatTurns::default(),
         billing_state: None,
         skill_filter: beacon_gateway::skills::SkillFilter::default(),
         voice_enabled: false,

@@ -80,8 +80,10 @@ fn verify(
 /// Returns error if either deletion fails; the sockets are closed regardless
 pub async fn end_account(state: &ApiState, user_id: &str) -> crate::Result<()> {
     state.account_closures.close(user_id);
+    state.chat_turns.end_user(user_id);
     let deleted = state.user_repo.delete_account(user_id).await;
     state.account_closures.close(user_id);
+    state.chat_turns.end_user(user_id);
     // Idempotent, so running it again is harmless
     let swept = state.user_repo.delete_account(user_id).await;
     deleted.and(swept)
