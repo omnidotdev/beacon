@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
 use synapse_client::ChatEvent;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::answer::{self, CallEnd, UnusableAnswer};
 use crate::api::ApiState;
@@ -17,8 +18,12 @@ use crate::tools::executor::classify;
 /// Configuration for a single agentic turn
 #[derive(Debug, Clone)]
 pub struct AgentRunConfig {
-    /// User-facing prompt (the task/question)
+    /// User-facing prompt (the task/question), with any context added for the
+    /// model
     pub prompt: String,
+    /// The user's message as they sent it, which is what the history keeps.
+    /// `None` when the prompt carries no added context
+    pub asked: Option<String>,
     /// System prompt (persona)
     pub system_prompt: String,
     /// LLM model identifier
@@ -43,6 +48,10 @@ pub struct AgentRunConfig {
     /// Optional channel to emit tool events to a WebSocket client
     /// Pass `None` for headless/non-WebSocket callers
     pub notify: Option<tokio::sync::mpsc::Sender<AgentNotifyEvent>>,
+    /// Whether `notify` also gets the reply's text as the model writes it
+    pub live_text: bool,
+    /// Cancelled when the user stops the reply, which keeps what it said
+    pub stop: CancellationToken,
     /// Per-request Synapse client override (BYOK or local key store)
     /// Falls back to `state.synapse` when `None`
     pub synapse_override: Option<Arc<synapse_client::SynapseClient>>,
@@ -93,13 +102,15 @@ fn user_message(config: &AgentRunConfig) -> synapse_client::Message {
     }
 }
 
-/// What the history keeps of the user's message: the prompt and, when
+/// What the history keeps of the user's message: what they asked, never the
+/// context added for the model (it holds the history itself), and, when
 /// something was attached, a note naming it
 fn stored_prompt(config: &AgentRunConfig) -> String {
+    let asked = config.asked.as_ref().unwrap_or(&config.prompt);
     let Some(attachments) = config.attachments.as_ref().filter(|a| !a.note.is_empty()) else {
-        return config.prompt.clone();
+        return asked.clone();
     };
-    format!("{}\n\n{}", config.prompt, attachments.note)
+    format!("{asked}\n\n{}", attachments.note)
 }
 
 /// In-progress tool call being assembled from streaming events
@@ -118,6 +129,8 @@ struct CallOutput {
     finish_reason: Option<String>,
     /// Whether the stream reached its final event
     finished: bool,
+    /// Whether the user stopped it
+    stopped: bool,
     input_tokens: u32,
     output_tokens: u32,
 }
@@ -157,7 +170,10 @@ impl TurnCharges {
         use crate::billing::gateway_error::{GatewayFailure, classify};
 
         let failed = match result {
-            Ok(_) | Err(crate::Error::UnusableAnswer(UnusableAnswer::Refused)) => false,
+            Ok(_)
+            | Err(crate::Error::UnusableAnswer(
+                UnusableAnswer::Refused | UnusableAnswer::Stopped,
+            )) => false,
             Err(crate::Error::UnusableAnswer(_)) => true,
             Err(e) => !matches!(
                 classify(&e.to_string()),
@@ -185,6 +201,9 @@ impl TurnCharges {
 impl CallOutput {
     /// How the call ended
     fn end(&self) -> CallEnd {
+        if self.stopped {
+            return CallEnd::Stopped;
+        }
         CallEnd::from_finish(self.finish_reason.as_deref(), self.finished)
     }
 
@@ -199,15 +218,42 @@ impl CallOutput {
 /// A model call's event stream, as the Synapse client returns it
 type CallStream = Pin<Box<dyn Stream<Item = synapse_client::Result<ChatEvent>> + Send>>;
 
-/// Read one streamed model call to its end. A stream that breaks off (a
+/// Send the client a piece of the reply as it is written
+async fn send_text(live: Option<&LiveText>, text: &str) {
+    if let Some(live) = live
+        && !text.is_empty()
+    {
+        let _ = live.send(AgentNotifyEvent::Text(text.to_owned())).await;
+    }
+}
+
+/// Where a reply's text goes as it is written
+type LiveText = tokio::sync::mpsc::Sender<AgentNotifyEvent>;
+
+/// Read one streamed model call to its end, or until the user stops it,
+/// passing its text on as it comes. A stream that breaks off (a
 /// provider fault, a dropped connection) leaves the call unfinished rather
 /// than failing the turn, so the turn can ask once more; a gateway billing
 /// refusal keeps its own error and outcome
-async fn read_call(mut stream: CallStream) -> crate::Result<CallOutput> {
+async fn read_call(
+    mut stream: CallStream,
+    live: Option<&LiveText>,
+    stop: &CancellationToken,
+) -> crate::Result<CallOutput> {
     let mut call = CallOutput::default();
-    while let Some(event) = stream.next().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                call.stopped = true;
+                break;
+            }
+            event = stream.next() => event,
+        };
+        let Some(event) = event else { break };
         let error = match event {
             Ok(ChatEvent::ContentDelta(text)) => {
+                send_text(live, &text).await;
                 call.text.push_str(&text);
                 continue;
             }
@@ -268,6 +314,10 @@ pub enum AgentNotifyEvent {
     },
     /// Typing indicator state change
     Typing { active: bool },
+    /// A piece of the reply, as the model writes it
+    Text(String),
+    /// The reply so far was discarded and is being written again
+    TextRestart,
 }
 
 /// Extract a short display label from tool arguments JSON
@@ -419,13 +469,19 @@ async fn run_turn(
     let mut total_output_tokens: u32 = 0;
     // The turn's answer once a call ends it, `None` while tools still run
     let mut outcome: Option<Result<String, UnusableAnswer>> = None;
-    // A blank or broken answer is asked for once more. Nothing has reached the
-    // user yet (the reply is sent whole when the turn ends), so the retry never
-    // repeats visible output, and it does not use up a tool round
+    // A blank or broken answer is asked for once more. A client shown the text
+    // as it was written is told to start over, so the retry never repeats
+    // visible output, and it does not use up a tool round
     let mut retried = false;
     let mut calls = 0;
 
+    let live = config.notify.as_ref().filter(|_| config.live_text);
+
     while calls < max_iter + usize::from(retried) {
+        if config.stop.is_cancelled() {
+            outcome = Some(answer::finish(&full_response, CallEnd::Stopped));
+            break;
+        }
         calls += 1;
         let request = synapse_client::ChatRequest {
             model: config.model.clone(),
@@ -439,7 +495,12 @@ async fn run_turn(
             tool_choice: None,
         };
 
-        let (stream, charge_ids) = open_call(&synapse, &request).await?;
+        let opened = tokio::select! {
+            biased;
+            () = config.stop.cancelled() => continue,
+            opened = open_call(&synapse, &request) => opened,
+        };
+        let (stream, charge_ids) = opened?;
         if !charge_ids.is_empty() {
             tracing::info!(
                 session_id = %config.session_id,
@@ -447,7 +508,7 @@ async fn run_turn(
                 "model call charged"
             );
         }
-        let call = read_call(stream).await?;
+        let call = read_call(stream, live, &config.stop).await?;
         total_input_tokens = total_input_tokens.saturating_add(call.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(call.output_tokens);
         // The local estimate only sizes the refund budget; a charged call
@@ -467,8 +528,8 @@ async fn run_turn(
         });
 
         let end = call.end();
-        if end == CallEnd::Interrupted || !call.wants_tools() {
-            // An interrupted call's half-streamed tool calls are never run
+        if matches!(end, CallEnd::Interrupted | CallEnd::Stopped) || !call.wants_tools() {
+            // A broken-off call's half-streamed tool calls are never run
             let candidate = answer::finish(&format!("{full_response}{}", call.text), end);
             let worth_retrying = match &candidate {
                 Err(unusable) => unusable.worth_retrying(),
@@ -481,6 +542,12 @@ async fn run_turn(
                     end = ?end,
                     "model answer unusable, asking once more"
                 );
+                if let Some(live) = live
+                    && !call.text.is_empty()
+                {
+                    let _ = live.send(AgentNotifyEvent::TextRestart).await;
+                    send_text(Some(live), &full_response).await;
+                }
                 retried = true;
                 charges.discard(call_index);
                 continue;
@@ -588,10 +655,18 @@ async fn run_turn(
                 (tool_id, result)
             }
         });
-        let read_results = futures::future::join_all(read_futs).await;
+        let read_results = tokio::select! {
+            biased;
+            () = config.stop.cancelled() => continue,
+            results = futures::future::join_all(read_futs) => results,
+        };
 
         let mut mutate_results = Vec::new();
         for tc in mutates {
+            // One already changing something is let finish; the next never starts
+            if config.stop.is_cancelled() {
+                break;
+            }
             if let Some(n) = &config.notify {
                 let _ = n
                     .send(AgentNotifyEvent::ToolStart {
@@ -714,6 +789,7 @@ mod tests {
     fn agent_run_config_requires_non_empty_prompt() {
         let config = AgentRunConfig {
             prompt: String::new(),
+            asked: None,
             system_prompt: "sys".to_string(),
             model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
@@ -724,6 +800,8 @@ mod tests {
             saved_memories: None,
             user_id: "user_1".to_string(),
             notify: None,
+            live_text: false,
+            stop: CancellationToken::new(),
             synapse_override: None,
             memory_ai: None,
             attachments: None,
@@ -732,6 +810,86 @@ mod tests {
             cron_caller: None,
         };
         assert!(config.prompt.is_empty());
+    }
+
+    fn text(text: &str) -> ChatEvent {
+        ChatEvent::ContentDelta(text.to_string())
+    }
+
+    #[tokio::test]
+    async fn text_is_passed_on_as_it_is_written() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let done = Ok(ChatEvent::Done {
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+        });
+        let stream = futures::stream::iter([Ok(text("Hel")), Ok(text("lo")), done]);
+        let call = read_call(Box::pin(stream), Some(&tx), &CancellationToken::new())
+            .await
+            .unwrap();
+        drop(tx);
+        assert_eq!(
+            (call.text.as_str(), call.end()),
+            ("Hello", CallEnd::Finished)
+        );
+        let mut pieces = Vec::new();
+        while let Some(AgentNotifyEvent::Text(piece)) = rx.recv().await {
+            pieces.push(piece);
+        }
+        assert_eq!(pieces, ["Hel", "lo"]);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_reply_keeps_what_it_said() {
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        // The model never says another word
+        let stream = futures::stream::iter([Ok(text("So far"))]).chain(futures::stream::pending());
+        let stopper = stop.clone();
+        let (call, ()) = tokio::join!(read_call(Box::pin(stream), Some(&tx), &stop), async move {
+            rx.recv().await;
+            stopper.cancel();
+        });
+        let call = call.unwrap();
+        assert_eq!(
+            (call.text.as_str(), call.end()),
+            ("So far", CallEnd::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_stopped_turn_keeps_its_charges() {
+        let mut charges = TurnCharges::default();
+        charges.record(charged("only"));
+        let stopped = Err(crate::Error::UnusableAnswer(UnusableAnswer::Stopped));
+        assert!(charges.unused(&stopped).is_none());
+    }
+
+    #[test]
+    fn the_history_keeps_what_was_asked_without_the_added_context() {
+        let config = AgentRunConfig {
+            prompt: "<conversation-history>...</conversation-history>\n\nAnd then?".to_string(),
+            asked: Some("And then?".to_string()),
+            system_prompt: String::new(),
+            model: "local/m".to_string(),
+            max_tokens: 1,
+            max_iterations: 1,
+            session_id: "s".to_string(),
+            channel: "web".to_string(),
+            keep_turn: true,
+            saved_memories: None,
+            user_id: "u".to_string(),
+            notify: None,
+            live_text: false,
+            stop: CancellationToken::new(),
+            synapse_override: None,
+            memory_ai: None,
+            attachments: None,
+            billed: None,
+            mcp_servers: None,
+            cron_caller: None,
+        };
+        assert_eq!(stored_prompt(&config), "And then?");
     }
 
     fn charged(id: &str) -> ChargedCall {

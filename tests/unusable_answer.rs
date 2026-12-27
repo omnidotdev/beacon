@@ -221,6 +221,7 @@ async fn run(
 
     let config = AgentRunConfig {
         prompt: "What is the capital of France?".to_string(),
+        asked: None,
         system_prompt: "You are TestBot.".to_string(),
         model: "test-model".to_string(),
         max_tokens: 256,
@@ -231,6 +232,8 @@ async fn run(
         saved_memories: None,
         user_id: user.id.clone(),
         notify: None,
+        live_text: false,
+        stop: tokio_util::sync::CancellationToken::new(),
         synapse_override: None,
         memory_ai: None,
         attachments: None,
@@ -465,6 +468,7 @@ async fn run_billed(
 
     let config = AgentRunConfig {
         prompt: "What is the capital of France?".to_string(),
+        asked: None,
         system_prompt: "You are TestBot.".to_string(),
         model: "test-model".to_string(),
         max_tokens: 256,
@@ -475,6 +479,8 @@ async fn run_billed(
         saved_memories: None,
         user_id: user.id.clone(),
         notify: None,
+        live_text: false,
+        stop: tokio_util::sync::CancellationToken::new(),
         synapse_override: None,
         memory_ai: None,
         attachments: None,
