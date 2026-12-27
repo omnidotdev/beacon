@@ -77,6 +77,9 @@ async fn delete_one(
     let deleted = match scope(&state, identity.as_deref(), &headers).await? {
         Owner::User(user_id) => {
             state
+                .chat_turns
+                .forget(|user, conversation| user == user_id && conversation == id);
+            state
                 .session_repo
                 .delete_web_conversations(&user_id, Some(&id))
                 .await
@@ -85,6 +88,9 @@ async fn delete_one(
         // legacy one kept under its own id
         Owner::Local => {
             let user = super::websocket::signed_out_user_id(state.jwt_cache.is_some(), &id);
+            state
+                .chat_turns
+                .forget(|owner, conversation| owner == user && conversation == id);
             state
                 .session_repo
                 .delete_local_web_conversation(&user, &id)
@@ -106,12 +112,18 @@ async fn delete_all(
 ) -> Result<Json<Deleted>, StatusCode> {
     let deleted = match scope(&state, identity.as_deref(), &headers).await? {
         Owner::User(user_id) => {
+            state.chat_turns.forget(|user, _| user == user_id);
             state
                 .session_repo
                 .delete_web_conversations(&user_id, None)
                 .await
         }
-        Owner::Local => state.session_repo.delete_local_web_conversations().await,
+        Owner::Local => {
+            state
+                .chat_turns
+                .forget(|user, _| crate::db::is_local_user(user));
+            state.session_repo.delete_local_web_conversations().await
+        }
     }
     .map_err(|e| {
         tracing::error!(error = %e, "could not delete conversation history");
