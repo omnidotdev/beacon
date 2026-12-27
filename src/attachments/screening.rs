@@ -143,7 +143,7 @@ impl SeeLessClient {
             let last = attempt == ATTEMPTS;
 
             let part = reqwest::multipart::Part::bytes(bytes.to_vec())
-                .mime_str(super::vision::normalize_mime_type(mime_type))
+                .mime_str(super::vision::image_type(bytes, mime_type))
                 .unwrap_or_else(|_| reqwest::multipart::Part::bytes(bytes.to_vec()))
                 .file_name("image");
             // See Less reads the multipart field named `file`

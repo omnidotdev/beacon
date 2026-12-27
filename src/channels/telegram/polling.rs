@@ -5,8 +5,11 @@ use tokio::sync::mpsc;
 
 use super::dedup::UpdateDedup;
 use super::types::{API_BASE, MediaFileRef};
-use crate::channels::IncomingMessage;
+use crate::channels::{Attachment, IncomingMessage};
 use crate::error::without_url;
+
+/// How an attachment names the Telegram file it holds
+pub(super) const FILE_SCHEME: &str = "telegram://file/";
 
 /// Response from Telegram getUpdates API
 #[derive(Debug, Deserialize)]
@@ -241,16 +244,22 @@ fn extract_media_refs(msg: &PollingMessage) -> Vec<MediaFileRef> {
 fn update_to_incoming(update: &PollingUpdate) -> Option<IncomingMessage> {
     let msg = update.message.as_ref()?;
 
-    let has_media = msg.photo.is_some()
-        || msg.document.is_some()
-        || msg.voice.is_some()
-        || msg.audio.is_some()
-        || msg.video.is_some();
+    // Fetched by the channel once the sender has been let in
+    let attachments: Vec<Attachment> = extract_media_refs(msg)
+        .into_iter()
+        .map(|media| {
+            Attachment::from_url(
+                format!("{FILE_SCHEME}{}", media.file_id),
+                media.mime_type,
+                media.filename,
+            )
+        })
+        .collect();
 
     let text = msg.text.clone().or_else(|| msg.caption.clone());
 
     // Skip messages with no text and no media
-    if text.is_none() && !has_media {
+    if text.is_none() && attachments.is_empty() {
         return None;
     }
 
@@ -258,35 +267,6 @@ fn update_to_incoming(update: &PollingUpdate) -> Option<IncomingMessage> {
     if msg.from.as_ref().is_some_and(|u| u.is_bot) {
         return None;
     }
-
-    // Build content with media annotations as fallback text
-    let content = if has_media {
-        let mut parts = Vec::new();
-        if let Some(ref t) = text {
-            parts.push(t.clone());
-        }
-        if msg.photo.is_some() {
-            parts.push("[Photo attached]".to_string());
-        }
-        if let Some(doc) = &msg.document {
-            parts.push(format!(
-                "[Document: {}]",
-                doc.file_name.as_deref().unwrap_or("file")
-            ));
-        }
-        if msg.audio.is_some() {
-            parts.push("[Audio attached]".to_string());
-        }
-        if msg.video.is_some() {
-            parts.push("[Video attached]".to_string());
-        }
-        if msg.voice.is_some() {
-            parts.push("[Voice message]".to_string());
-        }
-        parts.join("\n")
-    } else {
-        text.unwrap_or_default()
-    };
 
     let sender_id = msg
         .from
@@ -305,10 +285,10 @@ fn update_to_incoming(update: &PollingUpdate) -> Option<IncomingMessage> {
         channel_id: msg.chat.id.to_string(),
         sender_id,
         sender_name,
-        content,
+        content: text.unwrap_or_default(),
         is_dm,
         reply_to: None,
-        attachments: vec![],
+        attachments,
         thread_id: msg.message_thread_id.map(|id| id.to_string()),
         callback_data: None,
     })
@@ -322,4 +302,32 @@ pub fn extract_update_media_refs(update: &PollingUpdate) -> Vec<MediaFileRef> {
         .as_ref()
         .map(extract_media_refs)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_polled_message_carries_its_files() {
+        let update: PollingUpdate = serde_json::from_value(serde_json::json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 3, "type": "private"},
+                "from": {"id": 3, "is_bot": false, "first_name": "A"},
+                "caption": "what is this?",
+                "photo": [{"file_id": "small"}, {"file_id": "large"}],
+            }
+        }))
+        .unwrap();
+        let msg = update_to_incoming(&update).unwrap();
+        assert_eq!(msg.content, "what is this?");
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(
+            msg.attachments[0].url.as_deref(),
+            Some("telegram://file/large")
+        );
+        assert_eq!(msg.attachments[0].mime_type, "image/jpeg");
+    }
 }

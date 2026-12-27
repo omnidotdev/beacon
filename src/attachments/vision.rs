@@ -52,7 +52,7 @@ impl VisionClient {
     /// Returns error if the API call fails or returns no content
     pub async fn describe_image(&self, image_data: &[u8], mime_type: &str) -> Result<String> {
         let base64_data = base64::engine::general_purpose::STANDARD.encode(image_data);
-        let media_type = normalize_mime_type(mime_type);
+        let media_type = image_type(image_data, mime_type);
         let data_url = format!("data:{media_type};base64,{base64_data}");
 
         // Build OpenAI-format multipart content with image_url
@@ -108,8 +108,34 @@ impl VisionClient {
     }
 }
 
+/// An image's type by its first bytes, else as declared: some channels
+/// declare none, or only `image/*`
+pub(super) fn image_type(bytes: &[u8], declared: &str) -> &'static str {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        _ => normalize_mime_type(declared),
+    }
+}
+
 /// Normalize MIME type for vision APIs
-pub(super) fn normalize_mime_type(mime_type: &str) -> &'static str {
+fn normalize_mime_type(mime_type: &str) -> &'static str {
     match mime_type.to_lowercase().as_str() {
         "image/png" => "image/png",
         "image/gif" => "image/gif",

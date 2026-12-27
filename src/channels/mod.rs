@@ -38,6 +38,7 @@ pub use twilio::TwilioChannel;
 pub use whatsapp::{WhatsAppChannel, WhatsAppWebhook};
 
 use crate::Result;
+use crate::attachments::download::Budget;
 
 /// Feature a channel adapter may support
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,6 +118,31 @@ impl Attachment {
             mime_type,
             filename,
         }
+    }
+}
+
+/// A file's MIME type by its name's extension, for platforms that give none
+#[must_use]
+pub fn mime_from_name(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_lowercase());
+    match extension.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("md" | "markdown") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        _ => "application/octet-stream",
     }
 }
 
@@ -345,6 +371,21 @@ pub trait Channel: Send + Sync {
 
     /// Check if connected
     fn is_connected(&self) -> bool;
+
+    /// Fetch a file someone sent here, at most `cap` bytes and within
+    /// `budget`, for a platform that serves files only to the bot's own login
+    ///
+    /// `None` leaves the file to be fetched from its URL with no login. The
+    /// login is only ever sent to the platform's own host. Called once the
+    /// sender has been let in, so a stranger's files are never fetched
+    async fn fetch_attachment(
+        &self,
+        _attachment: &Attachment,
+        _cap: usize,
+        _budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        None
+    }
 
     /// Send typing indicator to show the bot is processing
     ///

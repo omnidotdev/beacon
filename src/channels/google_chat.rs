@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 
 use super::{Attachment, Channel, IncomingMessage, OutgoingMessage};
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 const GOOGLE_CHAT_API_URL: &str = "https://chat.googleapis.com/v1";
+/// Where Google Chat serves files, by their resource name
+const MEDIA_URL: &str = "https://chat.googleapis.com/v1/media/";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/chat.bot";
 
@@ -434,7 +437,7 @@ impl GoogleChatChannel {
                         let url = att
                             .attachment_data_ref
                             .as_ref()
-                            .map(|r| format!("{GOOGLE_CHAT_API_URL}/{}/media", r.resource_name));
+                            .map(|r| format!("{MEDIA_URL}{}?alt=media", r.resource_name));
 
                         // Only include if we have a URL
                         url.map(|u| Attachment::from_url(u, mime_type, filename))
@@ -470,6 +473,24 @@ impl GoogleChatChannel {
 impl Channel for GoogleChatChannel {
     fn name(&self) -> &'static str {
         "google_chat"
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let url = attachment
+            .url
+            .as_deref()
+            .filter(|url| url.starts_with(MEDIA_URL))?;
+        let token = match self.get_access_token().await {
+            Ok(token) => token,
+            Err(e) => return Some(Err(e)),
+        };
+        let request = download::client().get(url).bearer_auth(token);
+        Some(download::fetch_capped(request, cap, budget).await)
     }
 
     async fn connect(&mut self) -> Result<()> {
