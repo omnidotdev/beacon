@@ -396,6 +396,33 @@ impl SessionRepo {
         Ok(true)
     }
 
+    /// Remove a session's last exchange, so its message can be answered again:
+    /// the reply `reply_id` and the message it answered. Does nothing (and
+    /// returns false) unless that reply is the session's newest message
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn remove_last_exchange(&self, session_id: &str, reply_id: &str) -> Result<bool> {
+        let last = self.get_messages(session_id, 2).await?;
+        let [asked, reply] = last.as_slice() else {
+            return Ok(false);
+        };
+        if reply.id != reply_id
+            || reply.role != MessageRole::Assistant
+            || asked.role != MessageRole::User
+        {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM messages WHERE session_id = $1 AND id IN ($2, $3)")
+            .bind(session_id.to_string())
+            .bind(asked.id.clone())
+            .bind(reply.id.clone())
+            .execute(self.pool.pool())
+            .await?;
+        Ok(true)
+    }
+
     /// Get recent messages for a session
     ///
     /// # Errors
@@ -1011,6 +1038,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(session.id, session2.id);
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_exchange_can_be_answered_again() {
+        let repo = setup().await;
+        let session = repo
+            .find_or_create("test-user", "web", "c", "orin")
+            .await
+            .unwrap();
+        for (asked, reply) in [("one", "1"), ("two", "2")] {
+            repo.add_turn(&session.id, asked, reply, TurnMemories::default())
+                .await
+                .unwrap();
+        }
+        let messages = repo.get_messages(&session.id, 10).await.unwrap();
+        let (first, last) = (messages[1].id.clone(), messages[3].id.clone());
+
+        // An older reply, or one from another chat, removes nothing
+        assert!(
+            !repo
+                .remove_last_exchange(&session.id, &first)
+                .await
+                .unwrap()
+        );
+        assert!(!repo.remove_last_exchange("other", &last).await.unwrap());
+        assert!(repo.remove_last_exchange(&session.id, &last).await.unwrap());
+        // Asking twice never reaches the exchange before it
+        assert!(!repo.remove_last_exchange(&session.id, &last).await.unwrap());
+        let left = repo.get_messages(&session.id, 10).await.unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[1].content, "1");
     }
 
     #[tokio::test]

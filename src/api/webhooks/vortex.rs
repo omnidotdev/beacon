@@ -502,6 +502,7 @@ pub async fn run_agent_job(state: &ApiState, payload: AgentRunPayload) -> crate:
     let saved_memories = crate::tools::memory::SavedMemories::default();
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
+        asked: Some(payload.prompt.clone()),
         system_prompt: scope.system_prompt,
         model,
         max_tokens: state.llm_max_tokens,
@@ -513,6 +514,8 @@ pub async fn run_agent_job(state: &ApiState, payload: AgentRunPayload) -> crate:
         saved_memories: Some(saved_memories.clone()),
         user_id: user.id.clone(),
         notify: None,
+        live_text: false,
+        stop: tokio_util::sync::CancellationToken::new(),
         synapse_override,
         memory_ai,
         attachments: None,

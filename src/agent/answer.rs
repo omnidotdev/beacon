@@ -12,6 +12,12 @@ pub const CODE_ANSWER_FAILED: &str = "answer_failed";
 /// User-facing copy for a turn that produced no usable answer
 pub const ANSWER_FAILED_MESSAGE: &str = "Beacon couldn't finish that reply. Please try again.";
 
+/// WebSocket error code for a turn the user stopped before it said anything
+pub const CODE_STOPPED: &str = "stopped";
+
+/// User-facing copy for a turn the user stopped before it said anything
+pub const STOPPED_MESSAGE: &str = "Reply stopped.";
+
 /// User-facing copy for a turn the model declined to answer
 pub const REFUSED_MESSAGE: &str =
     "Beacon can't help with that request. Try rephrasing it or asking something else.";
@@ -34,6 +40,8 @@ pub enum CallEnd {
     Refused,
     /// The stream broke off before the model finished
     Interrupted,
+    /// The user stopped the reply
+    Stopped,
 }
 
 impl CallEnd {
@@ -64,6 +72,8 @@ pub enum UnusableAnswer {
     Interrupted,
     /// The tool loop ran out of rounds before the model answered
     Unfinished,
+    /// The user stopped the reply before it said anything
+    Stopped,
 }
 
 impl UnusableAnswer {
@@ -79,6 +89,7 @@ impl UnusableAnswer {
     pub const fn user_message(self) -> &'static str {
         match self {
             Self::Refused => REFUSED_MESSAGE,
+            Self::Stopped => STOPPED_MESSAGE,
             Self::Empty | Self::Interrupted | Self::Unfinished => ANSWER_FAILED_MESSAGE,
         }
     }
@@ -91,6 +102,7 @@ impl std::fmt::Display for UnusableAnswer {
             Self::Refused => "the model declined to answer",
             Self::Interrupted => "the model's answer was interrupted",
             Self::Unfinished => "the tool loop ended before the model answered",
+            Self::Stopped => "the user stopped the reply",
         })
     }
 }
@@ -137,13 +149,14 @@ pub fn finish(text: &str, end: CallEnd) -> Result<String, UnusableAnswer> {
         return Err(match end {
             CallEnd::Refused => UnusableAnswer::Refused,
             CallEnd::Interrupted => UnusableAnswer::Interrupted,
+            CallEnd::Stopped => UnusableAnswer::Stopped,
             CallEnd::Finished | CallEnd::CutOff => UnusableAnswer::Empty,
         });
     }
     let note = match end {
         CallEnd::CutOff => CUT_OFF_NOTE,
         CallEnd::Interrupted => INTERRUPTED_NOTE,
-        CallEnd::Finished | CallEnd::Refused => return Ok(text.to_owned()),
+        CallEnd::Finished | CallEnd::Refused | CallEnd::Stopped => return Ok(text.to_owned()),
     };
     Ok(format!("{}\n\n{note}", text.trim_end()))
 }
@@ -269,6 +282,14 @@ mod tests {
     fn a_refusal_with_words_is_delivered_as_the_model_wrote_it() {
         let text = "I can't help with that, but here is what I can do.";
         assert_eq!(finish(text, CallEnd::Refused).unwrap(), text);
+    }
+
+    #[test]
+    fn a_stopped_answer_keeps_what_it_said() {
+        assert_eq!(finish("So far", CallEnd::Stopped).unwrap(), "So far");
+        let nothing = finish("", CallEnd::Stopped).unwrap_err();
+        assert_eq!(nothing, UnusableAnswer::Stopped);
+        assert!(!nothing.worth_retrying());
     }
 
     #[test]

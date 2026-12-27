@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::websocket::{WsOutgoing, turn_broke_off};
 
@@ -48,6 +49,8 @@ pub(crate) struct Turn {
     log: Mutex<Log>,
     changed: watch::Sender<()>,
     task: Mutex<Option<AbortHandle>>,
+    /// Cancelled when the user stops the reply
+    stop: CancellationToken,
 }
 
 /// Lock, taking over from a holder that panicked
@@ -61,6 +64,7 @@ impl Turn {
             log: Mutex::default(),
             changed: watch::Sender::new(()),
             task: Mutex::default(),
+            stop: CancellationToken::new(),
         }
     }
 
@@ -155,10 +159,11 @@ pub struct ChatTurns(Arc<Mutex<HashMap<TurnKey, Arc<Turn>>>>);
 impl ChatTurns {
     /// Start a turn, or return the one already started under `key`, so a
     /// message sent twice is answered (and charged) once. Turns in one
-    /// conversation run one after another, each seeing the last one's reply
+    /// conversation run one after another, each seeing the last one's reply.
+    /// `run` gets the sender for its frames and the token that stops it
     pub(crate) fn start<F, Fut>(&self, key: TurnKey, run: F) -> Arc<Turn>
     where
-        F: FnOnce(mpsc::Sender<WsOutgoing>) -> Fut + Send + 'static,
+        F: FnOnce(mpsc::Sender<WsOutgoing>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let mut turns = lock(&self.0);
@@ -194,6 +199,14 @@ impl ChatTurns {
         lock(&self.0).get(key).map(Arc::clone)
     }
 
+    /// Ask the turn under `key` to stop. It ends as soon as it can, keeping
+    /// what it said
+    pub(crate) fn stop(&self, key: &TurnKey) {
+        if let Some(turn) = self.find(key) {
+            turn.stop.cancel();
+        }
+    }
+
     /// Stop every turn of a user whose account is closed, keeping none
     pub(crate) fn end_user(&self, user_id: &str) {
         lock(&self.0).retain(|key, turn| {
@@ -217,11 +230,11 @@ impl ChatTurns {
 /// Run a turn, recording what it sends until it is done
 async fn record<F, Fut>(turn: &Turn, run: F)
 where
-    F: FnOnce(mpsc::Sender<WsOutgoing>) -> Fut,
+    F: FnOnce(mpsc::Sender<WsOutgoing>, CancellationToken) -> Fut,
     Fut: Future<Output = ()>,
 {
     let (tx, mut rx) = mpsc::channel(32);
-    let running = run(tx);
+    let running = run(tx, turn.stop.clone());
     tokio::pin!(running);
     loop {
         tokio::select! {
@@ -233,6 +246,17 @@ where
     while let Ok(frame) = rx.try_recv() {
         turn.push(frame);
     }
+}
+
+/// Put a reply that was sent piece by piece back together
+fn join_text(frames: &mut Vec<WsOutgoing>) {
+    frames.dedup_by(|next, kept| match (next, kept) {
+        (WsOutgoing::ChatChunk { content: more }, WsOutgoing::ChatChunk { content }) => {
+            content.push_str(more);
+            true
+        }
+        _ => false,
+    });
 }
 
 /// Drop finished turns that are too old or too many, and the tool output of
@@ -253,7 +277,12 @@ fn prune(turns: &mut HashMap<TurnKey, Arc<Turn>>) {
     }
     for (_, key) in finished {
         if let Some(turn) = turns.get(&key) {
-            for frame in &mut lock(&turn.log).frames {
+            let mut log = lock(&turn.log);
+            // Nobody else holds the turn, so nobody counts its frames
+            if Arc::strong_count(turn) == 1 {
+                join_text(&mut log.frames);
+            }
+            for frame in &mut log.frames {
                 if let WsOutgoing::ToolResult { output, .. } = frame {
                     // clearing would keep the memory
                     drop(std::mem::take(output));
@@ -302,7 +331,7 @@ mod tests {
     #[tokio::test]
     async fn a_turn_finishes_with_nobody_following_and_replays_in_full() {
         let turns = ChatTurns::default();
-        let turn = turns.start(key("u", "c", "t"), |tx| async move {
+        let turn = turns.start(key("u", "c", "t"), |tx, _| async move {
             tx.send(chunk("Hello")).await.unwrap();
             tx.send(complete()).await.unwrap();
         });
@@ -320,10 +349,10 @@ mod tests {
     #[tokio::test]
     async fn the_same_turn_never_runs_twice() {
         let turns = ChatTurns::default();
-        let first = turns.start(key("u", "c", "t"), |tx| async move {
+        let first = turns.start(key("u", "c", "t"), |tx, _| async move {
             tx.send(complete()).await.unwrap();
         });
-        let again = turns.start(key("u", "c", "t"), |_| async {
+        let again = turns.start(key("u", "c", "t"), |_, _| async {
             panic!("ran a second time");
         });
         assert!(Arc::ptr_eq(&first, &again));
@@ -335,19 +364,19 @@ mod tests {
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let order = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&order);
-        turns.start(key("u", "c", "1"), |tx| async move {
+        turns.start(key("u", "c", "1"), |tx, _| async move {
             held.await.unwrap();
             log.lock().unwrap().push(1);
             tx.send(complete()).await.unwrap();
         });
         let log = Arc::clone(&order);
-        let second = turns.start(key("u", "c", "2"), |tx| async move {
+        let second = turns.start(key("u", "c", "2"), |tx, _| async move {
             log.lock().unwrap().push(2);
             tx.send(complete()).await.unwrap();
         });
         // Another conversation does not wait
         turns
-            .start(key("u", "other", "3"), |tx| async move {
+            .start(key("u", "other", "3"), |tx, _| async move {
                 tx.send(complete()).await.unwrap();
             })
             .finished()
@@ -361,14 +390,14 @@ mod tests {
     #[tokio::test]
     async fn a_turn_that_breaks_off_ends_with_an_error() {
         let turns = ChatTurns::default();
-        let turn = turns.start(key("u", "c", "t"), |_tx| async { panic!("broke") });
+        let turn = turns.start(key("u", "c", "t"), |_tx, _| async { panic!("broke") });
         assert_eq!(followed(&turn).await[0]["type"], "error");
     }
 
     #[tokio::test]
     async fn only_the_same_user_and_conversation_find_a_turn() {
         let turns = ChatTurns::default();
-        turns.start(key("u", "c", "t"), |tx| async move {
+        turns.start(key("u", "c", "t"), |tx, _| async move {
             tx.send(complete()).await.unwrap();
         });
         assert!(turns.find(&key("someone-else", "c", "t")).is_none());
@@ -378,11 +407,11 @@ mod tests {
     #[tokio::test]
     async fn closing_an_account_stops_its_turns_and_a_deleted_chat_is_forgotten() {
         let turns = ChatTurns::default();
-        let running = turns.start(key("gone", "c", "t"), |_tx| std::future::pending());
-        turns.start(key("u", "deleted", "t"), |tx| async move {
+        let running = turns.start(key("gone", "c", "t"), |_tx, _| std::future::pending());
+        turns.start(key("u", "deleted", "t"), |tx, _| async move {
             tx.send(complete()).await.unwrap();
         });
-        turns.start(key("u", "kept", "t"), |tx| async move {
+        turns.start(key("u", "kept", "t"), |tx, _| async move {
             tx.send(complete()).await.unwrap();
         });
 
@@ -396,11 +425,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_is_told_to_stop_and_ends_its_own_way() {
+        let turns = ChatTurns::default();
+        let turn = turns.start(key("u", "c", "t"), |tx, stop| async move {
+            tx.send(chunk("So far")).await.unwrap();
+            stop.cancelled().await;
+            tx.send(complete()).await.unwrap();
+        });
+        turns.stop(&key("u", "c", "another"));
+        turns.stop(&key("someone-else", "c", "t"));
+        assert!(!turn.stop.is_cancelled());
+        turns.stop(&key("u", "c", "t"));
+        let frames = followed(&turn).await;
+        assert_eq!(frames[0]["content"], "So far");
+        assert_eq!(frames[1]["type"], "chat_complete");
+    }
+
+    #[tokio::test]
+    async fn a_reply_sent_in_pieces_is_put_back_together_once_kept() {
+        let turns = ChatTurns::default();
+        turns
+            .start(key("u", "c", "1"), |tx, _| async move {
+                for piece in ["Hel", "lo", " there"] {
+                    tx.send(chunk(piece)).await.unwrap();
+                }
+                tx.send(complete()).await.unwrap();
+            })
+            .finished()
+            .await;
+        // The turn's own task lets go of it just after it finishes
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        turns.start(key("u", "c", "2"), |tx, _| async move {
+            tx.send(complete()).await.unwrap();
+        });
+        let frames = followed(&turns.find(&key("u", "c", "1")).unwrap()).await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["content"], "Hello there");
+    }
+
+    #[tokio::test]
     async fn only_so_many_finished_turns_are_kept() {
         let turns = ChatTurns::default();
         for n in 0..=MAX_FINISHED + 5 {
             turns
-                .start(key("u", "c", &n.to_string()), |tx| async move {
+                .start(key("u", "c", &n.to_string()), |tx, _| async move {
                     tx.send(complete()).await.unwrap();
                 })
                 .finished()

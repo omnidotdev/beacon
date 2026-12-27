@@ -15,12 +15,13 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use synapse_client::SynapseClient;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use std::fmt::Write as _;
 
 use super::ApiState;
-use super::turns::TurnKey;
+use super::turns::{Turn, TurnKey};
 use crate::agent::{AgentNotifyEvent, AgentRunConfig, run_agent_turn};
 use crate::api::feedback::{FeedbackAnswer, FeedbackManager};
 use crate::context::ContextBuilder;
@@ -53,10 +54,20 @@ pub enum WsIncoming {
         /// can pick the reply up again with `resume`
         #[serde(default)]
         turn_id: Option<String>,
+        /// Whether the client shows a reply as it is written, and so knows
+        /// `chat_restart`
+        #[serde(default)]
+        live: bool,
+        /// Answer the last message again: the id of its reply, which this
+        /// turn's replaces
+        #[serde(default)]
+        replaces: Option<String>,
     },
     /// Pick up the reply to an earlier message in this conversation: what it
     /// has said so far, then the rest as it comes
     Resume { turn_id: String },
+    /// Stop a reply being written, keeping what it has said
+    Stop { turn_id: String },
     /// Client answer to an `ask_user` / permission / `location_request` event
     AgentResponse {
         request_id: uuid::Uuid,
@@ -81,6 +92,9 @@ pub enum WsIncoming {
 pub enum WsOutgoing {
     /// Chat response chunk (streamed)
     ChatChunk { content: String },
+    /// The reply so far was discarded and starts over, sent only to a client
+    /// that asked for a live reply
+    ChatRestart,
     /// Chat response complete
     ChatComplete { message_id: String },
     /// Tool invocation started — emitted immediately on dispatch
@@ -129,7 +143,12 @@ pub enum WsOutgoing {
     /// Pong response
     Pong,
     /// Connection established
-    Connected { session_id: String },
+    Connected {
+        session_id: String,
+        /// What this gateway can do beyond answering, so an app that is newer
+        /// offers nothing it does not know
+        features: &'static [&'static str],
+    },
     /// A result the gateway delivered on its own (a scheduled run), never
     /// part of a reply. `conversation_id` names the conversation whose
     /// history holds it, absent when none does
@@ -138,6 +157,10 @@ pub enum WsOutgoing {
         content: String,
     },
 }
+
+/// What `connected` tells the app this gateway can do: stop a reply, and
+/// answer a message again in place of its reply
+const FEATURES: &[&str] = &["stop", "replace"];
 
 impl WsOutgoing {
     /// Whether this frame is a turn's outcome, after which nothing follows
@@ -341,6 +364,62 @@ fn auth_required(message: &str) -> WsOutgoing {
     }
 }
 
+/// Whether a frame stops a reply
+fn is_stop_frame(frame: &Message) -> bool {
+    matches!(frame, Message::Text(text) if matches!(
+        serde_json::from_str::<WsIncoming>(text),
+        Ok(WsIncoming::Stop { .. })
+    ))
+}
+
+/// The replies a socket is waiting for, sent to it one after another. Going
+/// away with the socket, which stops none of them
+struct Replies {
+    queue: mpsc::UnboundedSender<Arc<Turn>>,
+    waiting: watch::Sender<usize>,
+    _follower: tokio::task::JoinSet<()>,
+}
+
+impl Replies {
+    fn new(client: mpsc::Sender<WsOutgoing>) -> Self {
+        let (queue, mut asked) = mpsc::unbounded_channel::<Arc<Turn>>();
+        let waiting = watch::Sender::new(0);
+        let done = waiting.clone();
+        let mut follower = tokio::task::JoinSet::new();
+        follower.spawn(async move {
+            while let Some(turn) = asked.recv().await {
+                turn.follow(&client).await;
+                drop(turn);
+                done.send_modify(|waiting| *waiting -= 1);
+            }
+        });
+        Self {
+            queue,
+            waiting,
+            _follower: follower,
+        }
+    }
+
+    /// Send the client a turn's reply after the ones before it
+    fn follow(&self, turn: Option<Arc<Turn>>) {
+        if let Some(turn) = turn {
+            self.waiting.send_modify(|waiting| *waiting += 1);
+            let _ = self.queue.send(turn);
+        }
+    }
+
+    /// Wait until no reply is on its way
+    async fn idle(&self) {
+        let mut waiting = self.waiting.subscribe();
+        let _ = waiting.wait_for(|waiting| *waiting == 0).await;
+    }
+
+    /// Whether a reply is still on its way
+    fn busy(&self) -> bool {
+        *self.waiting.borrow() > 0
+    }
+}
+
 /// How a frame arriving at `now` ends the socket, if its sign-in expired.
 /// Past the deadline any frame ends it, so one that keeps sending cannot
 /// hold it open: a chat message is refused, anything else closes it quietly
@@ -511,6 +590,7 @@ async fn handle_socket(
     // Connected means authenticated (when the gateway requires it)
     let connected = WsOutgoing::Connected {
         session_id: session_id.clone(),
+        features: FEATURES,
     };
     if let Ok(msg) = serde_json::to_string(&connected)
         && sender.send(Message::Text(msg.into())).await.is_err()
@@ -633,11 +713,18 @@ async fn handle_socket(
     let session_id_clone = session_id.clone();
     let gk_user_clone = gatekeeper_user_id.clone();
     let mut recv_task = tokio::spawn(async move {
-        let expired = sign_in_expired(sign_in_deadline_at);
+        // Replies are followed one at a time, in the order they were asked
+        // for, beside reading: a `stop` must get through while one is written
+        let replies = Replies::new(tx.clone());
+        let expired = async {
+            sign_in_expired(sign_in_deadline_at).await;
+            // The reply being written is let finish first
+            replies.idle().await;
+        };
         tokio::pin!(expired);
         // A first frame that was not `auth` is handled like any other
-        if let Some(text) = pending_first
-            && let Err(e) = handle_message(
+        if let Some(text) = pending_first {
+            match handle_message(
                 &text,
                 &state,
                 &session_id_clone,
@@ -646,8 +733,12 @@ async fn handle_socket(
                 &feedback_for_recv,
             )
             .await
-        {
-            let _ = tx.send(internal_error(&e)).await;
+            {
+                Ok(turn) => replies.follow(turn),
+                Err(e) => {
+                    let _ = tx.send(internal_error(&e)).await;
+                }
+            }
         }
         loop {
             // A frame already waiting is read first, so a chat message sent
@@ -660,12 +751,15 @@ async fn handle_socket(
             let Some(Ok(msg)) = next else {
                 return RecvEnd::Closed;
             };
-            if let Some(end) = expired_end(sign_in_deadline_at, unix_now(), &msg) {
+            if let Some(end) = expired_end(sign_in_deadline_at, unix_now(), &msg)
+                && !(replies.busy() && is_stop_frame(&msg))
+            {
+                replies.idle().await;
                 return end;
             }
             match msg {
                 Message::Text(text) => {
-                    if let Err(e) = handle_message(
+                    match handle_message(
                         &text,
                         &state,
                         &session_id_clone,
@@ -675,7 +769,10 @@ async fn handle_socket(
                     )
                     .await
                     {
-                        let _ = tx.send(internal_error(&e)).await;
+                        Ok(turn) => replies.follow(turn),
+                        Err(e) => {
+                            let _ = tx.send(internal_error(&e)).await;
+                        }
                     }
                 }
                 Message::Ping(data) => {
@@ -827,7 +924,9 @@ async fn may_open_conversation(
     }
 }
 
-/// Handle a single incoming message
+/// Handle a single incoming message, returning the turn whose reply the
+/// client asked for, if any
+#[allow(clippy::too_many_lines)]
 async fn handle_message(
     text: &str,
     state: &Arc<ApiState>,
@@ -835,7 +934,7 @@ async fn handle_message(
     tx: mpsc::Sender<WsOutgoing>,
     gatekeeper_user_id: Option<&str>,
     feedback: &Arc<FeedbackManager>,
-) -> crate::Result<()> {
+) -> crate::Result<Option<Arc<Turn>>> {
     let incoming: WsIncoming = serde_json::from_str(text)
         .map_err(|e| crate::Error::Config(format!("invalid message: {e}")))?;
 
@@ -855,6 +954,8 @@ async fn handle_message(
             documents,
             attachment_receipt,
             turn_id,
+            live,
+            replaces,
         } => {
             // Attachments are checked before anything else runs, so a refused
             // message reaches no model and is never charged
@@ -874,7 +975,7 @@ async fn handle_message(
                 Err(refusal) => {
                     tracing::warn!(code = refusal.code, "chat attachments refused");
                     send_error(&tx, refusal.code, refusal.message.to_string()).await?;
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             // A message may carry only attachments
@@ -896,7 +997,7 @@ async fn handle_message(
                 let gatekeeper_user_id = gatekeeper_user_id.map(String::from);
                 let feedback = Arc::clone(feedback);
                 let turns = state.chat_turns.clone();
-                turns.start(key, move |turn_tx| async move {
+                turns.start(key, move |turn_tx, stop| async move {
                     if let Err(e) = handle_chat_message(
                         &content,
                         persona_id,
@@ -907,6 +1008,11 @@ async fn handle_message(
                         turn_tx.clone(),
                         gatekeeper_user_id.as_deref(),
                         &feedback,
+                        ReplyOptions {
+                            live,
+                            replaces,
+                            stop,
+                        },
                     )
                     .await
                     {
@@ -914,7 +1020,7 @@ async fn handle_message(
                     }
                 })
             };
-            turn.follow(&tx).await;
+            return Ok(Some(turn));
         }
         WsIncoming::Resume { turn_id } => {
             let key = TurnKey {
@@ -922,7 +1028,18 @@ async fn handle_message(
                 conversation: session_id.to_string(),
                 turn: turn_id,
             };
-            resume_turn(state, &key, &tx).await?;
+            let turn = state.chat_turns.find(&key);
+            if turn.is_none() {
+                send_error(&tx, CODE_TURN_NOT_FOUND, TURN_NOT_FOUND_MESSAGE.to_string()).await?;
+            }
+            return Ok(turn);
+        }
+        WsIncoming::Stop { turn_id } => {
+            state.chat_turns.stop(&TurnKey {
+                user: chat_user_id(state, gatekeeper_user_id, session_id),
+                conversation: session_id.to_string(),
+                turn: turn_id,
+            });
         }
         WsIncoming::AgentResponse { request_id, answer } => {
             let fb_answer = match answer.as_str() {
@@ -936,21 +1053,17 @@ async fn handle_message(
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
-/// Send a turn's reply again from the start and follow it to its end
-async fn resume_turn(
-    state: &Arc<ApiState>,
-    key: &TurnKey,
-    tx: &mpsc::Sender<WsOutgoing>,
-) -> crate::Result<()> {
-    let Some(turn) = state.chat_turns.find(key) else {
-        return send_error(tx, CODE_TURN_NOT_FOUND, TURN_NOT_FOUND_MESSAGE.to_string()).await;
-    };
-    turn.follow(tx).await;
-
-    Ok(())
+/// How a chat message's reply is to be given
+struct ReplyOptions {
+    /// Send the text as it is written
+    live: bool,
+    /// The reply this one replaces
+    replaces: Option<String>,
+    /// Cancelled when the user stops the reply
+    stop: CancellationToken,
 }
 
 /// Handle a chat message and stream the response
@@ -965,7 +1078,10 @@ async fn handle_chat_message(
     tx: mpsc::Sender<WsOutgoing>,
     gatekeeper_user_id: Option<&str>,
     _feedback: &Arc<FeedbackManager>,
+    options: ReplyOptions,
 ) -> crate::Result<()> {
+    // As the user sent it, which is what the history keeps
+    let asked = content.to_string();
     let user_id = chat_user_id(state, gatekeeper_user_id, session_id);
 
     // Ensure user exists (creates if not found, never for a deleted account)
@@ -1022,6 +1138,16 @@ async fn handle_chat_message(
         .find_or_create(&user_id, "web", session_id, &active_persona_id)
         .await
         .map_err(|e| crate::Error::Database(e.to_string()))?;
+
+    // Answering again: the exchange it replaces goes before the history is read
+    if let Some(reply_id) = &options.replaces
+        && !state
+            .session_repo
+            .remove_last_exchange(&session.id, reply_id)
+            .await?
+    {
+        tracing::info!(session_id = %session_id, "reply to replace is not the newest, keeping it");
+    }
 
     tracing::info!(
         active_persona_id = %active_persona_id,
@@ -1276,8 +1402,18 @@ async fn handle_chat_message(
     let (notify_tx, mut notify_rx) = mpsc::channel::<AgentNotifyEvent>(32);
     let tx_notify = tx.clone();
     let notify_bridge = tokio::spawn(async move {
+        // The reply's text as the client has it
+        let mut shown = String::new();
         while let Some(event) = notify_rx.recv().await {
             let ws_msg = match event {
+                AgentNotifyEvent::Text(content) => {
+                    shown.push_str(&content);
+                    WsOutgoing::ChatChunk { content }
+                }
+                AgentNotifyEvent::TextRestart => {
+                    shown.clear();
+                    WsOutgoing::ChatRestart
+                }
                 AgentNotifyEvent::ToolStart { tool_id, name } => {
                     WsOutgoing::ToolStart { tool_id, name }
                 }
@@ -1298,6 +1434,7 @@ async fn handle_chat_message(
             };
             let _ = tx_notify.send(ws_msg).await;
         }
+        shown
     });
 
     // The workspace a managed turn bills, for refunding the charges it could
@@ -1312,6 +1449,7 @@ async fn handle_chat_message(
 
     let agent_config = AgentRunConfig {
         prompt: augmented_prompt,
+        asked: Some(asked),
         system_prompt,
         max_tokens: crate::config::synapse_bridge::reply_tokens(&model, state.llm_max_tokens),
         model,
@@ -1322,6 +1460,8 @@ async fn handle_chat_message(
         saved_memories: None,
         user_id: user_id.clone(),
         notify: Some(notify_tx),
+        live_text: options.live,
+        stop: options.stop,
         synapse_override: Some(synapse),
         memory_ai: memory_ai.clone(),
         attachments: (!attachments.is_empty()).then_some(attachments),
@@ -1338,7 +1478,8 @@ async fn handle_chat_message(
     };
 
     let agent_result = run_agent_turn(state, agent_config).await;
-    notify_bridge.abort();
+    // The turn dropped its sender, so this ends once every event is passed on
+    let shown = notify_bridge.await.unwrap_or_default();
 
     let full_response = match agent_result {
         Ok(text) => text,
@@ -1365,13 +1506,12 @@ async fn handle_chat_message(
         }
     };
 
-    // Stream the full response as a single chunk so WS clients receive it
-    if !full_response.is_empty() {
-        tx.send(WsOutgoing::ChatChunk {
-            content: full_response.clone(),
-        })
-        .await
-        .map_err(|_| crate::Error::Config("channel closed".to_string()))?;
+    // Send what the client has not seen: all of a reply it did not follow
+    // live, or a note added at the end
+    for frame in rest_of_reply(&shown, &full_response) {
+        tx.send(frame)
+            .await
+            .map_err(|_| crate::Error::Config("channel closed".to_string()))?;
     }
 
     // Retrieve the stored assistant message ID for ChatComplete
@@ -1419,6 +1559,19 @@ async fn handle_chat_message(
     }
 
     Ok(())
+}
+
+/// The frames that complete a reply for a client that has `shown` of it. When
+/// the finished reply does not continue what was shown, it starts over
+fn rest_of_reply(shown: &str, reply: &str) -> Vec<WsOutgoing> {
+    let chunk = |content: &str| WsOutgoing::ChatChunk {
+        content: content.to_string(),
+    };
+    match reply.strip_prefix(shown) {
+        Some("") => vec![],
+        Some(rest) => vec![chunk(rest)],
+        None => vec![WsOutgoing::ChatRestart, chunk(reply)],
+    }
 }
 
 /// Send one frame to the socket
@@ -1475,9 +1628,12 @@ const CODE_AGENT_ERROR: &str = "agent_error";
 /// gateway billing refusal: an unusable answer says why in plain words, and
 /// anything else reads as a reply that could not be finished
 const fn turn_failure_reply(error: &crate::Error) -> (&'static str, &'static str) {
-    use crate::agent::answer::{ANSWER_FAILED_MESSAGE, CODE_ANSWER_FAILED};
+    use crate::agent::answer::{
+        ANSWER_FAILED_MESSAGE, CODE_ANSWER_FAILED, CODE_STOPPED, STOPPED_MESSAGE, UnusableAnswer,
+    };
 
     match error {
+        crate::Error::UnusableAnswer(UnusableAnswer::Stopped) => (CODE_STOPPED, STOPPED_MESSAGE),
         crate::Error::UnusableAnswer(unusable) => (CODE_ANSWER_FAILED, unusable.user_message()),
         _ => (CODE_AGENT_ERROR, ANSWER_FAILED_MESSAGE),
     }
@@ -1727,6 +1883,105 @@ mod tests {
         assert_eq!(parsed.question, "Which env?");
         assert_eq!(parsed.options.unwrap().len(), 2);
         assert!(!parsed.multi_select);
+    }
+}
+
+#[cfg(test)]
+mod live_reply_tests {
+    use std::time::Duration;
+
+    use axum::extract::ws::Message;
+    use tokio::sync::mpsc;
+
+    use super::{Replies, WsIncoming, WsOutgoing, is_stop_frame, rest_of_reply};
+    use crate::api::turns::{ChatTurns, TurnKey};
+
+    fn key(turn: &str) -> TurnKey {
+        TurnKey {
+            user: "u".to_string(),
+            conversation: "c".to_string(),
+            turn: turn.to_string(),
+        }
+    }
+
+    fn complete() -> WsOutgoing {
+        WsOutgoing::ChatComplete {
+            message_id: "m".to_string(),
+        }
+    }
+
+    fn frames(shown: &str, reply: &str) -> Vec<serde_json::Value> {
+        rest_of_reply(shown, reply)
+            .iter()
+            .map(|frame| serde_json::to_value(frame).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_client_gets_only_what_it_has_not_seen() {
+        assert!(frames("Hello", "Hello").is_empty());
+        assert_eq!(frames("", "Hello")[0]["content"], "Hello");
+        assert_eq!(frames("Hello", "Hello, cut off")[0]["content"], ", cut off");
+    }
+
+    #[test]
+    fn a_reply_that_changed_starts_over() {
+        let frames = frames("Hello", "Bye");
+        assert_eq!(frames[0]["type"], "chat_restart");
+        assert_eq!(frames[1]["content"], "Bye");
+    }
+
+    #[test]
+    fn an_older_app_gets_no_live_text() {
+        let chat = serde_json::from_str(r#"{"type":"chat","content":"hi"}"#).unwrap();
+        let WsIncoming::Chat { live, replaces, .. } = chat else {
+            panic!("not a chat");
+        };
+        assert!(!live && replaces.is_none());
+    }
+
+    #[test]
+    fn only_a_stop_frame_is_one() {
+        assert!(is_stop_frame(&Message::Text(
+            r#"{"type":"stop","turn_id":"t"}"#.into()
+        )));
+        assert!(!is_stop_frame(&Message::Text(r#"{"type":"ping"}"#.into())));
+    }
+
+    #[tokio::test]
+    async fn replies_come_one_after_another_and_can_be_stopped_meanwhile() {
+        let turns = ChatTurns::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let replies = Replies::new(tx);
+        let chunk = |content: &str| WsOutgoing::ChatChunk {
+            content: content.to_string(),
+        };
+        let (first, second) = (chunk("first"), chunk("second"));
+        replies.follow(Some(turns.start(key("1"), |tx, stop| async move {
+            stop.cancelled().await;
+            tx.send(first).await.unwrap();
+            tx.send(complete()).await.unwrap();
+        })));
+        replies.follow(Some(turns.start(key("2"), |tx, _| async move {
+            tx.send(second).await.unwrap();
+            tx.send(complete()).await.unwrap();
+        })));
+        assert!(replies.busy());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), replies.idle())
+                .await
+                .is_err()
+        );
+
+        turns.stop(&key("1"));
+        replies.idle().await;
+        for expected in ["first", "second"] {
+            let frame = serde_json::to_value(rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["content"], expected);
+            let frame = serde_json::to_value(rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["type"], "chat_complete");
+        }
+        assert!(!replies.busy());
     }
 }
 
