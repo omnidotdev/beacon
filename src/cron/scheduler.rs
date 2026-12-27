@@ -40,7 +40,7 @@ pub enum CronAction {
     AgentPrompt {
         /// Prompt text
         prompt: String,
-        /// Delivery channel (`telegram`, `discord`, `slack`, `ws_push`)
+        /// Delivery channel (`telegram`, `discord`, `ws_push`)
         channel: String,
         /// The chat on `channel` the answer goes to
         #[serde(default)]

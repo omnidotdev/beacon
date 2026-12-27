@@ -335,17 +335,8 @@ pub struct ApiKeys {
     /// Discord bot token
     pub discord: Option<String>,
 
-    /// Slack bot token
-    pub slack: Option<String>,
-
     /// Telegram bot token
     pub telegram: Option<String>,
-
-    /// `WhatsApp` Business API access token
-    pub whatsapp: Option<String>,
-
-    /// `WhatsApp` phone number ID
-    pub whatsapp_phone_id: Option<String>,
 
     /// Signal CLI REST API URL (e.g., `<http://localhost:8080>`)
     pub signal_api_url: Option<String>,
@@ -388,7 +379,6 @@ pub struct ApiKeys {
 }
 
 crate::config::redact::redacted_debug!(ApiKeys {
-    whatsapp_phone_id,
     signal_api_url,
     signal_phone,
     matrix_homeserver,
@@ -406,9 +396,7 @@ crate::config::redact::redacted_debug!(ApiKeys {
     elevenlabs,
     deepgram,
     discord,
-    slack,
     telegram,
-    whatsapp,
     matrix_access_token,
     teams_client_secret,
 });
@@ -944,10 +932,7 @@ impl Config {
             elevenlabs: env_or("ELEVENLABS_API_KEY", fc.api_keys.elevenlabs.as_ref()),
             deepgram: env_or("DEEPGRAM_API_KEY", fc.api_keys.deepgram.as_ref()),
             discord: env_or("DISCORD_TOKEN", fc.api_keys.discord.as_ref()),
-            slack: env_or("SLACK_BOT_TOKEN", fc.api_keys.slack.as_ref()),
             telegram: env_or("TELEGRAM_BOT_TOKEN", fc.api_keys.telegram.as_ref()),
-            whatsapp: std::env::var("WHATSAPP_TOKEN").ok(),
-            whatsapp_phone_id: std::env::var("WHATSAPP_PHONE_ID").ok(),
             signal_api_url: std::env::var("SIGNAL_API_URL").ok(),
             signal_phone: std::env::var("SIGNAL_PHONE").ok(),
             matrix_homeserver: std::env::var("MATRIX_HOMESERVER").ok(),

@@ -11,11 +11,9 @@ pub mod irc;
 pub mod line;
 mod matrix;
 mod signal;
-mod slack;
 mod teams;
 mod telegram;
 pub mod twilio;
-mod whatsapp;
 
 use async_trait::async_trait;
 
@@ -28,14 +26,12 @@ pub use imessage::{IMessageChannel, IMessageChat, IMessageMessage};
 pub use line::LineChannel;
 pub use matrix::MatrixChannel;
 pub use signal::{SignalChannel, SignalMessage};
-pub use slack::{SlackChannel, SlackEvent};
 pub use teams::{TeamsActivity, TeamsChannel};
 pub use telegram::{
     BotCommand, MediaFileRef, TelegramAccount, TelegramAccountRegistry, TelegramChannel,
     TelegramRateLimiter, UpdateDedup, extract_update_media_refs, should_skip_group_message,
 };
 pub use twilio::TwilioChannel;
-pub use whatsapp::{WhatsAppChannel, WhatsAppWebhook};
 
 use crate::Result;
 use crate::attachments::download::Budget;

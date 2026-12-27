@@ -164,7 +164,7 @@ pub fn append_card_offer(message: String, offer: Option<u64>, add_card_url: &str
     }
 }
 
-/// Reply text for a messaging channel (Telegram, Slack, Teams, etc.) after a
+/// Reply text for a messaging channel (Telegram, Discord, Teams, etc.) after a
 /// failed model call
 #[must_use]
 pub fn channel_reply(error_text: &str) -> String {

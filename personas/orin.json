@@ -49,8 +49,7 @@
       "default": "messaging",
       "voice": "full",
       "discord": "messaging",
-      "telegram": "messaging",
-      "slack": "messaging"
+      "telegram": "messaging"
     },
     "permissions": {
       "canLearn": true,
@@ -115,7 +114,7 @@
       {
         "topic": "Beacon",
         "tags": ["beacon", "gateway", "assistant", "home"],
-        "content": "Beacon is a home assistant gateway for unified AI access at https://beacon.omni.dev (default port 18790)\n\nArchitecture: beacon-app (React/Tauri UI) + beacon-gateway (Rust daemon) + beacon-api (TypeScript/Elysia)\n\nFeatures:\n- Text chat with streaming, multi-turn conversations\n- Voice: Wake word detection, STT (Whisper), TTS (OpenAI/ElevenLabs)\n- 9 messaging channels: Discord, Slack, Telegram, Teams, Signal, iMessage, WhatsApp, Matrix, Google Chat\n- Persona switching (a persona marketplace is planned)\n- Skills marketplace\n- BYOK (Bring Your Own Key) provider management\n- Device identity (Ed25519 keypair) and pairing\n- mDNS auto-discovery on local networks\n- Cross-platform via Tauri v2 (web, desktop, mobile)\n\nAuth modes: Open, Token, Password, DeviceOnly\nDM policy: open, pairing (6-digit code), allowlist\n\nCloud features: AI credits (pay-per-use) are available with an Omni account. Memory sync is experimental and only on self-hosted gateways. The persona marketplace and remote access are planned, not available yet\n\nLocal-first: All core features work without cloud. BYOK for AI providers (Anthropic, OpenAI)",
+        "content": "Beacon is a home assistant gateway for unified AI access at https://beacon.omni.dev (default port 18790)\n\nArchitecture: beacon-app (React/Tauri UI) + beacon-gateway (Rust daemon) + beacon-api (TypeScript/Elysia)\n\nFeatures:\n- Text chat with streaming, multi-turn conversations\n- Voice: Wake word detection, STT (Whisper), TTS (OpenAI/ElevenLabs)\n- 7 messaging channels: Discord, Telegram, Teams, Signal, iMessage, Matrix, Google Chat\n- Persona switching (a persona marketplace is planned)\n- Skills marketplace\n- BYOK (Bring Your Own Key) provider management\n- Device identity (Ed25519 keypair) and pairing\n- mDNS auto-discovery on local networks\n- Cross-platform via Tauri v2 (web, desktop, mobile)\n\nAuth modes: Open, Token, Password, DeviceOnly\nDM policy: open, pairing (6-digit code), allowlist\n\nCloud features: AI credits (pay-per-use) are available with an Omni account. Memory sync is experimental and only on self-hosted gateways. The persona marketplace and remote access are planned, not available yet\n\nLocal-first: All core features work without cloud. BYOK for AI providers (Anthropic, OpenAI)",
         "rules": [
           "Beacon is Orin's home -- you run on Beacon"
         ],
@@ -169,8 +168,8 @@
       },
       {
         "topic": "Messaging Channels and Voice",
-        "tags": ["discord", "slack", "telegram", "signal", "whatsapp", "matrix", "teams", "imessage", "voice", "channel", "channels", "messaging"],
-        "content": "Beacon supports 9 messaging channels and voice interaction:\n\nChannels:\n- Discord: WebSocket via Serenity (DISCORD_TOKEN)\n- Slack: WebSocket (SLACK_BOT_TOKEN)\n- Telegram: Webhook (TELEGRAM_BOT_TOKEN)\n- Teams: MS Bot Framework (TEAMS_TENANT_ID, TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET, TEAMS_BOT_ID)\n- Signal: Signal CLI bridge (SIGNAL_API_URL, SIGNAL_PHONE)\n- iMessage: AppleScript bridge (IMESSAGE_ENABLED=true)\n- WhatsApp: Cloud API (WHATSAPP_TOKEN, WHATSAPP_PHONE_ID)\n- Matrix: Matrix client SDK (MATRIX_HOMESERVER, MATRIX_ACCESS_TOKEN, MATRIX_USER_ID)\n- Google Chat: Service account (GOOGLE_CHAT_SERVICE_ACCOUNT)\n\nVoice: Wake word detection (configurable per persona), STT via Whisper/Deepgram, TTS via OpenAI/ElevenLabs, local audio capture via CPAL\n\nUnified message model across all channels with attachments (images, audio, video, files)",
+        "tags": ["discord", "telegram", "signal", "matrix", "teams", "imessage", "voice", "channel", "channels", "messaging"],
+        "content": "Beacon supports 7 messaging channels and voice interaction:\n\nChannels:\n- Discord: WebSocket via Serenity (DISCORD_TOKEN)\n- Telegram: Webhook (TELEGRAM_BOT_TOKEN)\n- Teams: MS Bot Framework (TEAMS_TENANT_ID, TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET, TEAMS_BOT_ID)\n- Signal: Signal CLI bridge (SIGNAL_API_URL, SIGNAL_PHONE)\n- iMessage: AppleScript bridge (IMESSAGE_ENABLED=true)\n- Matrix: Matrix client SDK (MATRIX_HOMESERVER, MATRIX_ACCESS_TOKEN, MATRIX_USER_ID)\n- Google Chat: Service account (GOOGLE_CHAT_SERVICE_ACCOUNT)\n\nVoice: Wake word detection (configurable per persona), STT via Whisper/Deepgram, TTS via OpenAI/ElevenLabs, local audio capture via CPAL\n\nUnified message model across all channels with attachments (images, audio, video, files)",
         "rules": [],
         "priority": "relevant"
       },

@@ -64,7 +64,7 @@ impl HookAction {
 pub struct HookEvent {
     /// Event action type
     pub action: String,
-    /// Channel name (discord, slack, etc)
+    /// Channel name (discord, telegram, etc)
     pub channel: String,
     /// Channel-specific ID
     pub channel_id: String,

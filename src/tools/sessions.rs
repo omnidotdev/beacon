@@ -26,7 +26,7 @@ impl fmt::Debug for SessionTools {
 pub struct SessionInfo {
     /// Unique session identifier
     pub id: String,
-    /// Channel type (e.g., "voice", "discord", "slack")
+    /// Channel type (e.g., "voice", "discord", "telegram")
     pub channel: String,
     /// Channel-specific identifier
     pub channel_id: String,

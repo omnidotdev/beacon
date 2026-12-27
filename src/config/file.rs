@@ -32,7 +32,7 @@ pub struct BeaconConfigFile {
     #[serde(default)]
     pub api_keys: ApiKeysFileConfig,
 
-    /// Channel configuration (Discord, Slack, etc)
+    /// Channel configuration (Discord, Telegram, etc)
     #[serde(default)]
     pub channels: ChannelsFileConfig,
 
@@ -183,7 +183,6 @@ pub struct ApiKeysFileConfig {
     pub elevenlabs: Option<String>,
     pub deepgram: Option<String>,
     pub discord: Option<String>,
-    pub slack: Option<String>,
     pub telegram: Option<String>,
 }
 
@@ -195,7 +194,6 @@ crate::config::redact::redacted_debug!(ApiKeysFileConfig {
     elevenlabs,
     deepgram,
     discord,
-    slack,
     telegram,
 });
 
@@ -204,9 +202,6 @@ crate::config::redact::redacted_debug!(ApiKeysFileConfig {
 pub struct ChannelsFileConfig {
     #[serde(default)]
     pub discord: Option<ChannelToggle>,
-
-    #[serde(default)]
-    pub slack: Option<ChannelToggle>,
 
     #[serde(default)]
     pub telegram: Option<ChannelToggle>,

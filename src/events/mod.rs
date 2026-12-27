@@ -165,7 +165,7 @@ impl OmniEvent {
 /// # Arguments
 ///
 /// - `session_id` - Unique session identifier (used as conversation ID and subject)
-/// - `channel` - Channel name (e.g., `"discord"`, `"slack"`)
+/// - `channel` - Channel name (e.g., `"discord"`, `"telegram"`)
 /// - `organization_id` - Organization/user scoping identifier
 #[must_use]
 pub fn build_conversation_started_event(
@@ -189,7 +189,7 @@ pub fn build_conversation_started_event(
 /// # Arguments
 ///
 /// - `session_id` - Unique session identifier (used as conversation ID and subject)
-/// - `channel` - Channel name (e.g., `"discord"`, `"slack"`)
+/// - `channel` - Channel name (e.g., `"discord"`, `"telegram"`)
 /// - `organization_id` - Organization/user scoping identifier
 #[must_use]
 pub fn build_conversation_ended_event(
