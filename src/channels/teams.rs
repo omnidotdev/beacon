@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 
-use super::{Attachment, Channel, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, IncomingMessage, OutgoingMessage, mime_from_name};
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 /// Microsoft Teams channel adapter
@@ -85,6 +86,50 @@ pub struct TeamsAttachment {
     pub content_url: Option<String>,
     /// Filename
     pub name: Option<String>,
+    /// What the attachment holds, for a file sent in a chat
+    pub content: Option<serde_json::Value>,
+}
+
+/// The type Teams gives a file sent in a chat, whose own type it leaves out
+const FILE_DOWNLOAD_TYPE: &str = "application/vnd.microsoft.teams.file.download.info";
+
+impl TeamsAttachment {
+    /// The file this attachment holds, if it is one
+    fn attachment(&self) -> Option<Attachment> {
+        let declared = self
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        if declared == FILE_DOWNLOAD_TYPE {
+            // A link that needs no login
+            let url = self.content.as_ref()?.get("downloadUrl")?.as_str()?;
+            let mime_type = self
+                .name
+                .as_deref()
+                .map_or("application/octet-stream", mime_from_name);
+            return Some(Attachment::from_url(
+                url.to_string(),
+                mime_type.to_string(),
+                self.name.clone(),
+            ));
+        }
+        Some(Attachment::from_url(
+            self.content_url.clone()?,
+            declared.to_string(),
+            self.name.clone(),
+        ))
+    }
+}
+
+/// Whether `url` is on a host of the Bot Framework, the only ones the bot's
+/// token may be sent to
+fn is_bot_framework(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some_and(|host| {
+                host == "smba.trafficmanager.net" || host.ends_with(".botframework.com")
+            })
+    })
 }
 
 /// Conversation account
@@ -351,18 +396,7 @@ impl TeamsChannel {
             .as_ref()
             .map(|atts| {
                 atts.iter()
-                    .filter_map(|att| {
-                        let content_url = att.content_url.clone()?;
-                        let mime_type = att
-                            .content_type
-                            .clone()
-                            .unwrap_or_else(|| "application/octet-stream".to_string());
-                        Some(Attachment::from_url(
-                            content_url,
-                            mime_type,
-                            att.name.clone(),
-                        ))
-                    })
+                    .filter_map(TeamsAttachment::attachment)
                     .collect()
             })
             .unwrap_or_default();
@@ -544,6 +578,24 @@ impl Channel for TeamsChannel {
         "teams"
     }
 
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let url = attachment
+            .url
+            .as_deref()
+            .filter(|url| is_bot_framework(url))?;
+        let token = match self.get_access_token().await {
+            Ok(token) => token,
+            Err(e) => return Some(Err(e)),
+        };
+        let request = download::client().get(url).bearer_auth(token);
+        Some(download::fetch_capped(request, cap, budget).await)
+    }
+
     async fn connect(&mut self) -> Result<()> {
         // Verify credentials by getting initial access token
         let _token = self.get_access_token().await?;
@@ -633,5 +685,49 @@ impl Channel for TeamsChannel {
         _emoji: &str,
     ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_sent_in_a_chat_is_read_from_its_download_link() {
+        let file: TeamsAttachment = serde_json::from_value(serde_json::json!({
+            "contentType": FILE_DOWNLOAD_TYPE,
+            "contentUrl": "https://contoso.sharepoint.com/plan.pdf",
+            "name": "plan.pdf",
+            "content": {"downloadUrl": "https://contoso.sharepoint.com/download?x=1"},
+        }))
+        .unwrap();
+        let file = file.attachment().unwrap();
+        assert_eq!(
+            file.url.as_deref(),
+            Some("https://contoso.sharepoint.com/download?x=1")
+        );
+        assert_eq!(file.mime_type, "application/pdf");
+
+        // The HTML copy of a message's text is not a file
+        let html: TeamsAttachment = serde_json::from_value(serde_json::json!({
+            "contentType": "text/html", "content": "<p>hi</p>",
+        }))
+        .unwrap();
+        assert!(html.attachment().is_none());
+    }
+
+    #[test]
+    fn the_token_is_only_for_the_bot_framework() {
+        assert!(is_bot_framework(
+            "https://smba.trafficmanager.net/amer/v3/attachments/1/views/original"
+        ));
+        for url in [
+            "http://smba.trafficmanager.net/a",
+            "https://smba.trafficmanager.net.example.com/a",
+            "https://evilbotframework.com/a",
+            "https://smba.trafficmanager.net@example.com/a",
+        ] {
+            assert!(!is_bot_framework(url), "{url}");
+        }
     }
 }

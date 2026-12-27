@@ -18,7 +18,8 @@ use async_trait::async_trait;
 use reqwest::Client;
 use tokio::sync::mpsc;
 
-use super::{Channel, ChannelCapability, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, ChannelCapability, IncomingMessage, OutgoingMessage};
+use crate::attachments::download::Budget;
 use crate::{Error, Result};
 
 pub use dedup::UpdateDedup;
@@ -115,6 +116,23 @@ impl Channel for TelegramChannel {
             ChannelCapability::ForumTopics,
             ChannelCapability::Stickers,
         ]
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let id = attachment
+            .url
+            .as_deref()?
+            .strip_prefix(polling::FILE_SCHEME)?;
+        Some(
+            self.download_file(id, cap, budget)
+                .await
+                .map(|(data, _)| data),
+        )
     }
 
     async fn connect(&mut self) -> Result<()> {

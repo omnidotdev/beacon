@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::State;
@@ -14,7 +15,8 @@ use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, mpsc};
 
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, IncomingMessage, OutgoingMessage, mime_from_name};
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 /// Feishu bot connection configuration
@@ -44,13 +46,29 @@ crate::config::redact::redacted_debug!(FeishuConfig {
     encrypt_key,
 });
 
+/// Feishu's API
+const API_BASE: &str = "https://open.feishu.cn/open-apis";
+
+/// How an attachment names the Feishu message and key holding its file
+const RESOURCE_SCHEME: &str = "feishu://resource/";
+
+/// How long before a token ends it is replaced
+const TOKEN_MARGIN: Duration = Duration::from_secs(300);
+
+/// A tenant access token and when to replace it
+struct Token {
+    value: String,
+    replace_at: Instant,
+}
+
 /// Feishu channel adapter
 pub struct FeishuChannel {
     config: FeishuConfig,
     client: reqwest::Client,
-    access_token: Arc<RwLock<Option<String>>>,
+    access_token: Arc<RwLock<Option<Token>>>,
     message_tx: Option<mpsc::Sender<IncomingMessage>>,
     connected: Arc<AtomicBool>,
+    api_base: String,
 }
 
 impl FeishuChannel {
@@ -63,6 +81,7 @@ impl FeishuChannel {
             access_token: Arc::new(RwLock::new(None)),
             message_tx: None,
             connected: Arc::new(AtomicBool::new(false)),
+            api_base: API_BASE.to_string(),
         }
     }
 
@@ -78,6 +97,7 @@ impl FeishuChannel {
             access_token: Arc::new(RwLock::new(None)),
             message_tx: Some(tx),
             connected: Arc::new(AtomicBool::new(false)),
+            api_base: API_BASE.to_string(),
         };
         (channel, rx)
     }
@@ -95,6 +115,9 @@ struct TenantTokenRequest {
 struct TenantTokenResponse {
     code: i32,
     tenant_access_token: Option<String>,
+    /// Seconds the token lasts
+    #[serde(default)]
+    expire: u64,
 }
 
 /// Feishu webhook event envelope
@@ -129,6 +152,35 @@ pub fn parse_feishu_text_content(content_json: &str) -> Option<String> {
     serde_json::from_str::<FeishuTextContent>(content_json)
         .ok()
         .map(|c| c.text)
+}
+
+/// The file a message of `message_type` holds, if it is one
+fn attachment_from(message_id: &str, message_type: &str, content_json: &str) -> Option<Attachment> {
+    let content: serde_json::Value = serde_json::from_str(content_json).ok()?;
+    let text = |name: &str| content.get(name).and_then(serde_json::Value::as_str);
+    let filename = text("file_name").map(String::from);
+    let (key, resource, mime_type) = match message_type {
+        "image" => (text("image_key")?, "image", "image/jpeg"),
+        "file" => (
+            text("file_key")?,
+            "file",
+            filename
+                .as_deref()
+                .map_or("application/octet-stream", mime_from_name),
+        ),
+        "audio" => (text("file_key")?, "file", "audio/ogg"),
+        "media" => (text("file_key")?, "file", "video/mp4"),
+        _ => return None,
+    };
+    Some(Attachment::from_url(
+        format!(
+            "{RESOURCE_SCHEME}{}/{}/{resource}",
+            urlencoding::encode(message_id),
+            urlencoding::encode(key)
+        ),
+        mime_type.to_string(),
+        filename,
+    ))
 }
 
 /// Shared state for the webhook axum server
@@ -305,6 +357,11 @@ async fn handle_webhook(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
+    let message_type = message
+        .and_then(|m| m.get("message_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("text");
+
     let text = parse_feishu_text_content(content_str).unwrap_or_default();
 
     let chat_id = message
@@ -319,6 +376,8 @@ async fn handle_webhook(
         .unwrap_or("")
         .to_string();
 
+    let attachment = attachment_from(&message_id, message_type, content_str);
+
     let incoming = IncomingMessage {
         id: message_id,
         channel_id: chat_id,
@@ -327,7 +386,7 @@ async fn handle_webhook(
         content: text,
         is_dm: false,
         reply_to: None,
-        attachments: Vec::new(),
+        attachments: attachment.into_iter().collect(),
         thread_id: None,
         callback_data: None,
     };
@@ -340,21 +399,21 @@ async fn handle_webhook(
     StatusCode::OK.into_response()
 }
 
-#[async_trait]
-impl Channel for FeishuChannel {
-    fn name(&self) -> &'static str {
-        "feishu"
-    }
+impl FeishuChannel {
+    /// A tenant access token, replaced shortly before it ends
+    async fn token(&self) -> Result<String> {
+        if let Some(token) = self.access_token.read().await.as_ref()
+            && Instant::now() < token.replace_at
+        {
+            return Ok(token.value.clone());
+        }
 
-    fn capabilities(&self) -> &'static [super::ChannelCapability] {
-        &[]
-    }
-
-    async fn connect(&mut self) -> Result<()> {
-        // Get tenant access token
         let resp = self
             .client
-            .post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal/")
+            .post(format!(
+                "{}/auth/v3/tenant_access_token/internal/",
+                self.api_base
+            ))
             .json(&TenantTokenRequest {
                 app_id: self.config.app_id.clone(),
                 app_secret: self.config.app_secret.clone(),
@@ -375,14 +434,56 @@ impl Channel for FeishuChannel {
             )));
         }
 
-        let token = token_resp
+        let value = token_resp
             .tenant_access_token
             .ok_or_else(|| Error::Channel("Feishu token response missing token".to_string()))?;
+        let lasts = Duration::from_secs(token_resp.expire).saturating_sub(TOKEN_MARGIN);
+        *self.access_token.write().await = Some(Token {
+            value: value.clone(),
+            replace_at: Instant::now() + lasts,
+        });
+        Ok(value)
+    }
+}
 
-        {
-            let mut guard = self.access_token.write().await;
-            *guard = Some(token);
-        }
+#[async_trait]
+impl Channel for FeishuChannel {
+    fn name(&self) -> &'static str {
+        "feishu"
+    }
+
+    fn capabilities(&self) -> &'static [super::ChannelCapability] {
+        &[]
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        // The ID and key are already URL-encoded
+        let mut parts = attachment
+            .url
+            .as_deref()?
+            .strip_prefix(RESOURCE_SCHEME)?
+            .splitn(3, '/');
+        let (message_id, key, resource) = (parts.next()?, parts.next()?, parts.next()?);
+        let token = match self.token().await {
+            Ok(token) => token,
+            Err(e) => return Some(Err(e)),
+        };
+        let request = download::client()
+            .get(format!(
+                "{}/im/v1/messages/{message_id}/resources/{key}?type={resource}",
+                self.api_base
+            ))
+            .bearer_auth(token);
+        Some(download::fetch_capped(request, cap, budget).await)
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        self.token().await?;
 
         // Start webhook server for inbound messages
         if let Some(tx) = &self.message_tx {
@@ -433,16 +534,19 @@ impl Channel for FeishuChannel {
     }
 
     async fn send(&self, message: OutgoingMessage) -> Result<()> {
-        let token =
-            self.access_token.read().await.clone().ok_or_else(|| {
-                Error::Channel("Feishu not connected (no access token)".to_string())
-            })?;
+        if !self.is_connected() {
+            return Err(Error::Channel("Feishu not connected".to_string()));
+        }
+        let token = self.token().await?;
 
         let content = serde_json::json!({ "text": message.content }).to_string();
 
         let resp = self
             .client
-            .post("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id")
+            .post(format!(
+                "{}/im/v1/messages?receive_id_type=chat_id",
+                self.api_base
+            ))
             .bearer_auth(&token)
             .json(&serde_json::json!({
                 "receive_id": message.channel_id,
@@ -738,5 +842,80 @@ mod tests {
             .unwrap()
             .status();
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn files_are_named_by_message_and_key() {
+        let file = attachment_from(
+            "om_1",
+            "file",
+            r#"{"file_key":"file_1","file_name":"notes.md"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.url.as_deref(),
+            Some("feishu://resource/om_1/file_1/file")
+        );
+        assert_eq!(file.mime_type, "text/markdown");
+
+        let image = attachment_from("om_1", "image", r#"{"image_key":"img/../1"}"#).unwrap();
+        assert_eq!(
+            image.url.as_deref(),
+            Some("feishu://resource/om_1/img%2F..%2F1/image")
+        );
+        assert!(attachment_from("om_1", "text", r#"{"text":"hi"}"#).is_none());
+    }
+
+    /// A stand-in API whose tokens last `expire` seconds, counting them
+    async fn api(expire: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&issued);
+        let app = axum::Router::new()
+            .route(
+                "/auth/v3/tenant_access_token/internal/",
+                post(move || async move {
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(serde_json::json!({
+                        "code": 0, "tenant_access_token": format!("t{n}"), "expire": expire
+                    }))
+                }),
+            )
+            .route(
+                "/im/v1/messages/om_1/resources/file_1",
+                axum::routing::get(
+                    |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                     headers: axum::http::HeaderMap| async move {
+                        let login = headers["authorization"].to_str().unwrap().to_string();
+                        format!("{login} {}", query.unwrap_or_default())
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, issued)
+    }
+
+    #[tokio::test]
+    async fn files_are_fetched_with_a_token_replaced_before_it_ends() {
+        let file = Attachment::from_url(
+            "feishu://resource/om_1/file_1/file".to_string(),
+            "application/pdf".to_string(),
+            None,
+        );
+        // Lasting two hours, one token serves both; a spent one is replaced
+        for (expire, tokens, last) in [
+            (7200, 1, "Bearer t1 type=file"),
+            (60, 2, "Bearer t2 type=file"),
+        ] {
+            let (base, issued) = api(expire).await;
+            let mut channel = FeishuChannel::new(test_config());
+            channel.api_base = base;
+            let budget = Budget::new(1000);
+            let _ = channel.fetch_attachment(&file, 100, &budget).await;
+            let fetched = channel.fetch_attachment(&file, 100, &budget).await;
+            assert_eq!(String::from_utf8(fetched.unwrap().unwrap()).unwrap(), last);
+            assert_eq!(issued.load(Ordering::SeqCst), tokens);
+        }
     }
 }

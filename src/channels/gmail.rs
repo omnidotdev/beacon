@@ -14,7 +14,8 @@ use google_gmail1::hyper_rustls::HttpsConnector;
 use google_gmail1::hyper_util::client::legacy::connect::HttpConnector;
 use tokio::sync::mpsc;
 
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, IncomingMessage, OutgoingMessage, mime_from_name};
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 /// Gmail connection configuration
@@ -60,6 +61,21 @@ impl GmailChannel {
             connected: Arc::new(AtomicBool::new(false)),
         };
         (channel, rx)
+    }
+}
+
+impl GmailChannel {
+    /// One attachment's bytes
+    async fn attachment_data(&self, message_id: &str, id: &str) -> Result<Vec<u8>> {
+        let hub = build_hub(&self.config.credentials_path, &self.config.user_email).await?;
+        let (_, body) = hub
+            .users()
+            .messages_attachments_get("me", message_id, id)
+            .doit()
+            .await
+            .map_err(|e| Error::Channel(format!("Gmail get attachment failed: {e}")))?;
+        body.data
+            .ok_or_else(|| Error::Attachment("Gmail sent no data".to_string()))
     }
 }
 
@@ -117,13 +133,12 @@ pub fn extract_text_body(payload: &google_gmail1::api::MessagePart) -> String {
         .mime_type
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("text/plain"))
+        && payload.filename.as_deref().unwrap_or_default().is_empty()
         && let Some(body) = &payload.body
         && let Some(data) = &body.data
     {
-        let data_str = String::from_utf8_lossy(data);
-        if let Ok(decoded) = base64_url_decode(&data_str) {
-            return decoded;
-        }
+        // The Gmail library has already undone the base64
+        return String::from_utf8_lossy(data).into_owned();
     }
 
     // Recurse into child parts
@@ -139,22 +154,79 @@ pub fn extract_text_body(payload: &google_gmail1::api::MessagePart) -> String {
     String::new()
 }
 
-/// Decode a base64url-encoded string (Gmail API format)
-fn base64_url_decode(input: &str) -> std::result::Result<String, Error> {
-    use base64::Engine as _;
+/// How an attachment names the Gmail message and attachment holding its file
+const ATTACHMENT_SCHEME: &str = "gmail://attachment/";
 
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(input)
-        .map_err(|e| Error::Channel(format!("base64url decode failed: {e}")))?;
+/// Most files taken from one email, so a newsletter's images do not each
+/// cost a model call
+const MAX_FILES: usize = 10;
 
-    String::from_utf8(bytes).map_err(|e| Error::Channel(format!("UTF-8 decode failed: {e}")))
+/// Largest inline image left out as decoration, such as a signature's logo,
+/// in bytes
+const DECORATION_BYTES: usize = 16 * 1024;
+
+/// The files on an email, at most [`MAX_FILES`]
+///
+/// Small files come inside the message; bigger ones are named by an ID to
+/// fetch them with
+#[must_use]
+pub fn extract_attachments(
+    message_id: &str,
+    payload: &google_gmail1::api::MessagePart,
+) -> Vec<Attachment> {
+    let mut found = Vec::new();
+    collect_attachments(message_id, payload, &mut found);
+    found
 }
 
-/// Encode bytes as base64url (Gmail API format)
-fn base64_url_encode(input: &[u8]) -> String {
-    use base64::Engine as _;
+fn collect_attachments(
+    message_id: &str,
+    part: &google_gmail1::api::MessagePart,
+    found: &mut Vec<Attachment>,
+) {
+    if found.len() >= MAX_FILES {
+        return;
+    }
+    if let Some(attachment) = attachment_from(message_id, part) {
+        found.push(attachment);
+    }
+    for child in part.parts.iter().flatten() {
+        collect_attachments(message_id, child, found);
+    }
+}
 
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input)
+/// The file a part holds, if it is one
+fn attachment_from(message_id: &str, part: &google_gmail1::api::MessagePart) -> Option<Attachment> {
+    let filename = part.filename.clone().filter(|name| !name.is_empty())?;
+    let body = part.body.as_ref()?;
+    let size = body
+        .size
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or_default();
+    let mime_type = part
+        .mime_type
+        .clone()
+        .filter(|mime| !mime.is_empty() && !mime.eq_ignore_ascii_case("application/octet-stream"))
+        .unwrap_or_else(|| mime_from_name(&filename).to_string());
+
+    let inline = extract_header(
+        part.headers.as_deref().unwrap_or_default(),
+        "Content-Disposition",
+    )
+    .is_some_and(|value| value.trim_start().to_lowercase().starts_with("inline"));
+    if inline && size <= DECORATION_BYTES && mime_type.starts_with("image/") {
+        return None;
+    }
+
+    if let Some(id) = &body.attachment_id {
+        return Some(Attachment::from_url(
+            format!("{ATTACHMENT_SCHEME}{size}/{message_id}/{id}"),
+            mime_type,
+            Some(filename),
+        ));
+    }
+    let data = body.data.clone().filter(|data| !data.is_empty())?;
+    Some(Attachment::from_data(data, mime_type, Some(filename)))
 }
 
 /// Compose an RFC 2822 email message
@@ -192,6 +264,41 @@ impl Channel for GmailChannel {
 
     fn capabilities(&self) -> &'static [super::ChannelCapability] {
         &[]
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let mut parts = attachment
+            .url
+            .as_deref()?
+            .strip_prefix(ATTACHMENT_SCHEME)?
+            .splitn(3, '/');
+        let (size, message_id, id) = (parts.next()?, parts.next()?, parts.next()?);
+        // Gmail said how big it is, so one too big is never fetched
+        if size
+            .parse::<usize>()
+            .map_or(true, |size| size > cap.min(budget.remaining()))
+        {
+            return Some(Err(Error::Attachment(
+                "larger than the attachment limits".to_string(),
+            )));
+        }
+        Some(
+            match tokio::time::timeout(
+                download::DOWNLOAD_TIMEOUT,
+                self.attachment_data(message_id, id),
+            )
+            .await
+            {
+                Ok(Ok(data)) => download::take_capped(&data, cap, budget),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(Error::Attachment("Gmail download timed out".to_string())),
+            },
+        )
     }
 
     async fn connect(&mut self) -> Result<()> {
@@ -241,10 +348,7 @@ impl Channel for GmailChannel {
             message.reply_to.as_deref(),
         );
 
-        let encoded = base64_url_encode(raw_email.as_bytes());
-
         let msg = Message {
-            raw: Some(encoded.into_bytes()),
             thread_id: message.thread_id.clone(),
             ..Message::default()
         };
@@ -252,7 +356,7 @@ impl Channel for GmailChannel {
         hub.users()
             .messages_send(msg, "me")
             .upload(
-                std::io::empty(),
+                std::io::Cursor::new(raw_email.into_bytes()),
                 "message/rfc822".parse().expect("valid MIME type literal"),
             )
             .await
@@ -351,7 +455,7 @@ async fn poll_once(
             content,
             is_dm: true,
             reply_to: message_id_header,
-            attachments: Vec::new(),
+            attachments: extract_attachments(msg_id, payload),
             thread_id: full_msg.thread_id.clone(),
             callback_data: None,
         };
@@ -470,11 +574,89 @@ mod tests {
         assert!(email.contains("References: <msg123@example.com>"));
     }
 
+    /// A payload as Gmail's API sends it, read by its library
+    fn payload(json: serde_json::Value) -> google_gmail1::api::MessagePart {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn encoded(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE.encode(text)
+    }
+
     #[test]
-    fn base64_url_roundtrip() {
-        let original = "Hello, Gmail!";
-        let encoded = base64_url_encode(original.as_bytes());
-        let decoded = base64_url_decode(&encoded).unwrap();
-        assert_eq!(decoded, original);
+    fn an_email_is_read_with_its_files() {
+        let email = payload(serde_json::json!({
+            "mimeType": "multipart/mixed",
+            "filename": "",
+            "parts": [
+                {"mimeType": "multipart/alternative", "filename": "", "parts": [
+                    {"mimeType": "text/plain", "filename": "",
+                     "body": {"size": 12, "data": encoded("See attached")}},
+                ]},
+                {"mimeType": "application/octet-stream", "filename": "plan.pdf",
+                 "body": {"size": 50000, "attachmentId": "ANG/x"}},
+                {"mimeType": "text/plain", "filename": "notes.txt",
+                 "body": {"size": 5, "data": encoded("notes")}},
+                {"mimeType": "image/png", "filename": "logo.png",
+                 "headers": [{"name": "Content-Disposition", "value": "inline; filename=logo.png"}],
+                 "body": {"size": 900, "attachmentId": "L"}},
+                {"mimeType": "image/png", "filename": "photo.png",
+                 "headers": [{"name": "Content-Disposition", "value": "inline"}],
+                 "body": {"size": 90000, "attachmentId": "P"}},
+            ],
+        }));
+
+        assert_eq!(extract_text_body(&email), "See attached");
+        let files = extract_attachments("m1", &email);
+        let names: Vec<_> = files.iter().filter_map(|f| f.filename.as_deref()).collect();
+        assert_eq!(names, ["plan.pdf", "notes.txt", "photo.png"]);
+        assert_eq!(files[0].mime_type, "application/pdf");
+        assert_eq!(
+            files[0].url.as_deref(),
+            Some("gmail://attachment/50000/m1/ANG/x")
+        );
+        assert_eq!(files[1].data.as_deref(), Some(b"notes".as_slice()));
+    }
+
+    #[test]
+    fn an_email_gives_ten_files_at_most() {
+        let parts: Vec<_> = (0..30)
+            .map(|i| {
+                serde_json::json!({"mimeType": "image/png", "filename": format!("{i}.png"),
+                    "body": {"size": 90000, "attachmentId": "x"}})
+            })
+            .collect();
+        let email = payload(serde_json::json!({"mimeType": "multipart/mixed", "parts": parts}));
+        assert_eq!(extract_attachments("m1", &email).len(), MAX_FILES);
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_limits_is_never_fetched() {
+        // The credentials do not exist, so trying to fetch would say so
+        let channel = GmailChannel::new(GmailConfig {
+            credentials_path: PathBuf::from("/nonexistent/credentials.json"),
+            poll_interval_secs: 30,
+            labels: Vec::new(),
+            user_email: "test@example.com".to_string(),
+        });
+        let file = |size: usize| {
+            Attachment::from_url(
+                format!("gmail://attachment/{size}/m1/a1"),
+                "application/pdf".to_string(),
+                None,
+            )
+        };
+        let error = async |size: usize, cap: usize, budget: usize| {
+            channel
+                .fetch_attachment(&file(size), cap, &Budget::new(budget))
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(100, 99, 1000).await.contains("larger"));
+        assert!(error(100, 1000, 99).await.contains("larger"));
+        assert!(error(100, 1000, 1000).await.contains("credentials"));
     }
 }

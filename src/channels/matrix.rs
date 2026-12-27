@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use super::{
     Attachment, AttachmentKind, Channel, ChannelCapability, IncomingMessage, OutgoingMessage,
 };
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 /// Matrix channel adapter
@@ -24,6 +25,9 @@ pub struct MatrixChannel {
     connected: bool,
     sync_token: Option<String>,
 }
+
+/// Where a homeserver serves files to someone signed in
+const MEDIA_PATH: &str = "/_matrix/client/v1/media/download/";
 
 /// Matrix sync response
 #[derive(Debug, Deserialize)]
@@ -478,6 +482,29 @@ impl Channel for MatrixChannel {
         &[ChannelCapability::Reactions]
     }
 
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let url = attachment.url.as_deref()?;
+        let file = url
+            .strip_prefix(self.homeserver_url.trim_end_matches('/'))?
+            .strip_prefix(MEDIA_PATH)?;
+        let request = download::client().get(url).bearer_auth(&self.access_token);
+        let fetched = download::fetch_capped(request, cap, budget).await;
+        if fetched.is_ok() {
+            return Some(fetched);
+        }
+        // A homeserver from before files needed a login serves them here
+        let older = format!(
+            "{}/_matrix/media/v3/download/{file}",
+            self.homeserver_url.trim_end_matches('/')
+        );
+        Some(download::fetch_capped(download::client().get(older), cap, budget).await)
+    }
+
     async fn connect(&mut self) -> Result<()> {
         // Verify credentials with whoami
         let response = self
@@ -664,18 +691,27 @@ impl Channel for MatrixChannel {
     }
 }
 
-/// Convert Matrix mxc:// URL to HTTPS download URL
+/// The download URL for a Matrix `mxc://server/media_id`, on the user's own
+/// homeserver
 ///
-/// `mxc://server/media_id` -> `https://homeserver/_matrix/media/v3/download/server/media_id`
+/// Each part may hold only the characters Matrix allows, so a sender cannot
+/// point the bot's login at another path
 fn convert_mxc_to_https(mxc_url: &str, homeserver_url: &str) -> Option<String> {
-    if !mxc_url.starts_with("mxc://") {
+    let (server, media_id) = mxc_url.strip_prefix("mxc://")?.split_once('/')?;
+    let plain = |part: &str, extra: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    if server.starts_with('.') || !plain(server, ".-:[]") || !plain(media_id, "_-") {
         return None;
     }
 
-    let path = mxc_url.strip_prefix("mxc://")?;
-    let homeserver = homeserver_url.trim_end_matches('/');
-
-    Some(format!("{homeserver}/_matrix/media/v3/download/{path}"))
+    Some(format!(
+        "{}{MEDIA_PATH}{server}/{media_id}",
+        homeserver_url.trim_end_matches('/')
+    ))
 }
 
 /// Convert markdown content to HTML for Matrix `formatted_body`
@@ -792,5 +828,30 @@ mod media_caption_tests {
 
         // Without a caption the name stands in
         assert_eq!(unfetchable_media_text("", "cat.png"), "cat.png");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_media_id_cannot_leave_the_download_path() {
+        assert_eq!(
+            convert_mxc_to_https("mxc://matrix.org/AbC_1-2", "https://home.example/").as_deref(),
+            Some("https://home.example/_matrix/client/v1/media/download/matrix.org/AbC_1-2")
+        );
+        for mxc in [
+            "https://matrix.org/a",
+            "mxc://matrix.org",
+            "mxc://../a",
+            "mxc://matrix.org/../../account/whoami",
+            "mxc://matrix.org/a?b=c",
+        ] {
+            assert!(
+                convert_mxc_to_https(mxc, "https://home.example").is_none(),
+                "{mxc}"
+            );
+        }
     }
 }

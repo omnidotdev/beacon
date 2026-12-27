@@ -70,6 +70,24 @@ const DEFAULT_MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 /// Longest MP3 decoded for transcription unless configured, in seconds
 const DEFAULT_MAX_AUDIO_SECONDS: u32 = 10 * 60;
 
+/// Largest plain text file read into a turn, in bytes, the same as in the
+/// apps
+const MAX_TEXT_BYTES: usize = 200 * 1024;
+
+/// Whether a file is plain text, Markdown or CSV, by its type or its name
+fn is_plain_text(attachment: &Attachment) -> bool {
+    let mime_type = attachment.mime_type.to_lowercase();
+    let essence = mime_type.split(';').next().unwrap_or_default().trim();
+    if matches!(essence, "text/plain" | "text/markdown" | "text/csv") {
+        return true;
+    }
+    matches!(essence, "" | "application/octet-stream")
+        && attachment
+            .filename
+            .as_deref()
+            .is_some_and(|name| crate::channels::mime_from_name(name).starts_with("text/"))
+}
+
 /// An image or video fetched and screened, ready to describe
 enum Screened {
     /// It could not be fetched or read: the turn reads this placeholder
@@ -135,6 +153,8 @@ struct Turn<'a> {
     synapse: Option<&'a Arc<SynapseClient>>,
     /// What the message's attachments may still hold in memory
     budget: &'a download::Budget,
+    /// The channel the message came from, which fetches its own files
+    channel: Option<&'a dyn Channel>,
 }
 
 impl AttachmentProcessor {
@@ -239,6 +259,17 @@ impl AttachmentProcessor {
         attachments: &[Attachment],
         gateway: Option<&Arc<SynapseClient>>,
     ) -> Result<ProcessedAttachments> {
+        self.process_from(attachments, gateway, None).await
+    }
+
+    /// [`Self::process_attachments`] for files `channel` fetches, since many
+    /// platforms serve them only to the bot's own login
+    async fn process_from(
+        &self,
+        attachments: &[Attachment],
+        gateway: Option<&Arc<SynapseClient>>,
+        channel: Option<&dyn Channel>,
+    ) -> Result<ProcessedAttachments> {
         if attachments.is_empty() {
             return Ok(ProcessedAttachments::default());
         }
@@ -251,6 +282,7 @@ impl AttachmentProcessor {
             vision: vision.as_ref(),
             synapse: gateway,
             budget: &budget,
+            channel,
         };
 
         // Every image and video is fetched, its keyframes extracted, and all
@@ -265,7 +297,7 @@ impl AttachmentProcessor {
             if !visual || turn.vision.is_none() {
                 return None;
             }
-            let screening = self.screen_media(attachment, turn.budget, deadline);
+            let screening = self.screen_media(attachment, turn, deadline);
             // Whatever is not fetched and checked by the deadline is left out
             Some(
                 tokio::time::timeout_at(deadline, screening)
@@ -312,9 +344,9 @@ impl AttachmentProcessor {
     /// Returns the attachments' text for the turn, or `None` when the turn
     /// should not run: the message had no text of its own (`has_text`) and
     /// every attachment was left out, so there is nothing to answer
-    pub async fn channel_turn<C: Channel + ?Sized>(
+    pub async fn channel_turn(
         &self,
-        channel: &C,
+        channel: &dyn Channel,
         msg: &IncomingMessage,
         has_text: bool,
         gateway: Option<&Arc<SynapseClient>>,
@@ -324,7 +356,7 @@ impl AttachmentProcessor {
         }
 
         let processed = self
-            .process_attachments(&msg.attachments, gateway)
+            .process_from(&msg.attachments, gateway, Some(channel))
             .await
             .unwrap_or_default();
 
@@ -361,7 +393,7 @@ impl AttachmentProcessor {
             )
             .into(),
             AttachmentKind::Audio => self.process_audio(attachment, turn).await.into(),
-            AttachmentKind::File => self.process_file(attachment, turn.budget).await.into(),
+            AttachmentKind::File => self.process_file(attachment, turn).await.into(),
         }
     }
 
@@ -372,7 +404,7 @@ impl AttachmentProcessor {
     async fn screen_media(
         &self,
         attachment: &Attachment,
-        budget: &download::Budget,
+        turn: Turn<'_>,
         deadline: tokio::time::Instant,
     ) -> Screened {
         let video = matches!(attachment.kind, AttachmentKind::Video);
@@ -383,7 +415,7 @@ impl AttachmentProcessor {
                 .unwrap_or(if video { "video" } else { "image" });
         let label = if video { "Video" } else { "Image" };
 
-        let data = match self.get_attachment_data(attachment, budget).await {
+        let data = match self.fetch(attachment, turn).await {
             Ok(data) => data,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to download {}", label.to_lowercase());
@@ -490,7 +522,7 @@ impl AttachmentProcessor {
         };
 
         // Get audio data
-        let audio_data = match self.get_attachment_data(attachment, turn.budget).await {
+        let audio_data = match self.fetch(attachment, turn).await {
             Ok(data) => data,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to download audio");
@@ -575,11 +607,11 @@ impl AttachmentProcessor {
     }
 
     /// Process a generic file attachment, extracting text from PDFs
-    async fn process_file(&self, attachment: &Attachment, budget: &download::Budget) -> String {
+    async fn process_file(&self, attachment: &Attachment, turn: Turn<'_>) -> String {
         let filename = attachment.filename.as_deref().unwrap_or("file");
 
         if pdf::is_pdf_attachment(&attachment.mime_type) {
-            let data = match self.get_attachment_data(attachment, budget).await {
+            let data = match self.fetch(attachment, turn).await {
                 Ok(data) => data,
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to download PDF");
@@ -594,19 +626,68 @@ impl AttachmentProcessor {
                     format!("[PDF: {filename} (extraction failed)]")
                 }
             }
+        } else if is_plain_text(attachment) {
+            match self.fetch_text(attachment, turn).await {
+                Ok(text) => format!("[File: {filename}]\n{text}"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to read text file");
+                    format!("[File: {filename} (could not be read)]")
+                }
+            }
         } else {
             format!("[File: {filename} ({})]", attachment.mime_type)
         }
     }
 
+    /// The text of a plain text file, at most [`MAX_TEXT_BYTES`]
+    async fn fetch_text(&self, attachment: &Attachment, turn: Turn<'_>) -> Result<String> {
+        let data = self
+            .fetch_within(attachment, turn, self.max_video_bytes.min(MAX_TEXT_BYTES))
+            .await?;
+        String::from_utf8(data).map_err(|_| crate::Error::Attachment("not UTF-8 text".to_string()))
+    }
+
+    /// An attachment's bytes, fetched by the channel it came from
+    async fn fetch(&self, attachment: &Attachment, turn: Turn<'_>) -> Result<Vec<u8>> {
+        self.fetch_within(attachment, turn, self.size_cap(&attachment.kind))
+            .await
+    }
+
+    /// [`Self::fetch`] with a cap of its own
+    async fn fetch_within(
+        &self,
+        attachment: &Attachment,
+        turn: Turn<'_>,
+        cap: usize,
+    ) -> Result<Vec<u8>> {
+        if attachment.data.is_none()
+            && let Some(channel) = turn.channel
+            && let Some(fetched) = channel.fetch_attachment(attachment, cap, turn.budget).await
+        {
+            return fetched;
+        }
+        self.fetch_plain(attachment, cap, turn.budget).await
+    }
+
     /// Get attachment data from URL or inline data, refusing anything over
     /// its kind's size cap or past the message's `budget`
+    #[cfg(test)]
     async fn get_attachment_data(
         &self,
         attachment: &Attachment,
         budget: &download::Budget,
     ) -> Result<Vec<u8>> {
-        let cap = self.size_cap(&attachment.kind);
+        self.fetch_plain(attachment, self.size_cap(&attachment.kind), budget)
+            .await
+    }
+
+    /// An attachment's bytes, inline or from its URL with no login
+    async fn fetch_plain(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &download::Budget,
+    ) -> Result<Vec<u8>> {
         if let Some(data) = &attachment.data {
             return download::take_capped(data, cap, budget);
         }
@@ -1174,5 +1255,93 @@ mod tests {
             let wav = convert_mp3_to_wav(mp3, 4).unwrap();
             assert_eq!(&wav[..4], b"RIFF");
         }
+    }
+
+    /// A platform that hands over its files only when asked itself
+    struct OwnFiles;
+
+    #[async_trait::async_trait]
+    impl Channel for OwnFiles {
+        fn name(&self) -> &'static str {
+            "own"
+        }
+
+        async fn connect(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&self, _message: OutgoingMessage) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        async fn fetch_attachment(
+            &self,
+            attachment: &Attachment,
+            cap: usize,
+            budget: &download::Budget,
+        ) -> Option<Result<Vec<u8>>> {
+            let size = attachment.url.as_deref()?.strip_prefix("own://")?;
+            let data = vec![b'a'; size.parse().unwrap()];
+            Some(download::take_capped(&data, cap, budget))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_fetches_its_own_files() {
+        let processor = AttachmentProcessor::new("vision".into(), "stt".into());
+        let read = async |url: String, mime_type: &str, filename: &str| {
+            let msg = IncomingMessage {
+                id: "1".into(),
+                channel_id: "c".into(),
+                sender_id: "s".into(),
+                sender_name: "s".into(),
+                content: String::new(),
+                is_dm: true,
+                reply_to: None,
+                attachments: vec![Attachment::from_url(
+                    url,
+                    mime_type.into(),
+                    Some(filename.into()),
+                )],
+                thread_id: None,
+                callback_data: None,
+            };
+            processor
+                .channel_turn(&OwnFiles, &msg, false, None)
+                .await
+                .unwrap()
+        };
+
+        // Known as text by its type, or by its name when the type says nothing
+        assert_eq!(
+            read("own://3".into(), "text/csv", "a.csv").await,
+            "[File: a.csv]\naaa"
+        );
+        assert_eq!(
+            read("own://3".into(), "application/octet-stream", "a.md").await,
+            "[File: a.md]\naaa"
+        );
+        assert_eq!(
+            read(
+                format!("own://{}", MAX_TEXT_BYTES + 1),
+                "text/plain",
+                "a.txt"
+            )
+            .await,
+            "[File: a.txt (could not be read)]"
+        );
+        // Other files stay named, and are not fetched
+        assert_eq!(
+            read("own://3".into(), "application/zip", "a.zip").await,
+            "[File: a.zip (application/zip)]"
+        );
     }
 }

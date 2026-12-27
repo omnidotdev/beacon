@@ -15,7 +15,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::sync::mpsc;
 
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, IncomingMessage, OutgoingMessage, mime_from_name};
+use crate::attachments::download::{self, Budget};
 use crate::{Error, Result};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -41,12 +42,19 @@ crate::config::redact::redacted_debug!(LineConfig {
     channel_secret,
 });
 
+/// Where Line serves the files people send
+const CONTENT_BASE: &str = "https://api-data.line.me/v2/bot/message";
+
+/// How an attachment names the Line message holding its file
+const CONTENT_SCHEME: &str = "line://message/";
+
 /// Line messaging channel adapter
 pub struct LineChannel {
     config: LineConfig,
     client: reqwest::Client,
     message_tx: Option<mpsc::Sender<IncomingMessage>>,
     connected: Arc<AtomicBool>,
+    content_base: String,
 }
 
 impl LineChannel {
@@ -58,6 +66,7 @@ impl LineChannel {
             client: reqwest::Client::new(),
             message_tx: None,
             connected: Arc::new(AtomicBool::new(false)),
+            content_base: CONTENT_BASE.to_string(),
         }
     }
 
@@ -72,6 +81,7 @@ impl LineChannel {
             client: reqwest::Client::new(),
             message_tx: Some(tx),
             connected: Arc::new(AtomicBool::new(false)),
+            content_base: CONTENT_BASE.to_string(),
         };
         (channel, rx)
     }
@@ -135,6 +145,29 @@ pub struct LineMessage {
     pub id: String,
     /// Text content (present when `message_type` is "text")
     pub text: Option<String>,
+    /// File name (present when `message_type` is "file")
+    pub file_name: Option<String>,
+}
+
+impl LineMessage {
+    /// The file this message holds, if it is one
+    fn attachment(&self) -> Option<Attachment> {
+        let mime_type = match self.message_type.as_str() {
+            "image" => "image/jpeg",
+            "video" => "video/mp4",
+            "audio" => "audio/mp4",
+            "file" => self
+                .file_name
+                .as_deref()
+                .map_or("application/octet-stream", mime_from_name),
+            _ => return None,
+        };
+        Some(Attachment::from_url(
+            format!("{CONTENT_SCHEME}{}", self.id),
+            mime_type.to_string(),
+            self.file_name.clone(),
+        ))
+    }
 }
 
 /// Shared state for the webhook axum server
@@ -182,12 +215,11 @@ async fn handle_webhook(
             continue;
         };
 
-        if message.message_type != "text" {
-            continue;
-        }
-
-        let Some(text) = message.text else {
-            continue;
+        let attachment = message.attachment();
+        let text = match message.text {
+            Some(text) if message.message_type == "text" => text,
+            _ if attachment.is_some() => String::new(),
+            _ => continue,
         };
 
         let sender_id = event
@@ -204,7 +236,7 @@ async fn handle_webhook(
             content: text,
             is_dm: true,
             reply_to: event.reply_token,
-            attachments: Vec::new(),
+            attachments: attachment.into_iter().collect(),
             thread_id: None,
             callback_data: None,
         };
@@ -226,6 +258,29 @@ impl Channel for LineChannel {
 
     fn capabilities(&self) -> &'static [super::ChannelCapability] {
         &[]
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        let id = attachment.url.as_deref()?.strip_prefix(CONTENT_SCHEME)?;
+        let request = download::client()
+            .get(format!(
+                "{}/{}/content",
+                self.content_base,
+                urlencoding::encode(id)
+            ))
+            .bearer_auth(&self.config.channel_access_token);
+        // Line answers with nothing while it still prepares a video or audio
+        Some(match download::fetch_capped(request, cap, budget).await {
+            Ok(data) if data.is_empty() => {
+                Err(Error::Attachment("Line is still preparing it".to_string()))
+            }
+            fetched => fetched,
+        })
     }
 
     async fn connect(&mut self) -> Result<()> {
@@ -380,5 +435,81 @@ mod tests {
         assert_eq!(message.message_type, "text");
         assert_eq!(message.id, "msg_001");
         assert_eq!(message.text.as_deref(), Some("Hello from Line"));
+    }
+
+    fn channel(content_base: String) -> LineChannel {
+        let mut channel = LineChannel::new(LineConfig {
+            channel_access_token: "token_test".to_string(),
+            channel_secret: "secret_test".to_string(),
+            webhook_port: 8092,
+            listen: crate::api::exposure::Listen::default(),
+        });
+        channel.content_base = content_base;
+        channel
+    }
+
+    #[tokio::test]
+    async fn a_file_is_forwarded_and_then_fetched_with_the_login() {
+        // A signed callback holding a PDF
+        let (tx, mut rx) = mpsc::channel(1);
+        let state = WebhookState {
+            tx,
+            channel_secret: "secret_test".to_string(),
+        };
+        let body = serde_json::json!({"events": [{
+            "type": "message",
+            "source": {"type": "user", "userId": "U1"},
+            "message": {"type": "file", "id": "42", "fileName": "notes.pdf"}
+        }]})
+        .to_string();
+        let mut mac = HmacSha256::new_from_slice(b"secret_test").unwrap();
+        mac.update(body.as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-line-signature",
+            base64::engine::general_purpose::STANDARD
+                .encode(mac.finalize().into_bytes())
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            handle_webhook(State(state), headers, Bytes::from(body)).await,
+            StatusCode::OK
+        );
+        let msg = rx.try_recv().unwrap();
+        assert_eq!(msg.content, "");
+        assert_eq!(msg.attachments[0].mime_type, "application/pdf");
+
+        // The content host answers only the bot's login, and with nothing for
+        // a video it is still preparing
+        let app = axum::Router::new().route(
+            "/{id}/content",
+            axum::routing::get(
+                |axum::extract::Path(id): axum::extract::Path<String>, headers: HeaderMap| async move {
+                    if headers.get("authorization").unwrap() != "Bearer token_test" {
+                        return (StatusCode::UNAUTHORIZED, "");
+                    }
+                    if id == "42" {
+                        (StatusCode::OK, "the file")
+                    } else {
+                        (StatusCode::ACCEPTED, "")
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let channel = channel(base);
+        let budget = Budget::new(100);
+        let fetched = channel
+            .fetch_attachment(&msg.attachments[0], 100, &budget)
+            .await;
+        assert_eq!(fetched.unwrap().unwrap(), b"the file");
+        let preparing =
+            Attachment::from_url("line://message/43".into(), "video/mp4".to_string(), None);
+        let fetched = channel.fetch_attachment(&preparing, 100, &budget).await;
+        assert!(fetched.unwrap().is_err());
     }
 }

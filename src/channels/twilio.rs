@@ -12,7 +12,8 @@ use axum::extract::State;
 use axum::routing::post;
 use tokio::sync::mpsc;
 
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Attachment, Channel, IncomingMessage, OutgoingMessage};
+use crate::attachments::download::{self, Budget};
 use crate::error::without_url;
 use crate::{Error, Result};
 
@@ -43,6 +44,12 @@ crate::config::redact::redacted_debug!(TwilioConfig {
 } secret {
     auth_token,
 });
+
+/// Where Twilio serves the files of MMS messages
+const MEDIA_BASE: &str = "https://api.twilio.com/";
+
+/// Most files taken from one MMS, the most Twilio puts on one
+const MAX_MEDIA: usize = 10;
 
 /// Twilio SMS channel adapter
 pub struct TwilioChannel {
@@ -142,7 +149,16 @@ fn sms_from(params: &[(String, String)]) -> Option<TwilioIncomingSms> {
     Some(TwilioIncomingSms {
         from: field("From")?,
         to: field("To")?,
-        body: field("Body")?,
+        // An MMS may carry only files
+        body: field("Body").unwrap_or_default(),
+        media: (0..MAX_MEDIA)
+            .map_while(|i| {
+                let url = field(&format!("MediaUrl{i}"))?;
+                let mime_type = field(&format!("MediaContentType{i}"))
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                Some((url, mime_type))
+            })
+            .collect(),
         message_sid: field("MessageSid")?,
     })
 }
@@ -157,6 +173,9 @@ pub struct TwilioIncomingSms {
     pub to: String,
     /// Message body
     pub body: String,
+    /// The URL and MIME type of each file on an MMS
+    #[serde(skip)]
+    pub media: Vec<(String, String)>,
     /// Twilio message SID
     pub message_sid: String,
 }
@@ -173,7 +192,11 @@ impl TwilioIncomingSms {
             content: self.body,
             is_dm: true,
             reply_to: None,
-            attachments: Vec::new(),
+            attachments: self
+                .media
+                .into_iter()
+                .map(|(url, mime_type)| Attachment::from_url(url, mime_type, None))
+                .collect(),
             thread_id: None,
             callback_data: None,
         }
@@ -229,6 +252,23 @@ impl Channel for TwilioChannel {
 
     fn capabilities(&self) -> &'static [super::ChannelCapability] {
         &[]
+    }
+
+    async fn fetch_attachment(
+        &self,
+        attachment: &Attachment,
+        cap: usize,
+        budget: &Budget,
+    ) -> Option<Result<Vec<u8>>> {
+        // Twilio redirects to its file store, which the login is not sent on to
+        let url = attachment
+            .url
+            .as_deref()
+            .filter(|url| url.starts_with(MEDIA_BASE))?;
+        let request = download::client()
+            .get(url)
+            .basic_auth(&self.config.account_sid, Some(&self.config.auth_token));
+        Some(download::fetch_capped(request, cap, budget).await)
     }
 
     async fn connect(&mut self) -> Result<()> {
@@ -385,6 +425,7 @@ mod tests {
             from: "+15559876543".to_string(),
             to: "+15551234567".to_string(),
             body: "Hey there".to_string(),
+            media: Vec::new(),
             message_sid: "SM_abc123".to_string(),
         };
 
@@ -502,6 +543,57 @@ mod tests {
             let (status, sms) = deliver_with(token, Some(URL), Some(&signature)).await;
             assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{token:?}");
             assert!(sms.is_none());
+        }
+    }
+
+    #[test]
+    fn an_mms_carries_its_files() {
+        let params: Vec<(String, String)> = [
+            ("From", "+15559876543"),
+            ("To", "+15551234567"),
+            ("MessageSid", "MM1"),
+            ("NumMedia", "2"),
+            ("MediaUrl0", "https://api.twilio.com/media/0"),
+            ("MediaContentType0", "image/jpeg"),
+            ("MediaUrl1", "https://api.twilio.com/media/1"),
+            ("MediaContentType1", "application/pdf"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+
+        let msg = sms_from(&params).unwrap().into_incoming_message();
+        assert_eq!(msg.content, "");
+        let types: Vec<&str> = msg
+            .attachments
+            .iter()
+            .map(|a| a.mime_type.as_str())
+            .collect();
+        assert_eq!(types, ["image/jpeg", "application/pdf"]);
+    }
+
+    #[tokio::test]
+    async fn the_login_is_only_for_twilio() {
+        let channel = TwilioChannel::new(TwilioConfig {
+            account_sid: "AC_test".to_string(),
+            auth_token: "token_test".to_string(),
+            phone_number: "+15551234567".to_string(),
+            webhook_port: 8090,
+            listen: crate::api::exposure::Listen::default(),
+            webhook_url: None,
+        });
+        for url in [
+            "https://example.com/a",
+            "http://api.twilio.com/a",
+            "https://api.twilio.com.example.com/a",
+        ] {
+            let file = Attachment::from_url(url.to_string(), "image/png".to_string(), None);
+            assert!(
+                channel
+                    .fetch_attachment(&file, 10, &Budget::new(10))
+                    .await
+                    .is_none(),
+                "{url}"
+            );
         }
     }
 }
