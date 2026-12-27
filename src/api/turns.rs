@@ -255,7 +255,8 @@ fn prune(turns: &mut HashMap<TurnKey, Arc<Turn>>) {
         if let Some(turn) = turns.get(&key) {
             for frame in &mut lock(&turn.log).frames {
                 if let WsOutgoing::ToolResult { output, .. } = frame {
-                    *output = String::new();
+                    // clearing would keep the memory
+                    drop(std::mem::take(output));
                 }
             }
         }
