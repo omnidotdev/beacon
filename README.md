@@ -58,7 +58,15 @@ beacon --disable-voice
 
 The gateway's API starts on `http://localhost:18790` and it connects to any configured channels. With no `BEACON_API_KEY` it listens on this machine only; to reach it from a phone or another machine on a trusted network, set `BEACON_API_HOST=0.0.0.0`. The Twilio, Feishu and Line webhook servers listen on the same address. A gateway that listens beyond this machine also announces itself on the local network (mDNS, `_beacon-gateway._tcp`), so the Beacon app finds it on its own.
 
-### 3. Diagnostics
+### 3. Connect a phone
+
+```bash
+beacon connect    # Shows a QR code
+```
+
+In the Beacon app, tap **Scan QR code** in setup. The code carries this gateway's addresses and its `BEACON_API_KEY`, so run the command with the same settings as the gateway, and show the code to no one else. Set `BEACON_API_KEY` to a key of your own first, so the gateway answers your network and not just this machine.
+
+### 4. Diagnostics
 
 ```bash
 beacon doctor    # Health check
