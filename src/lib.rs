@@ -33,6 +33,7 @@ pub mod billing;
 pub mod canvas;
 pub mod channels;
 pub mod config;
+pub mod connect;
 pub mod context;
 pub mod cron;
 pub mod daemon;

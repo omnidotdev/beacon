@@ -67,6 +67,9 @@ enum Command {
         #[arg(short, long)]
         user: String,
     },
+    /// Connect the Beacon app on a phone: show a QR code with this gateway's
+    /// address and API key
+    Connect,
     /// Install beacon as a system service
     Install,
     /// Uninstall the beacon system service
@@ -196,6 +199,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Command::TestTts { text } => Box::pin(test_tts(persona_ref, &text)).await,
             Command::SetLifeJson { user, path } => set_life_json(persona_ref, &user, &path).await,
             Command::GetLifeJson { user } => get_life_json(persona_ref, &user).await,
+            Command::Connect => cmd_connect(persona_ref),
             Command::Install => cmd_install(persona_ref, cli.port),
             Command::Uninstall => cmd_uninstall(),
             Command::Status => cmd_status(),
@@ -435,6 +439,30 @@ async fn get_life_json(persona: Option<&str>, user_id: &str) -> anyhow::Result<(
         Err(e) => println!("Error finding user: {e}"),
     }
 
+    Ok(())
+}
+
+/// Show the QR code that connects a phone to this gateway
+fn cmd_connect(persona: Option<&str>) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use beacon_gateway::connect::{ConnectCode, network_addresses};
+
+    let config = Config::load_with_options(persona, true)?;
+    let code = ConnectCode::new(&config.api_server, &network_addresses())?;
+
+    println!("{}", code.qr_text(std::io::stdout().is_terminal())?);
+    println!();
+    println!("In the Beacon app, tap Scan QR code in setup. The phone must be on this network.");
+    println!("To type it instead:");
+    for url in &code.urls {
+        println!("  Address  {url}");
+    }
+    if let Some(key) = &code.key {
+        println!("  API key  {key}");
+        println!();
+        println!("Anyone with this code can use your assistant, so show it to no one else.");
+    }
     Ok(())
 }
 
