@@ -3,6 +3,9 @@ name: Release 🏗️
 on:
   push:
     branches: [master]
+  # Builds the binaries, without releasing, whenever this workflow changes
+  pull_request:
+    paths: [.github/workflows/release.yml]
   workflow_dispatch:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
@@ -13,6 +16,7 @@ permissions:
 
 jobs:
   release:
+    if: github.event_name != 'pull_request'
     uses: omnidotdev/.github/.github/workflows/release.yml@master
     secrets: inherit
     with:
@@ -28,15 +32,21 @@ jobs:
   build:
     name: Build ${{ matrix.target }} 🔨
     needs: release
-    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch') }}
     timeout-minutes: 30
     strategy:
+      # One broken platform should not hide whether the others build
+      fail-fast: false
       matrix:
         include:
+          # Pinned to the oldest supported LTS, so the binaries run on the
+          # widest range of glibc versions (ubuntu-latest drifts forward)
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+          # Built natively on an arm64 runner (free for public repos): a
+          # cross-compile needs arm64 copies of every system library
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
@@ -48,17 +58,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # rust-toolchain.toml picks the toolchain cargo uses, so add the target there
+      - run: rustup target add ${{ matrix.target }}
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev
       - uses: Swatinem/rust-cache@v2
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package
@@ -105,7 +112,7 @@ jobs:
           echo "${BODY}" >> "$GITHUB_OUTPUT"
           echo "${EOF}" >> "$GITHUB_OUTPUT"
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}
@@ -116,6 +123,7 @@ jobs:
       - name: Update Homebrew tap
         env:
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        if: env.TAP_GITHUB_TOKEN != ''
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           MACOS_X86_SHA256=$(shasum -a 256 artifacts/beacon-x86_64-apple-darwin/beacon-x86_64-apple-darwin.tar.gz | awk '{print $1}')
@@ -136,22 +144,22 @@ jobs:
 
             on_macos do
               on_arm do
-                url "https://github.com/omnidotdev/beacon-gateway/releases/download/v${VERSION}/beacon-aarch64-apple-darwin.tar.gz"
+                url "https://github.com/omnidotdev/beacon/releases/download/v${VERSION}/beacon-aarch64-apple-darwin.tar.gz"
                 sha256 "${MACOS_ARM_SHA256}"
               end
               on_intel do
-                url "https://github.com/omnidotdev/beacon-gateway/releases/download/v${VERSION}/beacon-x86_64-apple-darwin.tar.gz"
+                url "https://github.com/omnidotdev/beacon/releases/download/v${VERSION}/beacon-x86_64-apple-darwin.tar.gz"
                 sha256 "${MACOS_X86_SHA256}"
               end
             end
 
             on_linux do
               on_arm do
-                url "https://github.com/omnidotdev/beacon-gateway/releases/download/v${VERSION}/beacon-aarch64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/omnidotdev/beacon/releases/download/v${VERSION}/beacon-aarch64-unknown-linux-gnu.tar.gz"
                 sha256 "${LINUX_ARM_SHA256}"
               end
               on_intel do
-                url "https://github.com/omnidotdev/beacon-gateway/releases/download/v${VERSION}/beacon-x86_64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/omnidotdev/beacon/releases/download/v${VERSION}/beacon-x86_64-unknown-linux-gnu.tar.gz"
                 sha256 "${LINUX_X86_SHA256}"
               end
             end

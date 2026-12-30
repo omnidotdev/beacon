@@ -9,8 +9,8 @@ license=('Apache-2.0')
 depends=()
 provides=('omnidotdev-beacon-gateway')
 conflicts=('omnidotdev-beacon-gateway')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/omnidotdev/beacon-gateway/releases/download/v$pkgver/beacon-x86_64-unknown-linux-gnu.tar.gz"
-        "$pkgname-$pkgver-LICENSE::https://raw.githubusercontent.com/omnidotdev/beacon-gateway/v$pkgver/LICENSE.md")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/omnidotdev/beacon/releases/download/v$pkgver/beacon-x86_64-unknown-linux-gnu.tar.gz"
+        "$pkgname-$pkgver-LICENSE::https://raw.githubusercontent.com/omnidotdev/beacon/v$pkgver/LICENSE.md")
 sha256sums=('SKIP'
             'SKIP')
 

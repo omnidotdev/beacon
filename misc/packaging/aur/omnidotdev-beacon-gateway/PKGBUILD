@@ -8,11 +8,11 @@ url="https://beacon.omni.dev"
 license=('Apache-2.0')
 depends=()
 makedepends=('cargo')
-source=("https://github.com/omnidotdev/beacon-gateway/archive/v$pkgver.tar.gz")
+source=("https://github.com/omnidotdev/beacon/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-  cd "beacon-gateway-$pkgver"
+  cd "beacon-$pkgver"
   # Replace local path dependency with git dependency for standalone builds
   sed -i 's|agent-core = { path = "../../../agent-core" }|agent-core = { git = "https://github.com/omnidotdev/agent-core" }|' Cargo.toml
   # Remove [patch] section that references the local path
@@ -21,12 +21,12 @@ prepare() {
 }
 
 build() {
-  cd "beacon-gateway-$pkgver"
+  cd "beacon-$pkgver"
   cargo build --release
 }
 
 package() {
-  cd "beacon-gateway-$pkgver"
+  cd "beacon-$pkgver"
   install -Dm755 "target/release/beacon" "$pkgdir/usr/bin/beacon"
   install -Dm644 "LICENSE.md" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
