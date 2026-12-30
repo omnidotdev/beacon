@@ -173,6 +173,10 @@ tempfile = "3"
 tar = "0.4"
 flate2 = "1"
 
+# User id lookup for restarting the launchd service
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 # Checks the sync client's requests against beacon-api's GraphQL schema
 apollo-compiler = "1"

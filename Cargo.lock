@@ -992,6 +992,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rubato",
+ "rustix 1.1.6",
  "scraper",
  "secrecy 0.10.3",
  "serde",

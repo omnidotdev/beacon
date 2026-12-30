@@ -258,7 +258,7 @@ fn restart_launchd() -> Result<()> {
         .args([
             "kickstart",
             "-k",
-            &format!("gui/{}/{LAUNCHD_LABEL}", unsafe { libc::getuid() }),
+            &format!("gui/{}/{LAUNCHD_LABEL}", rustix::process::getuid().as_raw()),
         ])
         .output();
 
