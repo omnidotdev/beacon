@@ -1,5 +1,11 @@
 # beacon-gateway
 
+## 0.2.1
+
+### Patch Changes
+
+- [#78](https://github.com/omnidotdev/beacon/pull/78) [`8558a05`](https://github.com/omnidotdev/beacon/commit/8558a054e3eb427ca63a56eba9ac26d5dc434477) Thanks [@coopbri](https://github.com/coopbri)! - Beacon can now be installed with Homebrew or from the AUR.
+
 ## 0.2.0
 
 ### Minor Changes
