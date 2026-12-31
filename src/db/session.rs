@@ -1,5 +1,7 @@
 //! Session repository for CRUD operations
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -32,6 +34,16 @@ pub struct Message {
     pub created_at: DateTime<Utc>,
     /// Thread identifier for grouping related messages
     pub thread_id: Option<String>,
+}
+
+/// A web chat conversation as the app lists it
+#[derive(Debug, Clone)]
+pub struct WebConversation {
+    /// The app's conversation id
+    pub id: String,
+    /// The start of its first message from the user, if it has one
+    pub first_message: Option<String>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Message role
@@ -770,6 +782,75 @@ impl SessionRepo {
         .await?;
 
         Ok(count > 0)
+    }
+
+    /// List a user's web conversations, newest first: the same ones
+    /// [`count_web_conversations`](Self::count_web_conversations) counts, so
+    /// every one that takes a place in the plan's limit can be found and
+    /// deleted, even one with no messages
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn list_web_conversations(&self, user_id: &str) -> Result<Vec<WebConversation>> {
+        let rows = sqlx::query(
+            "SELECT s.channel_id, s.updated_at, \
+                 (SELECT SUBSTR(m.content, 1, 200) FROM messages m \
+                  WHERE m.session_id = s.id AND m.role = 'user' \
+                  ORDER BY m.created_at LIMIT 1) \
+             FROM sessions s WHERE s.channel = 'web' AND s.user_id = $1 \
+             ORDER BY s.updated_at DESC",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(self.pool.pool())
+        .await?;
+
+        // Several agents may have answered in one conversation, each in a
+        // session of its own
+        let mut conversations: Vec<WebConversation> = Vec::with_capacity(rows.len());
+        let mut seen: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let id: String = row.try_get(0)?;
+            let first_message: Option<String> = row.try_get(2)?;
+            if let Some(&index) = seen.get(&id) {
+                let kept = &mut conversations[index].first_message;
+                *kept = kept.take().or(first_message);
+                continue;
+            }
+            seen.insert(id.clone(), conversations.len());
+            conversations.push(WebConversation {
+                id,
+                first_message,
+                updated_at: parse_datetime(&row.try_get::<String, _>(1)?),
+            });
+        }
+        Ok(conversations)
+    }
+
+    /// Every message a user's web conversation `channel_id` keeps, oldest
+    /// first, whichever agent answered. Empty when the user has no such
+    /// conversation
+    ///
+    /// # Errors
+    ///
+    /// Returns error if database operation fails
+    pub async fn get_web_conversation_messages(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+    ) -> Result<Vec<Message>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id IN \
+                 (SELECT id FROM sessions \
+                  WHERE channel = 'web' AND user_id = $1 AND channel_id = $2) \
+             ORDER BY created_at"
+        )))
+        .bind(user_id.to_string())
+        .bind(channel_id.to_string())
+        .fetch_all(self.pool.pool())
+        .await?;
+
+        rows.iter().map(Message::from_row).collect()
     }
 
     /// Count a user's web conversations (one per app conversation id, however

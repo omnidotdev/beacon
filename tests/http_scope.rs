@@ -302,6 +302,31 @@ impl Gateway {
             .status()
     }
 
+    /// A GET's status and JSON body (null when it has none)
+    async fn read(&self, who: As, uri: &str) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().uri(uri);
+        match who {
+            As::Nobody => {}
+            As::Operator => request = request.header("authorization", format!("Bearer {API_KEY}")),
+            As::User(user) => {
+                let issuer = self.issuer.as_deref().unwrap_or("https://nowhere.example");
+                request =
+                    request.header("authorization", format!("Bearer {}", token(issuer, user)));
+            }
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
     /// The (user, conversation) of every web chat left
     async fn chats(&self) -> Vec<(String, String)> {
         let mut chats: Vec<(String, String)> =
@@ -398,6 +423,135 @@ const ALL: &[(&str, &str)] = &[
 ];
 
 // --- Conversations ---
+
+/// The ids in a conversation list
+fn listed(body: &serde_json::Value) -> Vec<&str> {
+    body["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|conversation| conversation["id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_signed_in_user_lists_and_reads_only_their_conversations() {
+    for checks in [Checks::Tokens, Checks::Cloud] {
+        let gateway = gateway(checks).await;
+        let repo = SessionRepo::new(gateway.db.clone());
+        let chat = repo
+            .find_web_conversation(ALICE, "conv-a")
+            .await
+            .unwrap()
+            .unwrap();
+        repo.add_message(&chat.id, MessageRole::System, "a summary for the model")
+            .await
+            .unwrap();
+        let reply = repo
+            .add_message(&chat.id, MessageRole::Assistant, "hi there")
+            .await
+            .unwrap();
+        // One with no message still takes a place in the plan's limit
+        create_test_session(&gateway.db, ALICE, "web", "conv-empty", "orin").await;
+        // Scheduled results are not a chat
+        create_test_session(&gateway.db, ALICE, "ws_push", ALICE, "orin").await;
+
+        let (status, body) = gateway.read(As::User(ALICE), "/api/conversations").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut ids = listed(&body);
+        ids.sort_unstable();
+        assert_eq!(ids, ["conv-a", "conv-empty"]);
+        assert_eq!(
+            ids.len(),
+            repo.count_web_conversations(ALICE).await.unwrap()
+        );
+        for conversation in body["conversations"].as_array().unwrap() {
+            let expected = if conversation["id"] == "conv-a" {
+                serde_json::json!("hello")
+            } else {
+                serde_json::Value::Null
+            };
+            assert_eq!(conversation["firstMessage"], expected);
+            assert!(conversation["updatedAt"].as_i64().unwrap() > 0);
+        }
+
+        let (status, body) = gateway
+            .read(As::User(ALICE), "/api/conversations/conv-a/messages")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "hello");
+        // The id a reply is sent with, so the app never keeps it twice
+        assert_eq!(messages[1]["id"], reply.id);
+        assert_eq!(messages[1]["role"], "assistant");
+
+        // Bob's reads as empty to Alice, and hers never shows to him
+        let (status, body) = gateway
+            .read(As::User(ALICE), "/api/conversations/conv-b/messages")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["messages"].as_array().unwrap().is_empty());
+        let (_, body) = gateway.read(As::User(BOB), "/api/conversations").await;
+        let mut ids = listed(&body);
+        ids.sort_unstable();
+        assert_eq!(ids, ["conv-b", "web-1"]);
+
+        // Nobody else reads any
+        for uri in ["/api/conversations", "/api/conversations/conv-a/messages"] {
+            assert_eq!(
+                gateway.read(As::Nobody, uri).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_answered_by_several_agents_is_listed_once() {
+    let gateway = gateway(Checks::Tokens).await;
+    let repo = SessionRepo::new(gateway.db.clone());
+    let other = repo
+        .find_or_create_with_agent(ALICE, "web", "conv-a", "orin", "helper")
+        .await
+        .unwrap();
+    repo.add_message(&other.id, MessageRole::Assistant, "from the helper")
+        .await
+        .unwrap();
+
+    let (_, body) = gateway.read(As::User(ALICE), "/api/conversations").await;
+    assert_eq!(listed(&body), ["conv-a"]);
+    assert_eq!(body["conversations"][0]["firstMessage"], "hello");
+    let (_, body) = gateway
+        .read(As::User(ALICE), "/api/conversations/conv-a/messages")
+        .await;
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_gateway_without_a_signed_in_user_lists_nothing() {
+    for (checks, who) in [
+        (Checks::Nothing, As::Nobody),
+        (Checks::ApiKey, As::Operator),
+    ] {
+        let gateway = gateway(checks).await;
+        let (status, body) = gateway.read(who, "/api/conversations").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed(&body).is_empty());
+        // Not a signed-in user's either, whose id is asked for
+        let (status, body) = gateway
+            .read(who, "/api/conversations/conv-a/messages")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["messages"].as_array().unwrap().is_empty());
+    }
+    let cloud = gateway(Checks::Cloud).await;
+    assert_eq!(
+        cloud.read(As::Operator, "/api/conversations").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
 
 #[tokio::test]
 async fn token_gateway_conversation_deletes_need_a_token_and_reach_only_its_user() {
