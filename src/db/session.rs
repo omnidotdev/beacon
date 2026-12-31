@@ -765,16 +765,17 @@ impl SessionRepo {
     }
 
     /// Whether a user already has the web conversation `channel_id` (the
-    /// app's conversation id). A conversation exists once its first message
-    /// has been taken
+    /// app's conversation id). A conversation exists once it holds a message:
+    /// one whose first message got no reply is still new to the plan's limit
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
     pub async fn web_conversation_exists(&self, user_id: &str, channel_id: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sessions \
-             WHERE channel = 'web' AND user_id = $1 AND channel_id = $2",
+            "SELECT COUNT(*) FROM sessions s \
+             WHERE s.channel = 'web' AND s.user_id = $1 AND s.channel_id = $2 \
+             AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)",
         )
         .bind(user_id.to_string())
         .bind(channel_id.to_string())
@@ -787,7 +788,7 @@ impl SessionRepo {
     /// List a user's web conversations, newest first: the same ones
     /// [`count_web_conversations`](Self::count_web_conversations) counts, so
     /// every one that takes a place in the plan's limit can be found and
-    /// deleted, even one with no messages
+    /// deleted
     ///
     /// # Errors
     ///
@@ -799,6 +800,7 @@ impl SessionRepo {
                   WHERE m.session_id = s.id AND m.role = 'user' \
                   ORDER BY m.created_at LIMIT 1) \
              FROM sessions s WHERE s.channel = 'web' AND s.user_id = $1 \
+             AND EXISTS (SELECT 1 FROM messages kept WHERE kept.session_id = s.id) \
              ORDER BY s.updated_at DESC",
         )
         .bind(user_id.to_string())
@@ -854,15 +856,18 @@ impl SessionRepo {
     }
 
     /// Count a user's web conversations (one per app conversation id, however
-    /// many agents answered in it)
+    /// many agents answered in it). One with no messages is not counted: a
+    /// first message that got no reply (out of credits, say) keeps none, and
+    /// must not take a place in the plan's limit
     ///
     /// # Errors
     ///
     /// Returns error if database operation fails
     pub async fn count_web_conversations(&self, user_id: &str) -> Result<usize> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT channel_id) FROM sessions \
-             WHERE channel = 'web' AND user_id = $1",
+            "SELECT COUNT(DISTINCT s.channel_id) FROM sessions s \
+             WHERE s.channel = 'web' AND s.user_id = $1 \
+             AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)",
         )
         .bind(user_id.to_string())
         .fetch_one(self.pool.pool())
@@ -1753,10 +1758,18 @@ mod tests {
             .await
             .unwrap();
         for channel_id in ["conv-1", "conv-2"] {
-            repo.find_or_create("test-user", "web", channel_id, "orin")
+            let session = repo
+                .find_or_create("test-user", "web", channel_id, "orin")
+                .await
+                .unwrap();
+            repo.add_message(&session.id, MessageRole::User, "hello")
                 .await
                 .unwrap();
         }
+        // A first message that got no reply keeps none
+        repo.find_or_create("test-user", "web", "conv-empty", "orin")
+            .await
+            .unwrap();
         // Another agent in the same conversation is still one conversation
         repo.find_or_create_with_agent("test-user", "web", "conv-1", "orin", "helper")
             .await
@@ -1771,6 +1784,12 @@ mod tests {
         assert_eq!(repo.count_web_conversations("test-user").await.unwrap(), 2);
         assert!(
             repo.web_conversation_exists("test-user", "conv-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .web_conversation_exists("test-user", "conv-empty")
                 .await
                 .unwrap()
         );

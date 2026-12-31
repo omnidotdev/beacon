@@ -451,29 +451,18 @@ async fn a_signed_in_user_lists_and_reads_only_their_conversations() {
             .add_message(&chat.id, MessageRole::Assistant, "hi there")
             .await
             .unwrap();
-        // One with no message still takes a place in the plan's limit
+        // One whose first message got no reply keeps nothing, so it is
+        // neither listed nor counted toward the plan's limit
         create_test_session(&gateway.db, ALICE, "web", "conv-empty", "orin").await;
         // Scheduled results are not a chat
         create_test_session(&gateway.db, ALICE, "ws_push", ALICE, "orin").await;
 
         let (status, body) = gateway.read(As::User(ALICE), "/api/conversations").await;
         assert_eq!(status, StatusCode::OK);
-        let mut ids = listed(&body);
-        ids.sort_unstable();
-        assert_eq!(ids, ["conv-a", "conv-empty"]);
-        assert_eq!(
-            ids.len(),
-            repo.count_web_conversations(ALICE).await.unwrap()
-        );
-        for conversation in body["conversations"].as_array().unwrap() {
-            let expected = if conversation["id"] == "conv-a" {
-                serde_json::json!("hello")
-            } else {
-                serde_json::Value::Null
-            };
-            assert_eq!(conversation["firstMessage"], expected);
-            assert!(conversation["updatedAt"].as_i64().unwrap() > 0);
-        }
+        assert_eq!(listed(&body), ["conv-a"]);
+        assert_eq!(repo.count_web_conversations(ALICE).await.unwrap(), 1);
+        assert_eq!(body["conversations"][0]["firstMessage"], "hello");
+        assert!(body["conversations"][0]["updatedAt"].as_i64().unwrap() > 0);
 
         let (status, body) = gateway
             .read(As::User(ALICE), "/api/conversations/conv-a/messages")
