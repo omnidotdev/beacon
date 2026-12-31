@@ -1,5 +1,15 @@
 # beacon-gateway
 
+## 0.3.0
+
+### Minor Changes
+
+- [#82](https://github.com/omnidotdev/beacon/pull/82) [`1e20025`](https://github.com/omnidotdev/beacon/commit/1e20025222363e2241ec730759d4f59860ac9835) Thanks [@coopbri](https://github.com/coopbri)! - Signed-in users can now list their saved chats and read their messages, so the Beacon app can show them on every device.
+
+### Patch Changes
+
+- [#84](https://github.com/omnidotdev/beacon/pull/84) [`8cddffd`](https://github.com/omnidotdev/beacon/commit/8cddffd6a09ce8565b6ee12a6456b0aa0098967a) Thanks [@coopbri](https://github.com/coopbri)! - A first message that gets no reply, such as when you're out of AI credits, no longer uses up one of your saved chats.
+
 ## 0.2.2
 
 ### Patch Changes
