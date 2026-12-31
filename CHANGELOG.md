@@ -1,5 +1,11 @@
 # beacon-gateway
 
+## 0.2.2
+
+### Patch Changes
+
+- [#80](https://github.com/omnidotdev/beacon/pull/80) [`7c71828`](https://github.com/omnidotdev/beacon/commit/7c7182892c8423c68d7b03fc91d70c17c75f85b3) Thanks [@coopbri](https://github.com/coopbri)! - Beacon now runs on older Linux systems, including Ubuntu 22.04 and Debian 12, and the Homebrew install starts correctly on Linux.
+
 ## 0.2.1
 
 ### Patch Changes
